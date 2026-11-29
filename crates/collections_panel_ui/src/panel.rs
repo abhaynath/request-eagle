@@ -16,7 +16,7 @@ use request::HttpRequest;
 
 use super::{
     actions::{DeleteItem, RenameItem},
-    editing::RenameEditor,
+    editing::{RenameEditor, remap_path},
     tree::{CollectionTree, ItemKind},
 };
 
@@ -80,13 +80,9 @@ impl CollectionPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (tree, revision) = {
-            let collections = collections.read(cx);
-            (
-                Arc::new(CollectionTree::new(collections.registry())),
-                collections.revision(),
-            )
-        };
+        let store = collections.read(cx);
+        let tree = Arc::new(CollectionTree::new(store.registry()));
+        let revision = store.revision();
         let collapsed = tree.branches_at(&collapsed.into_iter().collect());
         let visible = Arc::new(tree.visible_rows(&collapsed, ""));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter collections"));
@@ -150,13 +146,17 @@ impl CollectionPanel {
             return;
         }
 
-        match event {
+        let renamed = match event {
             // Saving a request changes at most its own row.
             CollectionsEvent::RequestSaved(path) if revision == self.revision + 1 => {
                 self.revision = revision;
                 self.update_request_row(path, cx);
+                return;
             }
-            CollectionsEvent::Created(path) => self.reveal(path, None, window, cx),
+            CollectionsEvent::Created(path) => {
+                self.reveal(path, None, window, cx);
+                return;
+            }
             CollectionsEvent::CollectionRenamed {
                 previous_path,
                 path,
@@ -165,26 +165,17 @@ impl CollectionPanel {
                 previous_path,
                 path,
                 ..
-            } => {
-                let selected = self.selected.map(|index| {
-                    let selected = &self.tree.items[index].path;
-                    match selected.strip_prefix(previous_path) {
-                        Ok(relative) => path.join(relative),
-                        Err(_) => selected.clone(),
-                    }
-                });
-                self.rebuild_tree(selected.as_deref(), Some((previous_path, path)), cx);
-            }
+            } => Some((previous_path.as_path(), path.as_path())),
             CollectionsEvent::RequestSaved(_)
             | CollectionsEvent::RequestRelocated { .. }
             | CollectionsEvent::Deleted(_)
-            | CollectionsEvent::Reloaded => {
-                let selected = self
-                    .selected
-                    .map(|index| self.tree.items[index].path.clone());
-                self.rebuild_tree(selected.as_deref(), None, cx);
-            }
-        }
+            | CollectionsEvent::Reloaded => None,
+        };
+
+        let selected = self
+            .selected
+            .map(|index| remap_path(&self.tree.items[index].path, renamed));
+        self.rebuild_tree(selected.as_deref(), renamed, cx);
     }
 
     fn update_request_row(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -272,6 +263,17 @@ impl CollectionPanel {
         cx.notify();
     }
 
+    pub(super) fn apply_unfiltered_rows(&mut self, cx: &mut Context<Self>) {
+        let browsing = Arc::new(self.tree.visible_rows(&self.collapsed, ""));
+        self.unfiltered_rows = Some(browsing.clone());
+        let rows = if self.query.is_empty() {
+            browsing
+        } else {
+            Arc::new(self.tree.visible_rows(&self.collapsed, &self.query))
+        };
+        self.apply_rows(rows, false, cx);
+    }
+
     pub(super) fn apply_rows(
         &mut self,
         rows: Arc<Vec<usize>>,
@@ -339,32 +341,24 @@ impl CollectionPanel {
 
         let row = self.selected_row().unwrap_or(0);
         let index = self.visible[row];
+        let key = event.keystroke.key.as_str();
 
-        if self.delete_focus.is_focused(window)
-            && matches!(event.keystroke.key.as_str(), "up" | "down" | "home" | "end")
-        {
+        if self.delete_focus.is_focused(window) && matches!(key, "up" | "down" | "home" | "end") {
             self.pending_delete = None;
             window.focus(&self.focus, cx);
         }
 
-        match event.keystroke.key.as_str() {
-            "down" => {
-                let next = match self.selected_row() {
-                    Some(row) => self.item_row(row + 1, true),
-                    None => Some(0),
+        match key {
+            "down" | "up" | "home" | "end" => {
+                let target = match key {
+                    "down" => self
+                        .selected_row()
+                        .map_or(Some(0), |row| self.item_row(row + 1, true)),
+                    "up" => row.checked_sub(1).and_then(|row| self.item_row(row, false)),
+                    "home" => Some(0),
+                    _ => self.item_row(self.visible.len() - 1, false),
                 };
-                if let Some(row) = next {
-                    self.select_row(row, cx);
-                }
-            }
-            "up" => {
-                if let Some(row) = row.checked_sub(1).and_then(|row| self.item_row(row, false)) {
-                    self.select_row(row, cx);
-                }
-            }
-            "home" => self.select_row(0, cx),
-            "end" => {
-                if let Some(row) = self.item_row(self.visible.len() - 1, false) {
+                if let Some(row) = target {
                     self.select_row(row, cx);
                 }
             }
@@ -374,9 +368,10 @@ impl CollectionPanel {
                 if self.collapsed.contains(&index) {
                     self.toggle(index, cx);
                 } else if self.tree.items[index].is_branch()
-                    && row + 1 < self.visible.len()
-                    && self.visible[row + 1] < self.tree.items[index].end
-                    && self.tree.items[self.visible[row + 1]].kind != ItemKind::Empty
+                    && self.visible.get(row + 1).is_some_and(|&next| {
+                        next < self.tree.items[index].end
+                            && self.tree.items[next].kind != ItemKind::Empty
+                    })
                 {
                     self.select_row(row + 1, cx);
                 }
@@ -413,9 +408,8 @@ impl CollectionPanel {
     }
 
     fn rename_selected(&mut self, _: &RenameItem, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(&index) = self.visible.get(self.selected_row().unwrap_or(0)) {
-            self.begin_rename(index, window, cx);
-        }
+        let index = self.visible.get(self.selected_row().unwrap_or(0)).copied();
+        self.begin_rename(index, window, cx);
     }
 
     fn delete_selected(&mut self, _: &DeleteItem, window: &mut Window, cx: &mut Context<Self>) {
@@ -424,9 +418,11 @@ impl CollectionPanel {
             return;
         }
 
-        if let Some(&index) = self.selected_row().and_then(|row| self.visible.get(row)) {
-            self.request_delete(index, window, cx);
-        }
+        let index = self
+            .selected_row()
+            .and_then(|row| self.visible.get(row))
+            .copied();
+        self.request_delete(index, window, cx);
     }
 
     fn on_search_key_down(
@@ -442,25 +438,19 @@ impl CollectionPanel {
         if event.keystroke.key == "escape" {
             self.search
                 .update(cx, |search, cx| search.clean(window, cx));
-            window.focus(&self.focus, cx);
-            cx.stop_propagation();
+        } else if !self.visible.is_empty() {
+            let Some(row) = (match event.keystroke.key.as_str() {
+                "down" | "enter" => Some(0),
+                "up" => self.item_row(self.visible.len() - 1, false),
+                _ => None,
+            }) else {
+                return;
+            };
+            self.select_row(row, cx);
+        } else {
             return;
         }
 
-        if self.visible.is_empty() {
-            return;
-        }
-
-        let row = match event.keystroke.key.as_str() {
-            "down" | "enter" => 0,
-            "up" => match self.item_row(self.visible.len() - 1, false) {
-                Some(row) => row,
-                None => return,
-            },
-            _ => return,
-        };
-
-        self.select_row(row, cx);
         window.focus(&self.focus, cx);
         cx.stop_propagation();
     }
@@ -475,6 +465,58 @@ impl Focusable for CollectionPanel {
 impl Render for CollectionPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let skipped = self.collections.read(cx).registry().skipped().len();
+        let danger = cx.theme().danger;
+        let muted = cx.theme().muted_foreground;
+
+        let tree = div()
+            .id("sidebar-tree")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .track_focus(&self.focus)
+            .key_context("CollectionsSidebar")
+            .on_action(cx.listener(Self::rename_selected))
+            .on_action(cx.listener(Self::delete_selected))
+            .capture_key_down(cx.listener(Self::on_delete_key_down))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                if event.click_count == 1 {
+                    this.clicked_branch = None;
+                }
+            }))
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, _| {
+                this.clicked_branch = None;
+            }));
+        let tree = if self.visible.is_empty() {
+            let (title, hint) = if self.tree.items.is_empty() {
+                ("No collections yet", "Your collections will appear here.")
+            } else {
+                ("No matching requests", "Try a name, method, or URL.")
+            };
+            tree.child(
+                v_flex()
+                    .p_4()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(title)
+                    .child(hint),
+            )
+        } else {
+            tree.child(
+                uniform_list(
+                    "sidebar-scroll",
+                    self.visible.len(),
+                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                        range.map(|row| this.row(row, cx)).collect()
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.scroll_handle),
+            )
+            .child(Scrollbar::vertical(&self.scroll_handle))
+        };
 
         v_flex()
             .debug_selector(|| "collections-sidebar".into())
@@ -500,12 +542,16 @@ impl Render for CollectionPanel {
                         .px_3()
                         .py_2()
                         .text_xs()
-                        .text_color(cx.theme().danger)
+                        .text_color(danger)
                         .child(error),
                 )
             })
             // Only the count: request-eagle-cli tells agents which files and why.
             .when(skipped > 0, |this| {
+                let label = match skipped {
+                    1 => "Couldn't load 1 file".to_owned(),
+                    count => format!("Couldn't load {count} files"),
+                };
                 this.child(
                     h_flex()
                         .debug_selector(|| "collections-skipped".into())
@@ -513,69 +559,11 @@ impl Render for CollectionPanel {
                         .pb_2()
                         .gap_1()
                         .text_xs()
-                        .text_color(cx.theme().danger)
+                        .text_color(danger)
                         .child(Icon::new(IconName::TriangleAlert).xsmall())
-                        .child(match skipped {
-                            1 => "Couldn't load 1 file".to_owned(),
-                            count => format!("Couldn't load {count} files"),
-                        }),
+                        .child(label),
                 )
             })
-            .child(
-                div()
-                    .id("sidebar-tree")
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .track_focus(&self.focus)
-                    .key_context("CollectionsSidebar")
-                    .on_action(cx.listener(Self::rename_selected))
-                    .on_action(cx.listener(Self::delete_selected))
-                    .capture_key_down(cx.listener(Self::on_delete_key_down))
-                    .on_key_down(cx.listener(Self::on_key_down))
-                    .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
-                        if event.click_count == 1 {
-                            this.clicked_branch = None;
-                        }
-                    }))
-                    .on_scroll(cx.listener(|this, _: &ScrollEvent, _, _| {
-                        this.clicked_branch = None;
-                    }))
-                    .child(if self.visible.is_empty() {
-                        v_flex()
-                            .p_4()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if self.tree.items.is_empty() {
-                                "No collections yet"
-                            } else {
-                                "No matching requests"
-                            })
-                            .child(if self.tree.items.is_empty() {
-                                "Your collections will appear here."
-                            } else {
-                                "Try a name, method, or URL."
-                            })
-                            .into_any_element()
-                    } else {
-                        uniform_list(
-                            "sidebar-scroll",
-                            self.visible.len(),
-                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                                range
-                                    .map(|row| this.row(row, cx).into_any_element())
-                                    .collect()
-                            }),
-                        )
-                        .size_full()
-                        .track_scroll(&self.scroll_handle)
-                        .into_any_element()
-                    })
-                    .when(!self.visible.is_empty(), |this| {
-                        this.child(Scrollbar::vertical(&self.scroll_handle))
-                    }),
-            )
+            .child(tree)
     }
 }

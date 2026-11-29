@@ -3,12 +3,10 @@ use std::path::PathBuf;
 
 use collection::SavedLocation;
 use environment::EnvironmentSessions;
-use gpui_kit::component::resizable::{ResizableState, resizable_panel, v_resizable};
+use gpui_kit::component::resizable::ResizableState;
 use gpui_kit::component::{
-    input::{EditorState, InputEvent, InputState},
-    scroll::ScrollableElement as _,
+    input::InputState,
     select::{SelectEvent, SelectState},
-    *,
 };
 use gpui_kit::*;
 use request::{
@@ -19,16 +17,16 @@ use super::definition::DefinitionState;
 use super::invocation::Call;
 use super::methods::{MethodList, method_list};
 use crate::auth_editor::{AuthChanged, AuthEditor, AuthTarget, Inherited};
+use crate::cite::{self, AddToAgent, CiteOrigin, CiteSource, Quote};
 use crate::code_snippet::{self, SnippetDraft, SnippetPanel};
+use crate::draft::{self, CachedView};
 use crate::grpc_response::GrpcResponse;
-use crate::request_draft::{FieldsChanged, RequestFields};
+use crate::request_draft::{
+    FieldsChanged, RequestFields, VariableEditor, VariableField, draft_address,
+};
 use crate::script_editor::{ScriptEditor, ScriptTarget, ScriptsChanged};
 use crate::storage::Storage;
-use crate::{
-    Environments, RequestEnded, RequestSent,
-    variable_input::{VariableInput, VariableTarget},
-    variables::VariableScope,
-};
+use crate::{Environments, RequestEnded, RequestSent, variables::VariableScope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GrpcSection {
@@ -47,13 +45,10 @@ pub struct GrpcDraft {
     pub request: GrpcRequest,
     saved_request: GrpcRequest,
     pub(crate) section: GrpcSection,
-    pub(super) url: Option<Entity<InputState>>,
-    pub(super) url_completion: Option<Entity<VariableInput>>,
+    pub(super) url: Option<VariableField>,
     /// Whether Invoke found no URL to call. The URL says so until it is edited.
     pub(super) url_missing: bool,
-    pub(super) message: Option<Entity<EditorState>>,
-    pub(super) message_completion: Option<Entity<VariableInput>>,
-    pub(super) message_vim: Option<Entity<crate::vim::Vim>>,
+    pub(super) message: Option<VariableEditor>,
     pub(super) message_json_valid: bool,
     pub(super) metadata: Option<Entity<RequestFields>>,
     pub(super) auth: Option<Entity<AuthEditor>>,
@@ -76,8 +71,8 @@ pub struct GrpcDraft {
     split: Entity<ResizableState>,
     /// The call as a grpcurl command, beside the request while open.
     pub(super) code_snippet: SnippetPanel<Self>,
-    address: Entity<GrpcAddress>,
-    configuration: Entity<GrpcConfiguration>,
+    address: Entity<CachedView<Self>>,
+    configuration: Entity<CachedView<Self>>,
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
@@ -128,22 +123,8 @@ impl GrpcDraft {
         environments: Option<Entity<Environments>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let environment_path = storage.location().map(SavedLocation::environment_path);
-        // Switching the active environment changes which references resolve.
-        let subscriptions = environments
-            .iter()
-            .map(|environments| {
-                cx.observe(environments, |this: &mut Self, _, cx| {
-                    this.variables.update(cx, |scope, cx| scope.changed(cx));
-                })
-            })
-            .collect();
-        let variables = cx.new(|_| VariableScope {
-            session: sessions.for_path(environment_path.as_deref()),
-            path: environment_path,
-            environments,
-            names: None,
-        });
+        let (variables, env_sub) = draft::variable_scope(&storage, &sessions, environments, cx);
+        let subscriptions: Vec<_> = env_sub.into_iter().collect();
 
         // Like the HTTP draft, create views that install window listeners
         // only once the tab is visible.
@@ -157,8 +138,8 @@ impl GrpcDraft {
             })
         });
         let split = cx.new(|_| ResizableState::default());
-        let address = cx.new(|_| GrpcAddress(owner.clone()));
-        let configuration = cx.new(|_| GrpcConfiguration(owner));
+        let address = CachedView::new(owner.clone(), Self::render_address, cx);
+        let configuration = CachedView::new(owner, Self::render_configuration, cx);
 
         Self {
             storage,
@@ -166,11 +147,8 @@ impl GrpcDraft {
             request,
             section: GrpcSection::Message,
             url: None,
-            url_completion: None,
             url_missing: false,
             message: None,
-            message_completion: None,
-            message_vim: None,
             message_json_valid: false,
             metadata: None,
             auth: None,
@@ -209,10 +187,7 @@ impl GrpcDraft {
     /// The authorization the call sends: its own, or its collection's
     /// while it inherits it.
     pub(super) fn effective_auth(&self) -> Auth {
-        match (&self.request.auth, &self.inherited) {
-            (Auth::Inherit, Some(inherited)) => inherited.auth.clone(),
-            (auth, _) => auth.clone(),
-        }
+        draft::effective_auth(&self.request.auth, self.inherited.as_ref())
     }
 
     /// Read the collection's authorization again, which another tab may
@@ -229,21 +204,13 @@ impl GrpcDraft {
 
     /// Whether the collection's authorization changed since it was read.
     fn update_inherited(&mut self, cx: &mut Context<Self>) -> bool {
-        let inherited = self.storage.location().map(|location| Inherited {
-            name: location.collection_name().into(),
-            auth: self.variables.read(cx).collection_auth(),
-        });
-        if inherited == self.inherited {
-            return false;
-        }
-
-        self.inherited = inherited;
-        if let Some(auth) = &self.auth {
-            let inherited = self.inherited.clone();
-            auth.update(cx, |auth, cx| auth.set_inherited(inherited, cx));
-        }
-
-        true
+        draft::update_inherited(
+            &mut self.inherited,
+            &self.storage,
+            &self.variables,
+            self.auth.as_ref(),
+            cx,
+        )
     }
 
     pub(super) fn auth_editor(
@@ -288,12 +255,8 @@ impl GrpcDraft {
     /// Follow the saved request to its current file and name.
     pub fn set_location(&mut self, location: SavedLocation, cx: &mut Context<Self>) {
         let path = Some(location.environment_path());
-        let session = self.variable_sessions.for_path(path.as_deref());
-
         self.variables.update(cx, |scope, cx| {
-            scope.path = path;
-            scope.session = session;
-            scope.changed(cx);
+            scope.set_path(path, &self.variable_sessions, cx)
         });
 
         self.storage = Storage::Saved(location);
@@ -348,12 +311,8 @@ impl GrpcDraft {
         self.methods_state(window, cx);
 
         match self.section {
-            GrpcSection::Message => {
-                self.message_state(window, cx);
-            }
-            GrpcSection::Metadata => {
-                self.metadata_state(window, cx);
-            }
+            GrpcSection::Message => drop(self.message_state(window, cx)),
+            GrpcSection::Metadata => drop(self.metadata_state(window, cx)),
             GrpcSection::Auth => {
                 self.auth_editor(window, cx)
                     .update(cx, |auth, cx| auth.prepare(window, cx));
@@ -375,55 +334,43 @@ impl GrpcDraft {
     /// Puts the cursor in the URL with its text selected, as a browser's
     /// address bar does.
     pub fn focus_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.url_state(window, cx);
-
-        url.update(cx, |url, cx| {
-            url.select_all(window, cx);
-            url.focus(window, cx);
-        });
+        self.url_state(window, cx).focus_selected(window, cx);
     }
 
     pub(super) fn url_state(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let scope = self.variables.clone();
+    ) -> VariableField {
+        if let Some(url) = &self.url {
+            return url.clone();
+        }
 
-        self.url
-            .get_or_insert_with(|| {
-                let url = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("Enter URL")
-                        .default_value(self.request.url.clone())
-                });
-                self.url_completion = Some(cx.new(|cx| {
-                    VariableInput::new(VariableTarget::Input(url.clone()), scope, window, cx)
-                }));
-                self._subscriptions.push(cx.subscribe_in(
-                    &url,
-                    window,
-                    |this, input, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            let tls = this.request.tls;
-                            this.request.url = input.read(cx).value().to_string();
-                            this.request.tls = this.request.uses_tls();
-                            this.url_missing = false;
-                            this.schedule_reflection(window, cx);
+        let url = VariableField::new(
+            "Enter URL",
+            self.request.url.clone(),
+            self.variables.clone(),
+            window,
+            cx,
+        );
+        self._subscriptions
+            .push(url.on_change_in(window, cx, |this, value, window, cx| {
+                let tls = this.request.tls;
+                this.request.url = value.to_string();
+                this.request.tls = this.request.uses_tls();
+                this.url_missing = false;
+                this.schedule_reflection(window, cx);
 
-                            // A scheme typed in the URL switches the lock.
-                            if this.request.tls != tls {
-                                this.redraw(cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }
-                    },
-                ));
+                // A scheme typed in the URL switches the lock.
+                if this.request.tls != tls {
+                    this.redraw(cx);
+                } else {
+                    cx.notify();
+                }
+            }));
+        self.url = Some(url.clone());
 
-                url
-            })
-            .clone()
+        url
     }
 
     pub(super) fn methods_state(
@@ -461,38 +408,28 @@ impl GrpcDraft {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<EditorState> {
+    ) -> VariableEditor {
         if let Some(message) = &self.message {
             return message.clone();
         }
 
-        let message = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("json")
-                .line_number(true)
-                .soft_wrap(true)
-                .placeholder("Compose message")
-                .default_value(self.request.message.clone())
-        });
-        let scope = self.variables.clone();
-        self.message_vim = Some(cx.new(|cx| crate::vim::Vim::new(message.clone(), cx)));
-        self.message_completion = Some(cx.new(|cx| {
-            VariableInput::new(VariableTarget::Editor(message.clone()), scope, window, cx)
-        }));
-        self._subscriptions.push(
-            cx.subscribe(&message, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value();
-                    this.message_json_valid =
-                        serde_json::from_str::<serde_json::Value>(&value).is_ok();
-                    this.request.message = value.to_string();
-                    if let Call::Open { send_error, .. } = &mut this.call {
-                        *send_error = None;
-                    }
-                    cx.notify();
-                }
-            }),
+        let message = VariableEditor::new(
+            "json",
+            "Compose message",
+            self.request.message.clone(),
+            self.variables.clone(),
+            window,
+            cx,
         );
+        self._subscriptions
+            .push(message.on_change(cx, |this, value, cx| {
+                this.message_json_valid = serde_json::from_str::<serde_json::Value>(&value).is_ok();
+                this.request.message = value.to_string();
+                if let Call::Open { send_error, .. } = &mut this.call {
+                    *send_error = None;
+                }
+                cx.notify();
+            }));
         self.message_json_valid =
             serde_json::from_str::<serde_json::Value>(&self.request.message).is_ok();
         self.message = Some(message.clone());
@@ -592,113 +529,108 @@ impl GrpcDraft {
         .filter(|script| !script.is_empty())
         .count()
     }
+
+    /// Quote what has focus in the agent's message: the selection in the
+    /// server URL, the message, a script or the response, or the whole call.
+    fn add_to_agent(&mut self, _: &AddToAgent, window: &mut Window, cx: &mut Context<Self>) {
+        let quote = self.quote(window, cx);
+        let page = cx.entity_id();
+        let status = quote
+            .as_ref()
+            .and_then(|_| self.response.read(cx).final_status());
+
+        cite::dispatch_cite(
+            quote,
+            || {
+                CiteOrigin::from_storage(
+                    page,
+                    &self.storage,
+                    format!("gRPC {} {}", self.request.url, self.request.method),
+                    status,
+                    self.is_dirty(),
+                )
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn quote(&self, window: &mut Window, cx: &mut App) -> Option<Quote> {
+        if let Some(quote) = cite::quote_input(
+            self.url.as_ref().map(|url| &url.input),
+            CiteSource::Url,
+            window,
+            cx,
+        )
+        .or_else(|| {
+            self.message
+                .as_ref()
+                .and_then(|message| message.quote(CiteSource::Message, Some("json"), window, cx))
+        })
+        .or_else(|| {
+            self.scripts
+                .as_ref()
+                .and_then(|scripts| scripts.read(cx).quote(window, cx))
+        })
+        .or_else(|| self.response.read(cx).quote(window, cx))
+        {
+            return Some(quote);
+        }
+
+        // The messages and metadata received are selectable text.
+        if let Some(quote) = cite::quote_selection(CiteSource::Response, window, cx) {
+            return Some(quote);
+        }
+
+        let call = format!(
+            "gRPC {} {}\n\n{}",
+            self.request.url, self.request.method, self.request.message
+        );
+        Quote::of(CiteSource::Request, call.trim_end(), 0..0, None)
+    }
+
+    fn render_address(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let url_bar = self.url_bar(window, cx);
+        let toggle = code_snippet::toggle_button(self.code_snippet.snippet.is_some(), cx);
+
+        draft_address(
+            "gRPC",
+            &self.storage,
+            Some(toggle.into_any_element()),
+            url_bar,
+            cx,
+        )
+    }
+
+    fn render_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let content = match self.section {
+            GrpcSection::Message => self.message_editor(window, cx),
+            GrpcSection::Metadata => self.metadata_state(window, cx).into_any_element(),
+            GrpcSection::Auth => self.auth_editor(window, cx).into_any_element(),
+            GrpcSection::Definition => self.definition_tab(window, cx),
+            GrpcSection::Scripts => self.script_editor(cx).into_any_element(),
+            GrpcSection::Settings => self.settings_tab(window, cx),
+        };
+
+        draft::section_pane("grpc-section-content", self.section_tabs(cx), content)
+    }
 }
 
 impl Render for GrpcDraft {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let request = v_flex()
-            .debug_selector(|| "grpc-draft".into())
-            .on_action(cx.listener(Self::add_to_agent))
-            .size_full()
-            .min_w_0()
-            .px_4()
-            .pb_2()
-            .gap_2()
-            .text_sm()
-            .child(
-                self.address
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h_20().flex_none()),
-            )
-            .child(
-                div().flex_1().min_h_0().overflow_hidden().child(
-                    v_resizable("grpc-message-response-split")
-                        .with_state(&self.split)
-                        .child(
-                            resizable_panel()
-                                .size(rems(20.).to_pixels(window.rem_size()))
-                                .size_range(
-                                    rems(14.).to_pixels(window.rem_size())
-                                        ..rems(75.).to_pixels(window.rem_size()),
-                                )
-                                .child(
-                                    self.configuration
-                                        .clone()
-                                        .cached(StyleRefinement::default().size_full()),
-                                ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(rems(12.).to_pixels(window.rem_size())..Pixels::MAX)
-                                .child(self.response.clone()),
-                        ),
-                ),
-            );
+        let request = draft::draft_layout(
+            "grpc-draft",
+            "grpc-message-response-split",
+            &self.split,
+            rems(20.),
+            rems(14.),
+            self.address.clone(),
+            self.configuration.clone(),
+            self.response.clone(),
+            window,
+        )
+        .on_action(cx.listener(Self::add_to_agent));
 
         code_snippet::with_snippet(self, request.into_any_element(), cx)
-    }
-}
-
-// Cache the editable controls independently of the response, so streamed
-// messages do not redraw the address bar and message editor.
-struct GrpcAddress(WeakEntity<GrpcDraft>);
-
-impl Render for GrpcAddress {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0
-            .update(cx, |draft, cx| {
-                v_flex()
-                    .size_full()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(
-                                crate::request_draft::request_header("gRPC", &draft.storage, cx),
-                            ))
-                            .child(code_snippet::toggle_button(
-                                draft.code_snippet.snippet.is_some(),
-                                cx,
-                            )),
-                    )
-                    .child(draft.url_bar(window, cx))
-            })
-            .unwrap_or_else(|_| div())
-    }
-}
-
-struct GrpcConfiguration(WeakEntity<GrpcDraft>);
-
-impl Render for GrpcConfiguration {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0
-            .update(cx, |draft, cx| {
-                let content = match draft.section {
-                    GrpcSection::Message => draft.message_editor(window, cx),
-                    GrpcSection::Metadata => draft.metadata_state(window, cx).into_any_element(),
-                    GrpcSection::Auth => draft.auth_editor(window, cx).into_any_element(),
-                    GrpcSection::Definition => draft.definition_tab(window, cx),
-                    GrpcSection::Scripts => draft.script_editor(cx).into_any_element(),
-                    GrpcSection::Settings => draft.settings_tab(window, cx),
-                };
-
-                v_flex()
-                    .size_full()
-                    .min_h_0()
-                    .min_w_0()
-                    .gap_2()
-                    .pb_3()
-                    .child(draft.section_tabs(cx))
-                    .child(
-                        div()
-                            .id("grpc-section-content")
-                            .debug_selector(|| "grpc-section-content".into())
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .child(content),
-                    )
-            })
-            .unwrap_or_else(|_| div())
     }
 }

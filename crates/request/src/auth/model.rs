@@ -366,11 +366,9 @@ impl Auth {
 
     /// The text of every field, for noticing when their variables change.
     pub fn texts(&self) -> Vec<String> {
-        self.clone()
-            .texts_mut()
-            .into_iter()
-            .map(|text| text.clone())
-            .collect()
+        let mut copy = self.clone();
+
+        copy.texts_mut().into_iter().map(std::mem::take).collect()
     }
 
     /// Replace each `{{variable}}` in the fields.
@@ -386,35 +384,34 @@ impl Auth {
     }
 }
 
-impl AuthKind {
-    pub const ALL: [Self; 10] = [
-        Self::Inherit,
-        Self::None,
-        Self::ApiKey,
-        Self::Bearer,
-        Self::Basic,
-        Self::Digest,
-        Self::OAuth1,
-        Self::OAuth2,
-        Self::Jwt,
-        Self::AwsSignature,
-    ];
+macro_rules! labeled_enum {
+    ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        impl $name {
+            pub const ALL: [Self; [$(stringify!($variant)),+].len()] = [$(Self::$variant),+];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Inherit => "Inherit auth from collection",
-            Self::None => "No Auth",
-            Self::ApiKey => "API Key",
-            Self::Bearer => "Bearer Token",
-            Self::Basic => "Basic Auth",
-            Self::Digest => "Digest Auth",
-            Self::OAuth1 => "OAuth 1.0",
-            Self::OAuth2 => "OAuth 2.0",
-            Self::Jwt => "JWT Bearer",
-            Self::AwsSignature => "AWS Signature",
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
         }
-    }
+    };
+}
 
+labeled_enum!(AuthKind {
+    Inherit => "Inherit auth from collection",
+    None => "No Auth",
+    ApiKey => "API Key",
+    Bearer => "Bearer Token",
+    Basic => "Basic Auth",
+    Digest => "Digest Auth",
+    OAuth1 => "OAuth 1.0",
+    OAuth2 => "OAuth 2.0",
+    Jwt => "JWT Bearer",
+    AwsSignature => "AWS Signature",
+});
+
+impl AuthKind {
     /// A new authorization of this kind, with its defaults.
     pub fn new_auth(self) -> Auth {
         match self {
@@ -447,79 +444,42 @@ impl AuthKind {
     }
 }
 
+labeled_enum!(OAuth1Signature {
+    HmacSha1 => "HMAC-SHA1",
+    HmacSha256 => "HMAC-SHA256",
+    HmacSha512 => "HMAC-SHA512",
+    RsaSha256 => "RSA-SHA256",
+    RsaSha512 => "RSA-SHA512",
+    Plaintext => "PLAINTEXT",
+});
+
 impl OAuth1Signature {
-    pub const ALL: [Self; 6] = [
-        Self::HmacSha1,
-        Self::HmacSha256,
-        Self::HmacSha512,
-        Self::RsaSha256,
-        Self::RsaSha512,
-        Self::Plaintext,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::HmacSha1 => "HMAC-SHA1",
-            Self::HmacSha256 => "HMAC-SHA256",
-            Self::HmacSha512 => "HMAC-SHA512",
-            Self::RsaSha256 => "RSA-SHA256",
-            Self::RsaSha512 => "RSA-SHA512",
-            Self::Plaintext => "PLAINTEXT",
-        }
-    }
-
     pub fn uses_private_key(self) -> bool {
         matches!(self, Self::RsaSha256 | Self::RsaSha512)
     }
 }
 
-impl OAuth2Grant {
-    pub const ALL: [Self; 3] = [
-        Self::AuthorizationCode,
-        Self::ClientCredentials,
-        Self::Password,
-    ];
+labeled_enum!(OAuth2Grant {
+    AuthorizationCode => "Authorization Code",
+    ClientCredentials => "Client Credentials",
+    Password => "Password Credentials",
+});
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AuthorizationCode => "Authorization Code",
-            Self::ClientCredentials => "Client Credentials",
-            Self::Password => "Password Credentials",
-        }
-    }
-}
+labeled_enum!(JwtAlgorithm {
+    Hs256 => "HS256",
+    Hs384 => "HS384",
+    Hs512 => "HS512",
+    Rs256 => "RS256",
+    Rs384 => "RS384",
+    Rs512 => "RS512",
+    Ps256 => "PS256",
+    Ps384 => "PS384",
+    Ps512 => "PS512",
+    Es256 => "ES256",
+    Es384 => "ES384",
+});
 
 impl JwtAlgorithm {
-    pub const ALL: [Self; 11] = [
-        Self::Hs256,
-        Self::Hs384,
-        Self::Hs512,
-        Self::Rs256,
-        Self::Rs384,
-        Self::Rs512,
-        Self::Ps256,
-        Self::Ps384,
-        Self::Ps512,
-        Self::Es256,
-        Self::Es384,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hs256 => "HS256",
-            Self::Hs384 => "HS384",
-            Self::Hs512 => "HS512",
-            Self::Rs256 => "RS256",
-            Self::Rs384 => "RS384",
-            Self::Rs512 => "RS512",
-            Self::Ps256 => "PS256",
-            Self::Ps384 => "PS384",
-            Self::Ps512 => "PS512",
-            Self::Es256 => "ES256",
-            Self::Es384 => "ES384",
-        }
-    }
-
     /// Whether it signs with an HMAC secret rather than a private key.
     pub fn uses_secret(self) -> bool {
         matches!(self, Self::Hs256 | Self::Hs384 | Self::Hs512)

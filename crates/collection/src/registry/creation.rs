@@ -1,24 +1,24 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
-use environment::Environment;
-use uuid::Uuid;
-
-use super::catalog::ENVIRONMENT_FILE_NAME;
-use super::mutations::{check_directory_name, find_entry};
+use super::mutations::{check_directory_name, find_entry, validate_item_name};
 use crate::collection::{is_reserved, render};
+use crate::location::directory_name;
 use crate::{Collection, CollectionEditError, CollectionRegistry, DirEntry, Entry, FileEntry};
-use request::{HttpRequest, Method, Request};
+use request::{HttpRequest, Request};
 
 impl CollectionRegistry {
     pub fn create_collection(&mut self) -> Result<PathBuf, CollectionEditError> {
         let directory = self.collections_directory()?;
-        let path = create_directory(&directory, "New Collection")?;
-        self.add_empty_collection(&path);
+        let path = create_unique(&directory, "New Collection", "", 1, &[], |path| {
+            fs::create_dir(path)
+        })?
+        .0;
+        self.collections.push(Collection::empty(&path));
 
         Ok(path)
     }
@@ -40,7 +40,7 @@ impl CollectionRegistry {
             }
             Err(error) => return Err(error.into()),
         }
-        self.add_empty_collection(&path);
+        self.collections.push(Collection::empty(&path));
 
         Ok(path)
     }
@@ -79,10 +79,7 @@ impl CollectionRegistry {
         }
 
         (1..)
-            .map(|number| match number {
-                1 => "New Collection".to_owned(),
-                number => format!("New Collection {number}"),
-            })
+            .map(|number| numbered_name("New Collection", number))
             .find(|name| !taken.contains(&name.to_lowercase()))
             .expect("a free collection name")
     }
@@ -97,29 +94,17 @@ impl CollectionRegistry {
         Ok(directory)
     }
 
-    fn add_empty_collection(&mut self, path: &Path) {
-        self.collections.push(Collection {
-            path: path.to_path_buf(),
-            entries: Vec::new(),
-            local_env: Environment {
-                path: path.join(ENVIRONMENT_FILE_NAME),
-                entries: HashMap::new(),
-                secrets: Default::default(),
-            },
-            scripts: Default::default(),
-            auth: Default::default(),
-            outside_changes: 0,
-        });
-    }
-
     pub fn create_folder(&mut self, parent: &Path) -> Result<PathBuf, CollectionEditError> {
         let entries = self
             .entries_mut(parent)
             .ok_or(CollectionEditError::NotFound)?;
-        let path = create_directory(parent, "New Folder")?;
+        let path = create_unique(parent, "New Folder", "", 1, &[], |path| {
+            fs::create_dir(path)
+        })?
+        .0;
         persist_created_order(parent, entries, &path, true)?;
         entries.push(Entry::Directory(DirEntry {
-            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            name: directory_name(&path),
             path: path.clone(),
             entries: Vec::new(),
         }));
@@ -132,15 +117,8 @@ impl CollectionRegistry {
             parent,
             "New Request",
             Request::Http(HttpRequest {
-                method: Method::Get,
                 path: "/".to_owned(),
-                headers: Vec::new(),
-                body: None,
-                query: Vec::new(),
-                path_variables: Vec::new(),
-                auth: Default::default(),
-                scripts: Default::default(),
-                settings: Default::default(),
+                ..HttpRequest::default()
             }),
         )
     }
@@ -151,57 +129,37 @@ impl CollectionRegistry {
         name: &str,
         request: Request,
     ) -> Result<PathBuf, CollectionEditError> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().any(char::is_control) {
-            return Err(CollectionEditError::InvalidName);
-        }
-        let base_name = name;
+        let base_name = validate_item_name(name)?;
         let reserved = self.reserved_paths();
         let entries = self
             .entries_mut(parent)
             .ok_or(CollectionEditError::NotFound)?;
-        let id = Uuid::new_v4().to_string();
 
-        for number in 1.. {
-            let name = if number == 1 {
-                base_name.to_owned()
-            } else {
-                format!("{base_name} {number}")
-            };
-            let filename = name.replace(['/', '\\', ':'], "-");
-            let path = parent.join(format!("{filename}.toml"));
-            if is_reserved(&reserved, &path) {
-                continue;
-            }
-            let mut entry = FileEntry {
-                path: path.clone(),
-                raw_content: String::new(),
-                outside_changes: 0,
-                id: id.clone(),
-                name,
-                schema_version: 1,
-                request: request.clone(),
-            };
+        let (path, number, mut file) = create_unique(
+            parent,
+            &base_name.replace(['/', '\\', ':'], "-"),
+            ".toml",
+            1,
+            &reserved,
+            |path| fs::File::create_new(path),
+        )?;
+
+        let mut entry = FileEntry::new(path.clone(), numbered_name(base_name, number), request);
+        let written = (|| -> Result<(), CollectionEditError> {
             entry.raw_content = render(&entry)?.to_string();
-            let mut file = match fs::File::create_new(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            };
-
-            if let Err(error) = file.write_all(entry.raw_content.as_bytes()) {
-                drop(file);
-                let _ = fs::remove_file(&path);
-                return Err(error.into());
-            }
-
-            drop(file);
-            persist_created_order(parent, entries, &path, false)?;
-            entries.push(Entry::File(entry));
-            return Ok(path);
+            file.write_all(entry.raw_content.as_bytes())?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(error) = written {
+            let _ = fs::remove_file(&path);
+            return Err(error);
         }
 
-        unreachable!()
+        persist_created_order(parent, entries, &path, false)?;
+        entries.push(Entry::File(entry));
+
+        Ok(path)
     }
 
     /// Every collection's own files, which entries cannot replace.
@@ -227,16 +185,33 @@ impl CollectionRegistry {
     }
 }
 
-fn create_directory(parent: &Path, base: &str) -> io::Result<PathBuf> {
-    for number in 1.. {
-        let name = if number == 1 {
-            base.to_owned()
-        } else {
-            format!("{base} {number}")
-        };
-        let path = parent.join(name);
-        match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+pub(super) fn numbered_name(base: &str, number: usize) -> String {
+    if number == 1 {
+        base.to_owned()
+    } else {
+        format!("{base} {number}")
+    }
+}
+
+/// Runs `create` for the first of `stem`, `stem 2`, ... from `first_number`
+/// that is neither reserved nor already taken, and returns the created path,
+/// its number, and `create`'s result.
+pub(super) fn create_unique<T>(
+    parent: &Path,
+    stem: &str,
+    extension: &str,
+    first_number: usize,
+    reserved: &[PathBuf],
+    mut create: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, usize, T)> {
+    for number in first_number.. {
+        let path = parent.join(format!("{}{extension}", numbered_name(stem, number)));
+        if is_reserved(reserved, &path) {
+            continue;
+        }
+
+        match create(&path) {
+            Ok(value) => return Ok((path, number, value)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -257,12 +232,13 @@ fn persist_created_order(
         .chain(std::iter::once(path.to_path_buf()))
         .collect();
     if let Err(error) = crate::order::save(parent, &paths) {
-        if directory {
-            let _ = fs::remove_dir(path);
+        let _ = if directory {
+            fs::remove_dir(path)
         } else {
-            let _ = fs::remove_file(path);
-        }
+            fs::remove_file(path)
+        };
         return Err(error);
     }
+
     Ok(())
 }

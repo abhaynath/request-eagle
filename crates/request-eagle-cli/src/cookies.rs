@@ -1,9 +1,7 @@
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use request::{Cookie, CookieJar};
 use serde_json::{Value, json};
 use std::{path::Path, time::UNIX_EPOCH};
-
-use crate::commands::Command;
 
 /// The app's cookie jar, which saved requests share when they run.
 pub fn open(path: &Path) -> Result<CookieJar> {
@@ -15,45 +13,37 @@ pub fn open(path: &Path) -> Result<CookieJar> {
     })
 }
 
-pub fn dispatch(path: &Path, command: Command) -> Result<Value> {
+pub fn list(path: &Path, domain: Option<&str>) -> Result<Value> {
+    let cookies: Vec<_> = open(path)?
+        .cookies()
+        .iter()
+        .filter(|cookie| domain.is_none_or(|domain| matches_domain(cookie, domain)))
+        .map(cookie_json)
+        .collect();
+
+    Ok(json!(cookies))
+}
+
+pub fn delete(path: &Path, domain: &str, name: Option<&str>) -> Result<Value> {
     let jar = open(path)?;
-    let in_domain =
-        |cookie: &Cookie, domain: &str| cookie.domain.eq_ignore_ascii_case(domain.trim());
+    let deleted: Vec<_> = jar
+        .cookies()
+        .into_iter()
+        .filter(|cookie| {
+            matches_domain(cookie, domain) && name.is_none_or(|name| cookie.name == name)
+        })
+        .collect();
 
-    match command {
-        Command::CookiesList { domain } => {
-            let cookies = jar
-                .cookies()
-                .iter()
-                .filter(|cookie| {
-                    domain
-                        .as_deref()
-                        .is_none_or(|domain| in_domain(cookie, domain))
-                })
-                .map(cookie_json)
-                .collect::<Vec<_>>();
-
-            Ok(json!(cookies))
-        }
-        Command::CookiesDelete { domain, name } => {
-            let deleted = jar
-                .cookies()
-                .into_iter()
-                .filter(|cookie| {
-                    in_domain(cookie, &domain)
-                        && name.as_deref().is_none_or(|name| cookie.name == name)
-                })
-                .collect::<Vec<_>>();
-
-            for cookie in &deleted {
-                jar.remove(cookie);
-            }
-            jar.save().context("Could not save cookies")?;
-
-            Ok(json!({"deleted": deleted.iter().map(cookie_json).collect::<Vec<_>>()}))
-        }
-        _ => bail!("Expected a cookies operation"),
+    for cookie in &deleted {
+        jar.remove(cookie);
     }
+    jar.save().context("Could not save cookies")?;
+
+    Ok(json!({"deleted": deleted.iter().map(cookie_json).collect::<Vec<_>>()}))
+}
+
+fn matches_domain(cookie: &Cookie, domain: &str) -> bool {
+    cookie.domain.eq_ignore_ascii_case(domain.trim())
 }
 
 fn cookie_json(cookie: &Cookie) -> Value {

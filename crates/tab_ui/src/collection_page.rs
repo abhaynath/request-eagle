@@ -1,11 +1,8 @@
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-};
+use std::{collections::HashMap, path::PathBuf};
 
 use collection::SharedSettings;
 use environment::EnvironmentSessions;
-use gpui_kit::base::{Tab, Tabs};
+use gpui_kit::base::Tabs;
 use gpui_kit::component::{
     button::*,
     input::{Input, InputEvent, InputState},
@@ -19,6 +16,7 @@ use request::{Auth, RequestScripts};
 use crate::Environments;
 use crate::auth_editor::{AuthChanged, AuthEditor, AuthTarget};
 use crate::script_editor::{ScriptEditor, ScriptTarget, ScriptsChanged};
+use crate::ui;
 use crate::variable_table::{VariableTable, VariablesChanged};
 use crate::variables::VariableScope;
 
@@ -89,12 +87,8 @@ impl CollectionPage {
             },
         };
         let environment_path = path.join("environment.toml");
-        let scope = cx.new(|_| VariableScope {
-            session: sessions.for_path(Some(&environment_path)),
-            path: Some(environment_path),
-            environments,
-            names: None,
-        });
+        let scope =
+            cx.new(|_| VariableScope::for_path(Some(environment_path), &sessions, environments));
 
         Self {
             path,
@@ -114,11 +108,8 @@ impl CollectionPage {
     /// Follow the collection's directory, where its variables are.
     fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let environment_path = path.join("environment.toml");
-        let session = self.sessions.for_path(Some(&environment_path));
         self.scope.update(cx, |scope, cx| {
-            scope.path = Some(environment_path);
-            scope.session = session;
-            scope.changed(cx);
+            scope.set_path(Some(environment_path), &self.sessions, cx)
         });
         self.path = path;
     }
@@ -134,10 +125,7 @@ impl CollectionPage {
 
     /// The edits to save, or why they cannot be saved yet.
     pub fn settings(&self) -> Result<CollectionSettings, String> {
-        match variable_error(&self.draft.variables) {
-            Some(error) => Err(error),
-            None => Ok(self.draft.clone()),
-        }
+        ui::validate_variables(&self.draft.variables).map(|()| self.draft.clone())
     }
 
     pub fn mark_saved(
@@ -249,6 +237,7 @@ impl CollectionPage {
                         "collection-variable",
                         "name",
                         &self.draft.variables,
+                        None,
                         window,
                         cx,
                     )
@@ -350,23 +339,10 @@ impl CollectionPage {
             .children(sections.into_iter().map(|(label, section, count)| {
                 let selected = section == self.section;
 
-                Tab::new(label)
+                ui::section_tab(label, selected, cx)
                     .debug_selector(move || format!("collection-section-{label}"))
-                    .selected(selected)
-                    .accessibility_label(label)
-                    .flex_none()
-                    .h_8()
-                    .px_2()
-                    .gap_1()
-                    .rounded(cx.theme().radius_tokens().md)
-                    .text_color(cx.theme().muted_foreground)
-                    .hover(|this| this.bg(cx.theme().muted))
-                    .when(selected, |this| {
-                        this.bg(cx.theme().muted).text_color(cx.theme().foreground)
-                    })
-                    .child(label)
                     .when(count > 0, |this| {
-                        this.child(crate::section_count::section_count(count, selected, cx))
+                        this.child(ui::section_count(count, selected, cx))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.section = section;
@@ -392,35 +368,20 @@ impl CollectionPage {
                     ),
             )
             .child(table)
-            .when_some(variable_error(&self.draft.variables), |this, error| {
-                this.child(
-                    div()
-                        .debug_selector(|| "collection-variable-error".into())
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .child(error),
-                )
-            })
+            .when_some(
+                ui::validate_variables(&self.draft.variables).err(),
+                |this, error| {
+                    this.child(
+                        div()
+                            .debug_selector(|| "collection-variable-error".into())
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(error),
+                    )
+                },
+            )
             .into_any_element()
     }
-}
-
-fn variable_error(variables: &[(String, String)]) -> Option<String> {
-    let mut names = HashSet::new();
-
-    for (name, _) in variables {
-        if !environment::valid_variable_name(name) {
-            return Some(format!(
-                "“{name}” is not a valid variable name. Use letters, numbers, _, - and ."
-            ));
-        }
-
-        if !names.insert(name) {
-            return Some(format!("“{name}” is defined more than once."));
-        }
-    }
-
-    None
 }
 
 impl Render for CollectionPage {

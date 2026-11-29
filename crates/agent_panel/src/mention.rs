@@ -3,7 +3,9 @@
 
 use std::{ops::Range, path::PathBuf};
 
-use gpui_kit::SharedString;
+use gpui_kit::component::{ActiveTheme as _, Icon};
+use gpui_kit::{App, SharedString, Styled as _};
+use request_eagle_theme::protocol_icon;
 use unicode_segmentation::UnicodeSegmentation as _;
 
 /// A saved request, flow or collection named in a message.
@@ -31,6 +33,24 @@ pub enum MentionKind {
     Collection,
 }
 
+impl MentionKind {
+    /// The icon representing this kind of mention, in its accent color where
+    /// applicable.
+    pub(crate) fn icon(&self, cx: &App) -> Icon {
+        match self {
+            Self::Request { method, .. } => match *method {
+                "gRPC" | "WS" => protocol_icon(method, cx),
+                _ => protocol_icon("HTTP", cx),
+            },
+            // In the color the sidebar shows flows in.
+            Self::Flow => Icon::default()
+                .path("icons/workflow.svg")
+                .text_color(cx.theme().chart_4),
+            Self::Collection => Icon::default().path("icons/package.svg"),
+        }
+    }
+}
+
 impl Mention {
     /// Where the menu says it is: a request's collection and folders, or
     /// what it is.
@@ -55,11 +75,11 @@ impl Mention {
         let line_break = |character: char| {
             character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
         };
-        if !self.name.contains(line_break) {
-            return self.name.clone();
+        if self.name.contains(line_break) {
+            self.name.replace(line_break, " ").into()
+        } else {
+            self.name.clone()
         }
-
-        self.name.replace(line_break, " ").into()
     }
 }
 
@@ -107,11 +127,7 @@ pub(crate) fn typed_mention(
 /// folder has it. Each group keeps the order of `mentions`. Case does not
 /// matter, and an empty query matches all of them.
 pub(crate) fn matching(mentions: &[Mention], query: &str) -> Vec<usize> {
-    let query: String = query
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>()
-        .to_lowercase();
+    let query = strip_whitespace(&query.to_lowercase());
 
     let mut ranked: Vec<(usize, usize)> = mentions
         .iter()
@@ -123,29 +139,30 @@ pub(crate) fn matching(mentions: &[Mention], query: &str) -> Vec<usize> {
     ranked.into_iter().map(|(_, index)| index).collect()
 }
 
+fn strip_whitespace(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 fn rank(mention: &Mention, query: &str) -> Option<usize> {
     let name = mention.name.to_lowercase();
-    let compact: String = name
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
+    let compact = strip_whitespace(&name);
 
     if compact.starts_with(query) {
-        return Some(0);
-    }
-    if name
+        Some(0)
+    } else if name
         .split(|character: char| !character.is_alphanumeric())
         .any(|word| word.starts_with(query))
     {
-        return Some(1);
+        Some(1)
+    } else if compact.contains(query) {
+        Some(2)
+    } else {
+        let details = match &mention.kind {
+            MentionKind::Request { method, url, .. } => {
+                format!("{} {method} {url}", mention.location())
+            }
+            _ => mention.location(),
+        };
+        details.to_lowercase().contains(query).then_some(3)
     }
-    if compact.contains(query) {
-        return Some(2);
-    }
-
-    let mut details = mention.location();
-    if let MentionKind::Request { method, url, .. } = &mention.kind {
-        details.push_str(&format!(" {method} {url}"));
-    }
-    details.to_lowercase().contains(query).then_some(3)
 }

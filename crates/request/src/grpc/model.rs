@@ -94,30 +94,24 @@ impl GrpcDefinition {
     /// Store paths inside `collection` relative to it, so the collection
     /// keeps working when it is renamed, moved or shared.
     pub fn relative_to(&self, collection: &Path) -> Self {
-        let relative = |path: &PathBuf| {
+        self.map_paths(|path| {
             path.strip_prefix(collection)
-                .map_or_else(|_| path.clone(), Path::to_path_buf)
-        };
-
-        match self {
-            Self::Reflection => Self::Reflection,
-            Self::ProtoFile { path, import_paths } => Self::ProtoFile {
-                path: relative(path),
-                import_paths: import_paths.iter().map(relative).collect(),
-            },
-        }
+                .map_or_else(|_| path.to_path_buf(), Path::to_path_buf)
+        })
     }
 
     /// Resolve paths relative to `collection`, so the definition still
     /// loads for a copy of the request kept outside it.
     pub fn resolved_from(&self, collection: &Path) -> Self {
-        let resolved = |path: &PathBuf| collection.join(path);
+        self.map_paths(|path| collection.join(path))
+    }
 
+    fn map_paths(&self, map: impl Fn(&Path) -> PathBuf) -> Self {
         match self {
             Self::Reflection => Self::Reflection,
             Self::ProtoFile { path, import_paths } => Self::ProtoFile {
-                path: resolved(path),
-                import_paths: import_paths.iter().map(resolved).collect(),
+                path: map(path),
+                import_paths: import_paths.iter().map(|path| map(path)).collect(),
             },
         }
     }
@@ -132,9 +126,7 @@ impl GrpcRequest {
             _ => self.tls,
         }
     }
-}
 
-impl GrpcRequest {
     /// Turn TLS on or off, switching a scheme in the URL to match.
     pub fn set_tls(&mut self, tls: bool) {
         self.tls = tls;
@@ -146,7 +138,7 @@ impl GrpcRequest {
     }
 }
 
-pub(crate) fn scheme(url: &str) -> Option<&str> {
+fn scheme(url: &str) -> Option<&str> {
     url.trim()
         .split_once("://")
         .map(|(scheme, _)| scheme)

@@ -3,19 +3,14 @@ use std::time::Duration;
 use collection::SavedLocation;
 use environment::EnvironmentSessions;
 use futures::{FutureExt as _, StreamExt as _};
-use gpui_kit::base::{Tab, Tabs};
+use gpui_kit::base::Tabs;
 use gpui_kit::component::{
     button::*,
-    input::{
-        Editor, EditorState, Input, InputEvent, InputGroup, InputGroupAddon,
-        InputGroupAddonAlignment, InputState,
-    },
-    resizable::{ResizableState, resizable_panel, v_resizable},
-    scroll::ScrollableElement as _,
+    input::{Input, InputGroup, InputState},
+    resizable::ResizableState,
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use preferences::Preferences;
 use request::{
     Auth, Field, RequestVariables, WebSocketConnection, WebSocketEvent, WebSocketEventKind,
     WebSocketRequest,
@@ -26,11 +21,15 @@ use uuid::Uuid;
 use super::message_log::MessageLog;
 use crate::actions::SendRequest;
 use crate::auth_editor::{AuthChanged, AuthEditor, AuthTarget, Inherited};
-use crate::request_draft::{FieldsChanged, RequestFields, request_header};
+use crate::cite::{self, AddToAgent, CiteOrigin, CiteSource, Quote};
+use crate::draft::{self, CachedView};
+use crate::request_draft::{
+    FieldsChanged, RequestFields, VariableEditor, VariableField, draft_address,
+};
 use crate::storage::Storage;
-use crate::variable_input::{VariableInput, VariableTarget, with_variables};
+use crate::variable_input::with_variables;
 use crate::variables::VariableScope;
-use crate::{Environments, RequestEnded, RequestSent};
+use crate::{Environments, RequestEnded, RequestSent, request_settings, ui};
 
 /// The most events shown per update. A fast stream is drawn in batches
 /// instead of once for every message.
@@ -155,14 +154,13 @@ pub struct WebSocketDraft {
     saved_request: WebSocketRequest,
     pub(crate) section: WebSocketSection,
     pub(super) connection: Connection,
-    pub(crate) url: Option<Entity<InputState>>,
+    pub(crate) url: Option<VariableField>,
     /// Whether the open connection was made with other settings or
     /// variable values than connecting now would use.
     reconnect_needed: bool,
     /// The variables that comparison resolves with and the session revision
     /// they were read at, so edits do not read the environment files again.
     reconnect_variables: Option<(u64, RequestVariables)>,
-    url_completion: Option<Entity<VariableInput>>,
     /// Whether Connect found no URL to connect to. The URL says so until it
     /// is edited.
     url_missing: bool,
@@ -173,9 +171,7 @@ pub struct WebSocketDraft {
     /// The collection's authorization, which the request sends while it
     /// inherits it. Read again when the tab is shown.
     inherited: Option<Inherited>,
-    pub(crate) message: Option<Entity<EditorState>>,
-    pub(super) message_vim: Option<Entity<crate::vim::Vim>>,
-    message_completion: Option<Entity<VariableInput>>,
+    pub(crate) message: Option<VariableEditor>,
     message_json_valid: bool,
     message_task: Option<Task<()>>,
     pub(super) timeout: Option<Entity<InputState>>,
@@ -183,8 +179,8 @@ pub struct WebSocketDraft {
     variable_sessions: EnvironmentSessions,
     pub(crate) log: Entity<MessageLog>,
     split: Entity<ResizableState>,
-    address: Entity<WebSocketAddress>,
-    configuration: Entity<WebSocketConfiguration>,
+    address: Entity<CachedView<Self>>,
+    configuration: Entity<CachedView<Self>>,
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
@@ -201,22 +197,8 @@ impl WebSocketDraft {
         environments: Option<Entity<Environments>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let environment_path = storage.location().map(SavedLocation::environment_path);
-        // Switching the active environment changes which references resolve.
-        let mut subscriptions: Vec<Subscription> = environments
-            .iter()
-            .map(|environments| {
-                cx.observe(environments, |this: &mut Self, _, cx| {
-                    this.variables.update(cx, |scope, cx| scope.changed(cx));
-                })
-            })
-            .collect();
-        let variables = cx.new(|_| VariableScope {
-            session: sessions.for_path(environment_path.as_deref()),
-            path: environment_path,
-            environments,
-            names: None,
-        });
+        let (variables, env_sub) = draft::variable_scope(&storage, &sessions, environments, cx);
+        let mut subscriptions: Vec<Subscription> = env_sub.into_iter().collect();
         // Variables and the collection's authorization decide what
         // connecting would use, as edits to the request do.
         subscriptions.push(cx.observe(&variables, |this: &mut Self, _, cx| {
@@ -228,8 +210,8 @@ impl WebSocketDraft {
         let owner = cx.weak_entity();
         let log = cx.new(|cx| MessageLog::new(owner.clone(), cx));
         let split = cx.new(|_| ResizableState::default());
-        let address = cx.new(|_| WebSocketAddress(owner.clone()));
-        let configuration = cx.new(|_| WebSocketConfiguration(owner));
+        let address = CachedView::new(owner.clone(), Self::render_address, cx);
+        let configuration = CachedView::new(owner, Self::render_configuration, cx);
 
         Self {
             storage,
@@ -247,13 +229,10 @@ impl WebSocketDraft {
             url: None,
             reconnect_needed: false,
             reconnect_variables: None,
-            url_completion: None,
             url_missing: false,
             params: None,
             headers: None,
             message: None,
-            message_vim: None,
-            message_completion: None,
             message_json_valid: false,
             message_task: None,
             timeout: None,
@@ -270,29 +249,21 @@ impl WebSocketDraft {
     /// The authorization the request sends: its own, or its collection's
     /// while it inherits it.
     fn effective_auth(&self) -> Auth {
-        match (&self.request.auth, &self.inherited) {
-            (Auth::Inherit, Some(inherited)) => inherited.auth.clone(),
-            (auth, _) => auth.clone(),
-        }
+        draft::effective_auth(&self.request.auth, self.inherited.as_ref())
     }
 
     /// Read the collection's authorization again, which another tab may
     /// have changed.
     fn refresh_inherited(&mut self, cx: &mut Context<Self>) {
-        let inherited = self.storage.location().map(|location| Inherited {
-            name: location.collection_name().into(),
-            auth: self.variables.read(cx).collection_auth(),
-        });
-        if inherited == self.inherited {
-            return;
+        if draft::update_inherited(
+            &mut self.inherited,
+            &self.storage,
+            &self.variables,
+            self.auth.as_ref(),
+            cx,
+        ) {
+            self.refresh_handshake_headers(cx);
         }
-
-        self.inherited = inherited;
-        if let Some(auth) = &self.auth {
-            let inherited = self.inherited.clone();
-            auth.update(cx, |auth, cx| auth.set_inherited(inherited, cx));
-        }
-        self.refresh_handshake_headers(cx);
     }
 
     fn auth_editor(&mut self, cx: &mut Context<Self>) -> Entity<AuthEditor> {
@@ -331,12 +302,8 @@ impl WebSocketDraft {
     /// Follow the saved request to its current file and name.
     pub fn set_location(&mut self, location: SavedLocation, cx: &mut Context<Self>) {
         let path = Some(location.environment_path());
-        let session = self.variable_sessions.for_path(path.as_deref());
-
         self.variables.update(cx, |scope, cx| {
-            scope.path = path;
-            scope.session = session;
-            scope.changed(cx);
+            scope.set_path(path, &self.variable_sessions, cx)
         });
 
         self.storage = Storage::Saved(location);
@@ -365,19 +332,15 @@ impl WebSocketDraft {
         self.url_state(window, cx);
 
         match self.section {
-            WebSocketSection::Message => {
-                self.message_state(window, cx);
-            }
+            WebSocketSection::Message => drop(self.message_state(window, cx)),
             WebSocketSection::Params | WebSocketSection::Headers => {
-                self.fields_state(window, cx);
+                drop(self.fields_state(window, cx))
             }
             WebSocketSection::Auth => {
                 self.auth_editor(cx)
                     .update(cx, |auth, cx| auth.prepare(window, cx));
             }
-            WebSocketSection::Settings => {
-                self.timeout_state(window, cx);
-            }
+            WebSocketSection::Settings => drop(self.timeout_state(window, cx)),
         }
 
         self.log.update(cx, |log, cx| log.prepare(window, cx));
@@ -441,10 +404,7 @@ impl WebSocketDraft {
         self.prepare(window, cx);
 
         let variables = self.variables.read(cx).request_variables(cx);
-        let preferences = cx
-            .try_global::<Preferences>()
-            .map(|preferences| preferences.request.clone())
-            .unwrap_or_default();
+        let preferences = request_settings::preferences(cx);
         // History keeps the authorization that was sent, as for HTTP.
         let opened = ConnectionTarget::new(&self.request, &variables);
         self.reconnect_variables = None;
@@ -614,47 +574,36 @@ impl WebSocketDraft {
     /// Puts the cursor in the URL with its text selected, as a browser's
     /// address bar does.
     pub fn focus_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.url_state(window, cx);
-
-        url.update(cx, |url, cx| {
-            url.select_all(window, cx);
-            url.focus(window, cx);
-        });
+        self.url_state(window, cx).focus_selected(window, cx);
     }
 
     pub(crate) fn url_state(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let scope = self.variables.clone();
+    ) -> VariableField {
+        if let Some(url) = &self.url {
+            return url.clone();
+        }
 
-        self.url
-            .get_or_insert_with(|| {
-                let url = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("Enter a ws:// or wss:// URL")
-                        .default_value(self.request.url.clone())
-                });
-                self.url_completion = Some(cx.new(|cx| {
-                    VariableInput::new(VariableTarget::Input(url.clone()), scope, window, cx)
-                }));
-                self._subscriptions.push(cx.subscribe(
-                    &url,
-                    |this, input, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.request.url = input.read(cx).value().to_string();
-                            this.url_missing = false;
-                            this.refresh_handshake_headers(cx);
-                            this.refresh_reconnect(cx);
-                            cx.notify();
-                        }
-                    },
-                ));
+        let url = VariableField::new(
+            "Enter a ws:// or wss:// URL",
+            self.request.url.clone(),
+            self.variables.clone(),
+            window,
+            cx,
+        );
+        self._subscriptions
+            .push(url.on_change_in(window, cx, |this, value, _, cx| {
+                this.request.url = value.to_string();
+                this.url_missing = false;
+                this.refresh_handshake_headers(cx);
+                this.refresh_reconnect(cx);
+                cx.notify();
+            }));
+        self.url = Some(url.clone());
 
-                url
-            })
-            .clone()
+        url
     }
 
     fn fields_state(
@@ -703,36 +652,27 @@ impl WebSocketDraft {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<EditorState> {
+    ) -> VariableEditor {
         if let Some(message) = &self.message {
             return message.clone();
         }
 
-        let message = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("json")
-                .line_number(true)
-                .soft_wrap(true)
-                .placeholder("Compose a message")
-                .default_value(self.request.message.clone())
-        });
-        let scope = self.variables.clone();
-        self.message_vim = Some(cx.new(|cx| crate::vim::Vim::new(message.clone(), cx)));
-        self.message_completion = Some(cx.new(|cx| {
-            VariableInput::new(VariableTarget::Editor(message.clone()), scope, window, cx)
-        }));
-        self._subscriptions.push(
-            cx.subscribe(&message, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value();
-                    this.request.message = value.to_string();
-                    this.validate_message(value, cx);
-                    cx.notify();
-                }
-            }),
+        let message = VariableEditor::new(
+            "json",
+            "Compose a message",
+            self.request.message.clone(),
+            self.variables.clone(),
+            window,
+            cx,
         );
+        self._subscriptions
+            .push(message.on_change(cx, |this, value, cx| {
+                this.request.message = value.to_string();
+                this.validate_message(value, cx);
+                cx.notify();
+            }));
         self.message = Some(message.clone());
-        self.validate_message(message.read(cx).value(), cx);
+        self.validate_message(message.editor.read(cx).value(), cx);
 
         message
     }
@@ -760,29 +700,107 @@ impl WebSocketDraft {
             return;
         }
 
-        let Some(message) = &self.message else { return };
-        let text = message.read(cx).value();
-        let source = text.clone();
-        let task = cx.background_executor().spawn(async move {
-            serde_json::from_str::<serde_json::Value>(&text)
-                .and_then(|value| serde_json::to_string_pretty(&value))
-        });
-        self.message_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.message_task = None;
-
-                if let Ok(text) = result
-                    && let Some(message) = &this.message
-                    && message.read(cx).value() == source
-                {
-                    message.update(cx, |message, cx| message.replace_all(text, window, cx));
-                }
-
-                this.notify_controls(cx);
-            });
+        let Some(message) = self.message.as_ref().map(|message| message.editor.clone()) else {
+            return;
+        };
+        self.message_task = Some(ui::format_json_editor(message, window, cx, |this, cx| {
+            this.message_task = None;
+            this.notify_controls(cx);
         }));
         cx.notify();
+    }
+
+    fn timeout_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(timeout) = &self.timeout {
+            return timeout.clone();
+        }
+
+        let timeout = request_settings::timeout_field(
+            self.request.settings.timeout_ms,
+            window,
+            cx,
+            &mut self._subscriptions,
+            |this, timeout, cx| {
+                this.request.settings.timeout_ms = timeout;
+                this.refresh_reconnect(cx);
+                cx.notify();
+            },
+        );
+        self.timeout = Some(timeout.clone());
+
+        timeout
+    }
+
+    fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let timeout = self.timeout_state(window, cx);
+
+        request_settings::rows(
+            [
+                request_settings::timeout_row(
+                    "websocket-timeout",
+                    "Connection timeout",
+                    "How long to wait for the server to accept the connection, in ms. To never time out, set to 0. Empty follows Settings.",
+                    &timeout,
+                    cx,
+                ),
+                request_settings::verify_certificates_row(
+                    "websocket-verify-certificates",
+                    "Verify the server certificate when connecting over a secure connection. Follows Settings until changed here.",
+                    self.request.settings.verify_certificates,
+                    cx.listener(|this, value: &Option<bool>, _, cx| {
+                        this.request.settings.verify_certificates = *value;
+                        this.refresh_reconnect(cx);
+                        cx.notify();
+                    }),
+                    cx,
+                ),
+            ],
+            cx,
+        )
+        .debug_selector(|| "websocket-settings".into())
+        .into_any_element()
+    }
+
+    /// Quote what has focus in the agent's message: the selection in the
+    /// URL, the message or the message log, or the URL.
+    fn add_to_agent(&mut self, _: &AddToAgent, window: &mut Window, cx: &mut Context<Self>) {
+        let quote = self.quote(window, cx);
+        let page = cx.entity_id();
+
+        cite::dispatch_cite(
+            quote,
+            || {
+                CiteOrigin::from_storage(
+                    page,
+                    &self.storage,
+                    format!("WebSocket {}", self.request.url),
+                    None,
+                    self.is_dirty(),
+                )
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn quote(&self, window: &mut Window, cx: &mut App) -> Option<Quote> {
+        if let Some(quote) = cite::quote_input(
+            self.url.as_ref().map(|url| &url.input),
+            CiteSource::Url,
+            window,
+            cx,
+        )
+        .or_else(|| {
+            self.message
+                .as_ref()
+                .and_then(|message| message.quote(CiteSource::Message, None, window, cx))
+        }) {
+            return Some(quote);
+        }
+
+        // The message log is selectable text.
+        cite::quote_selection(CiteSource::Response, window, cx)
+            .or_else(|| Quote::of(CiteSource::Url, &self.request.url, 0..0, None))
     }
 
     fn url_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -799,32 +817,20 @@ impl WebSocketDraft {
                     .flex_1()
                     .min_w_0()
                     .child(with_variables(
-                        self.url_completion.as_ref().unwrap(),
+                        &url.completion,
                         InputGroup::new("websocket-url-group")
                             .invalid(url_missing)
                             .input(
-                                Input::new(&url)
+                                Input::new(&url.input)
                                     .aria_label("WebSocket URL")
                                     .context_menu(crate::cite::editable_field_menu),
                             )
                             .when(url_missing, |group| {
-                                group.addon(
-                                    InputGroupAddon::new("websocket-url-missing")
-                                        .align(InputGroupAddonAlignment::InlineEnd)
-                                        // Shares the empty URL's room, so both
-                                        // shrink in narrow windows.
-                                        .flex_1()
-                                        .min_w_0()
-                                        .justify_end()
-                                        .pr_3()
-                                        .text_color(cx.theme().danger)
-                                        .child(
-                                            div()
-                                                .debug_selector(|| "websocket-url-missing".into())
-                                                .truncate()
-                                                .child("Enter a WebSocket URL"),
-                                        ),
-                                )
+                                group.addon(draft::url_missing_addon(
+                                    "websocket-url-missing",
+                                    "Enter a WebSocket URL",
+                                    cx,
+                                ))
                             }),
                     )),
             )
@@ -880,23 +886,10 @@ impl WebSocketDraft {
             .children(sections.into_iter().map(|(label, section, count)| {
                 let selected = section == self.section;
 
-                Tab::new(label)
+                ui::section_tab(label, selected, cx)
                     .debug_selector(move || format!("websocket-section-{label}"))
-                    .selected(selected)
-                    .accessibility_label(label)
-                    .flex_none()
-                    .h_8()
-                    .px_2()
-                    .gap_1()
-                    .rounded(cx.theme().radius_tokens().md)
-                    .text_color(cx.theme().muted_foreground)
-                    .when(selected, |this| {
-                        this.bg(cx.theme().muted).text_color(cx.theme().foreground)
-                    })
-                    .hover(|this| this.bg(cx.theme().muted))
-                    .child(label)
                     .when(count > 0, |this| {
-                        this.child(crate::section_count::section_count(count, selected, cx))
+                        this.child(ui::section_count(count, selected, cx))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.section = section;
@@ -908,51 +901,19 @@ impl WebSocketDraft {
 
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let message = self.message_state(window, cx);
-        let vim = self.message_vim.clone().unwrap();
-        let mouse_vim = vim.clone();
         let connected = matches!(self.connection, Connection::Connected { .. });
 
         v_flex()
             .size_full()
             .min_h_0()
             .gap_2()
-            .child(
-                div()
-                    .debug_selector(|| "websocket-message".into())
-                    .track_focus(&vim.focus_handle(cx))
-                    .capture_any_mouse_down(move |_, _, cx| {
-                        mouse_vim.update(cx, |vim, _| vim.mouse_down());
-                    })
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        with_variables(
-                            self.message_completion.as_ref().unwrap(),
-                            Editor::new(&message)
-                                .context_menu(crate::cite::editable_field_menu)
-                                .h_full()
-                                .appearance(false)
-                                .bordered(false)
-                                .bg(cx
-                                    .theme()
-                                    .highlight_theme
-                                    .style
-                                    .editor_background
-                                    .unwrap_or_else(|| cx.theme().input_background()))
-                                .text_sm()
-                                .aria_label("WebSocket message"),
-                        )
-                        .h_full(),
-                    )
-                    .child(crate::vim::cursor(&vim)),
-            )
+            .child(message.render("websocket-message", "WebSocket message", cx))
             .child(
                 h_flex()
                     .flex_none()
                     .gap_2()
                     .child(div().flex_1())
-                    .child(vim)
+                    .child(message.vim)
                     .child(
                         Button::new("format-websocket-message")
                             .debug_selector(|| "format-websocket-message".into())
@@ -978,101 +939,40 @@ impl WebSocketDraft {
             )
             .into_any_element()
     }
+
+    fn render_address(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let url_bar = self.url_bar(window, cx);
+
+        draft_address("WS", &self.storage, None, url_bar, cx)
+    }
+
+    fn render_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let content = match self.section {
+            WebSocketSection::Message => self.composer(window, cx),
+            WebSocketSection::Params | WebSocketSection::Headers => {
+                self.fields_state(window, cx).into_any_element()
+            }
+            WebSocketSection::Auth => self.auth_editor(cx).into_any_element(),
+            WebSocketSection::Settings => self.settings(window, cx),
+        };
+
+        draft::section_pane("websocket-section-content", self.section_tabs(cx), content)
+    }
 }
 
 impl Render for WebSocketDraft {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .debug_selector(|| "websocket-draft".into())
-            .on_action(cx.listener(Self::add_to_agent))
-            .size_full()
-            .min_w_0()
-            .px_4()
-            .pb_2()
-            .gap_2()
-            .text_sm()
-            .child(
-                self.address
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h_20().flex_none()),
-            )
-            .child(
-                div().flex_1().min_h_0().overflow_hidden().child(
-                    v_resizable("websocket-split")
-                        .with_state(&self.split)
-                        .child(
-                            resizable_panel()
-                                .size(rems(16.).to_pixels(window.rem_size()))
-                                .size_range(
-                                    rems(10.).to_pixels(window.rem_size())
-                                        ..rems(75.).to_pixels(window.rem_size()),
-                                )
-                                .child(
-                                    self.configuration
-                                        .clone()
-                                        .cached(StyleRefinement::default().size_full()),
-                                ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(rems(12.).to_pixels(window.rem_size())..Pixels::MAX)
-                                .child(self.log.clone()),
-                        ),
-                ),
-            )
-    }
-}
-
-// Like the request draft, cache the editing controls separately from the
-// message log, so a busy stream does not redraw the URL bar and composer.
-struct WebSocketAddress(WeakEntity<WebSocketDraft>);
-
-impl Render for WebSocketAddress {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0
-            .update(cx, |draft, cx| {
-                v_flex()
-                    .size_full()
-                    .gap_2()
-                    .child(request_header("WS", &draft.storage, cx))
-                    .child(draft.url_bar(window, cx))
-            })
-            .unwrap_or_else(|_| div())
-    }
-}
-
-struct WebSocketConfiguration(WeakEntity<WebSocketDraft>);
-
-impl Render for WebSocketConfiguration {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0
-            .update(cx, |draft, cx| {
-                let content = match draft.section {
-                    WebSocketSection::Message => draft.composer(window, cx),
-                    WebSocketSection::Params | WebSocketSection::Headers => {
-                        draft.fields_state(window, cx).into_any_element()
-                    }
-                    WebSocketSection::Auth => draft.auth_editor(cx).into_any_element(),
-                    WebSocketSection::Settings => draft.settings(window, cx),
-                };
-
-                v_flex()
-                    .size_full()
-                    .min_h_0()
-                    .min_w_0()
-                    .gap_2()
-                    .pb_3()
-                    .child(draft.section_tabs(cx))
-                    .child(
-                        div()
-                            .id("websocket-section-content")
-                            .debug_selector(|| "websocket-section-content".into())
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .child(content),
-                    )
-            })
-            .unwrap_or_else(|_| div())
+        draft::draft_layout(
+            "websocket-draft",
+            "websocket-split",
+            &self.split,
+            rems(16.),
+            rems(10.),
+            self.address.clone(),
+            self.configuration.clone(),
+            self.log.clone(),
+            window,
+        )
+        .on_action(cx.listener(Self::add_to_agent))
     }
 }

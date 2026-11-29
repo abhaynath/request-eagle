@@ -1,7 +1,7 @@
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Error, Result, bail};
 use collection::CollectionRegistry;
 use flow::{BlockKind, BlockType, Flow, FlowLibrary, RunEvent, RunOptions, SavedRequest};
-use request::{Request, RequestExecutor};
+use request::Request;
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -10,124 +10,85 @@ use std::{
     time::Duration,
 };
 
-use crate::collections::{load, lock_for_edit, read};
-use crate::commands::Command;
+use crate::{
+    Storage,
+    collections::{check_skipped, load, lock_for_edit, read},
+    execution,
+};
 
 /// The most Log values a run returns. Later ones are counted, not returned.
 const MAX_LOGS: usize = 1000;
 
-/// Flows are saved in `directory`; their HTTP Request blocks send the saved
-/// requests of the collections in `collections`.
-pub async fn dispatch(
-    directory: &Path,
-    collections: &Path,
-    preferences: &preferences::PreferencesFile,
-    cookies: &Path,
-    command: Command,
-) -> Result<Value> {
-    match command {
-        Command::FlowsBlocks {} => Ok(blocks()),
-        Command::FqlEvaluate {
-            expression,
-            input,
-            bindings,
-        } => evaluate(&expression, input, bindings),
-        Command::FlowsList { query } => {
-            // Flows that 0.1.22 saved in collections are listed too.
-            read(collections, directory);
-            let library = load_library(directory)?;
-            let query = query.to_lowercase();
+pub fn list(storage: &Storage, query: &str) -> Result<Value> {
+    // Flows that 0.1.22 saved in collections are listed too.
+    read(storage);
+    let library = load_library(&storage.flows)?;
+    let query = query.to_lowercase();
 
-            let flows: Vec<Value> = library
-                .flows()
-                .iter()
-                .filter(|saved| saved.name.to_lowercase().contains(&query))
-                .map(|saved| {
-                    json!({
-                        "path": saved.path, "id": saved.id, "name": saved.name,
-                        "blocks": saved.flow.blocks.len(),
-                    })
-                })
-                .collect();
-            Ok(json!(flows))
-        }
-        // Loading the collections first moves the flows that 0.1.22 saved
-        // in them, so the flows read next include them.
-        Command::FlowsGet { path } => {
-            let registry = load(collections, directory)?;
-            let library = load_library(directory)?;
-            flow_json(&library, &registry, &path)
-        }
-        Command::FlowsCreate { name, flow } => {
-            let _lock = lock_for_edit(directory)?;
-            let registry = load(collections, directory)?;
-            let mut library = load_library(directory)?;
+    let flows: Vec<Value> = library
+        .flows()
+        .iter()
+        .filter(|saved| saved.name.to_lowercase().contains(&query))
+        .map(|saved| {
+            json!({
+                "path": saved.path,
+                "id": saved.id,
+                "name": saved.name,
+                "blocks": saved.flow.blocks.len(),
+            })
+        })
+        .collect();
+    Ok(json!(flows))
+}
 
-            let flow = flow.unwrap_or_else(Flow::starter);
-            flow.check().map_err(|error| anyhow!(error))?;
-            let path = library.create(&name, flow)?;
-            flow_json(&library, &registry, &path)
-        }
-        Command::FlowsUpdate {
-            path,
-            expected_id,
-            flow,
-        } => {
-            let _lock = lock_for_edit(directory)?;
-            let registry = load(collections, directory)?;
-            let mut library = load_library(directory)?;
+// Loading the collections first moves the flows that 0.1.22 saved
+// in them, so the flows read next include them.
+pub fn get(storage: &Storage, path: &Path) -> Result<Value> {
+    let registry = load(storage)?;
+    let library = load_library(&storage.flows)?;
+    flow_json(&library, &registry, path)
+}
 
-            flow.check().map_err(|error| anyhow!(error))?;
-            library.update(&path, &expected_id, flow)?;
-            flow_json(&library, &registry, &path)
-        }
-        Command::FlowsRename {
-            path,
-            expected_id,
-            name,
-        } => {
-            let _lock = lock_for_edit(directory)?;
-            read(collections, directory);
-            let mut library = load_library(directory)?;
+pub fn create(storage: &Storage, name: &str, flow: Option<Flow>) -> Result<Value> {
+    let _lock = lock_for_edit(&storage.flows)?;
+    let registry = load(storage)?;
+    let mut library = load_library(&storage.flows)?;
 
-            library.rename(&path, &expected_id, &name)?;
-            let saved = library.get(&path).context("Renamed flow was not found")?;
-            Ok(json!({"path": saved.path, "id": saved.id, "name": saved.name}))
-        }
-        Command::FlowsDelete { path, confirm } => {
-            if !confirm {
-                bail!("Set confirm=true to permanently delete this flow");
-            }
+    let flow = flow.unwrap_or_else(Flow::starter);
+    flow.check().map_err(Error::msg)?;
+    let path = library.create(name, flow)?;
+    flow_json(&library, &registry, &path)
+}
 
-            let _lock = lock_for_edit(directory)?;
-            read(collections, directory);
-            let mut library = load_library(directory)?;
+pub fn update(storage: &Storage, path: &Path, expected_id: &str, flow: Flow) -> Result<Value> {
+    let _lock = lock_for_edit(&storage.flows)?;
+    let registry = load(storage)?;
+    let mut library = load_library(&storage.flows)?;
 
-            library.delete(&path)?;
-            Ok(json!({"path": path}))
-        }
-        Command::FlowsRun {
-            path,
-            input,
-            trust_scripts,
-            variables,
-            timeout_ms,
-        } => {
-            run(
-                directory,
-                collections,
-                preferences,
-                cookies,
-                &path,
-                input,
-                trust_scripts,
-                variables,
-                timeout_ms,
-            )
-            .await
-        }
-        _ => bail!("Expected a flow operation"),
+    flow.check().map_err(Error::msg)?;
+    library.update(path, expected_id, flow)?;
+    flow_json(&library, &registry, path)
+}
+
+pub fn rename(storage: &Storage, path: &Path, expected_id: &str, name: &str) -> Result<Value> {
+    let _lock = lock_for_edit(&storage.flows)?;
+    read(storage);
+    let mut library = load_library(&storage.flows)?;
+
+    library.rename(path, expected_id, name)?;
+    let saved = library.get(path).context("Renamed flow was not found")?;
+    Ok(json!({"path": saved.path, "id": saved.id, "name": saved.name}))
+}
+
+pub fn delete(storage: &Storage, path: &Path, confirm: bool) -> Result<Value> {
+    if !confirm {
+        bail!("Set confirm=true to permanently delete this flow");
     }
+
+    let _lock = lock_for_edit(&storage.flows)?;
+    read(storage);
+    load_library(&storage.flows)?.delete(path)?;
+    Ok(json!({"path": path}))
 }
 
 fn load_library(directory: &Path) -> Result<FlowLibrary> {
@@ -135,15 +96,13 @@ fn load_library(directory: &Path) -> Result<FlowLibrary> {
     // Like collections, the app leaves unreadable flows out, so the CLI is
     // where agents learn which files to fix. Commands must not act on an
     // incomplete view of the flows.
-    if !library.skipped().is_empty() {
-        let files = library
+    check_skipped(
+        "flows",
+        library
             .skipped()
             .iter()
-            .map(|skipped| format!("{}\n{}", skipped.path.display(), skipped.error))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        bail!("Could not load these flows. Fix or remove them first.\n\n{files}");
-    }
+            .map(|skipped| (skipped.path.as_path(), skipped.error.as_str())),
+    )?;
 
     for saved in library.flows() {
         saved
@@ -166,7 +125,10 @@ fn flow_json(library: &FlowLibrary, registry: &CollectionRegistry, path: &Path) 
         {
             let value = match &file.request {
                 Request::Http(request) => json!({
-                    "name": file.name, "path": file.path, "method": request.method, "url": request.path,
+                    "name": file.name,
+                    "path": file.path,
+                    "method": request.method,
+                    "url": request.path,
                     "variables": flow::request_variables(request, collection.auth()),
                 }),
                 _ => {
@@ -178,12 +140,15 @@ fn flow_json(library: &FlowLibrary, registry: &CollectionRegistry, path: &Path) 
     }
 
     Ok(json!({
-        "path": saved.path, "id": saved.id, "name": saved.name,
-        "flow": saved.flow, "requests": requests,
+        "path": saved.path,
+        "id": saved.id,
+        "name": saved.name,
+        "flow": saved.flow,
+        "requests": requests,
     }))
 }
 
-fn blocks() -> Value {
+pub fn blocks() -> Value {
     let blocks: Vec<Value> = BlockType::ALL
         .iter()
         .map(|block_type| {
@@ -218,21 +183,14 @@ fn blocks() -> Value {
     })
 }
 
-fn evaluate(source: &str, input: Option<Value>, values: HashMap<String, Value>) -> Result<Value> {
-    let mut bindings = fql::Bindings::default();
-    for (name, value) in values {
-        bindings.insert(name, value);
-    }
-
-    let expression = fql::Expression::parse(source).map_err(|error| anyhow!("{error}"))?;
-    let result = expression
-        .evaluate(input.as_ref(), &bindings)
-        .map_err(|error| anyhow!("{error}"))?;
-
-    Ok(match result {
-        Some(result) => json!({"defined": true, "result": result}),
-        None => json!({"defined": false, "result": null}),
-    })
+pub fn evaluate(
+    source: &str,
+    input: Option<Value>,
+    values: HashMap<String, Value>,
+) -> Result<Value> {
+    let bindings: fql::Bindings = values.into_iter().collect();
+    let result = fql::evaluate(source, input.as_ref(), &bindings)?;
+    Ok(json!({"defined": result.is_some(), "result": result}))
 }
 
 /// The last run of a block.
@@ -260,9 +218,11 @@ impl Report {
             RunEvent::Log { block, value, at } => {
                 self.logged += 1;
                 if self.logs.len() < MAX_LOGS {
-                    self.logs.push(
-                        json!({"block": block, "value": value, "at_ms": at.as_secs_f64() * 1000.}),
-                    );
+                    self.logs.push(json!({
+                        "block": block,
+                        "value": value,
+                        "at_ms": at.as_secs_f64() * 1000.,
+                    }));
                 }
             }
             RunEvent::Finished(run) => {
@@ -283,22 +243,18 @@ impl Report {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    directory: &Path,
-    collections: &Path,
-    preferences: &preferences::PreferencesFile,
-    cookies: &Path,
+pub async fn run(
+    storage: &Storage,
     path: &Path,
     input: Option<Value>,
     trust_scripts: bool,
     variables: HashMap<String, String>,
     timeout_ms: Option<u64>,
 ) -> Result<Value> {
-    let registry = load(collections, directory)?;
-    let library = load_library(directory)?;
+    let registry = load(storage)?;
+    let library = load_library(&storage.flows)?;
     let entry = library.get(path).context("Unknown saved flow path")?;
-    entry.flow.check().map_err(|error| anyhow!(error))?;
+    entry.flow.check().map_err(Error::msg)?;
 
     let mut requests = HashMap::new();
     let mut sessions: HashMap<PathBuf, environment::EnvironmentSession> = HashMap::new();
@@ -346,12 +302,9 @@ async fn run(
         );
     }
 
-    let settings = preferences.request_preferences().await?;
-    let jar = crate::execution::cookie_jar(cookies, &settings)?;
-    let mut executor = RequestExecutor::new(&settings)?;
-    if let Some(jar) = &jar {
-        executor = executor.with_cookie_jar(jar.clone());
-    }
+    let settings = storage.preferences.request_preferences().await?;
+    let jar = execution::cookie_jar(&storage.cookies, &settings)?;
+    let executor = execution::executor_with_cookies(&settings, jar.as_ref())?;
 
     let options = RunOptions {
         input,
@@ -371,7 +324,7 @@ async fn run(
         },
     )
     .await;
-    crate::execution::save(jar.as_ref())?;
+    execution::save(jar.as_ref())?;
 
     Ok(run_json(path, &entry.flow, summary, report, timeout))
 }
@@ -410,7 +363,7 @@ fn run_json(
         })
         .collect();
 
-    let (status, stopped, block_runs, failures, elapsed) = match &summary {
+    let (status, stopped, outputs, block_runs, failures, elapsed) = match summary {
         Some(summary) => (
             if summary.stopped.is_some() {
                 "stopped"
@@ -419,7 +372,8 @@ fn run_json(
             } else {
                 "succeeded"
             },
-            summary.stopped.clone(),
+            summary.stopped,
+            summary.outputs,
             summary.block_runs,
             summary.failures,
             summary.elapsed,
@@ -430,6 +384,7 @@ fn run_json(
                 "Stopped after {} ms; set timeout_ms to wait longer",
                 timeout.as_millis()
             )),
+            report.outputs,
             blocks
                 .iter()
                 .map(|block| block["runs"].as_u64().unwrap_or(0) as usize)
@@ -446,7 +401,7 @@ fn run_json(
         "path": path,
         "status": status,
         "stopped": stopped,
-        "outputs": summary.map(|summary| summary.outputs).unwrap_or(report.outputs),
+        "outputs": outputs,
         "elapsed_ms": elapsed.as_secs_f64() * 1000.,
         "block_runs": block_runs,
         "failures": failures,

@@ -137,8 +137,8 @@ fn body(request: &HttpRequest, size: usize, cx: &App) -> Div {
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
                             "Showing the first {} of {}.",
-                            super::metadata::size_label(text.len()),
-                            super::metadata::size_label(size)
+                            crate::ui::size_label(text.len()),
+                            crate::ui::size_label(size)
                         )),
                 )
             }),

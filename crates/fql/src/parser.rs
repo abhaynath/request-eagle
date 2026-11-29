@@ -3,7 +3,7 @@
 
 use regex::RegexBuilder;
 
-use crate::ast::{Group, Kind, Lambda, Node, Operator};
+use crate::ast::{Kind, Lambda, Node, Operator};
 use crate::error::{Error, Result};
 use crate::lexer::{Lexed, Lexer, Token};
 
@@ -12,15 +12,13 @@ use crate::lexer::{Lexed, Lexer, Token};
 const MAX_DEPTH: usize = 400;
 
 pub(crate) fn parse(source: &str) -> Result<Node> {
+    let mut lexer = Lexer::new(source);
+    let current = lexer.next(true)?;
     let mut parser = Parser {
-        lexer: Lexer::new(source),
-        current: Lexed {
-            token: Token::End,
-            position: 0,
-        },
+        lexer,
+        current,
         depth: 0,
     };
-    parser.current = parser.lexer.next(true)?;
 
     let node = parser.expression(0)?;
     if parser.current.token != Token::End {
@@ -36,22 +34,46 @@ struct Parser {
     depth: usize,
 }
 
+/// Binary operators with their `(left, right)` binding powers.
+fn binary_op(operator: &str) -> Option<(Operator, u8, u8)> {
+    Some(match operator {
+        "*" => (Operator::Multiply, 60, 60),
+        "/" => (Operator::Divide, 60, 60),
+        "%" => (Operator::Remainder, 60, 60),
+        "+" => (Operator::Add, 50, 50),
+        "-" => (Operator::Subtract, 50, 50),
+        "&" => (Operator::Concat, 50, 50),
+        "=" => (Operator::Equal, 40, 40),
+        "!=" => (Operator::NotEqual, 40, 40),
+        "<" => (Operator::Less, 40, 40),
+        "<=" => (Operator::LessOrEqual, 40, 40),
+        ">" => (Operator::Greater, 40, 40),
+        ">=" => (Operator::GreaterOrEqual, 40, 40),
+        "in" => (Operator::In, 40, 40),
+        // The right side of these takes the rest of the expression.
+        "??" => (Operator::Coalesce, 40, 0),
+        "?:" => (Operator::Default, 40, 0),
+        "and" => (Operator::And, 30, 30),
+        "or" => (Operator::Or, 25, 25),
+        _ => return None,
+    })
+}
+
 /// How tightly an operator binds what is on its left.
 fn binding_power(token: &Token) -> u8 {
-    match token {
-        Token::Operator(operator) => match *operator {
-            "." => 75,
-            "[" | "(" | "@" | "#" => 80,
-            "{" => 70,
-            "*" | "/" | "%" => 60,
-            "+" | "-" | "&" => 50,
-            "=" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "~>" | "^" | "?:" | "??" => 40,
-            "and" => 30,
-            "or" => 25,
-            "?" => 20,
-            ":=" => 10,
-            _ => 0,
-        },
+    let Token::Operator(operator) = token else {
+        return 0;
+    };
+    if let Some((_, left, _)) = binary_op(operator) {
+        return left;
+    }
+    match *operator {
+        "[" | "(" | "@" | "#" => 80,
+        "." => 75,
+        "{" => 70,
+        "~>" | "^" => 40,
+        "?" => 20,
+        ":=" => 10,
         _ => 0,
     }
 }
@@ -59,11 +81,7 @@ fn binding_power(token: &Token) -> u8 {
 /// Whether the token after `token` starts an operand, where `/` begins a
 /// regular expression.
 fn expects_operand(token: &Token) -> bool {
-    match token {
-        Token::Operator(operator) => !matches!(*operator, ")" | "]" | "}"),
-        Token::End => false,
-        _ => false,
-    }
+    matches!(token, Token::Operator(operator) if !matches!(*operator, ")" | "]" | "}"))
 }
 
 impl Parser {
@@ -73,11 +91,20 @@ impl Parser {
     }
 
     fn is(&self, operator: &str) -> bool {
-        self.current.token == Token::Operator(operator_static(operator))
+        matches!(self.current.token, Token::Operator(current) if current == operator)
+    }
+
+    fn eat(&mut self, operator: &str) -> Result<bool> {
+        if self.is(operator) {
+            self.advance()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn expect(&mut self, operator: &'static str) -> Result<Lexed> {
-        if self.current.token == Token::Operator(operator) {
+        if self.is(operator) {
             return self.advance();
         }
 
@@ -111,6 +138,25 @@ impl Parser {
                 format!("Syntax error: {}", describe(token)),
             ),
         }
+    }
+
+    fn comma_list<T>(
+        &mut self,
+        close: &'static str,
+        allow_empty: bool,
+        mut item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        if !(allow_empty && self.is(close)) {
+            loop {
+                items.push(item(self)?);
+                if !self.eat(",")? {
+                    break;
+                }
+            }
+        }
+        self.expect(close)?;
+        Ok(items)
     }
 
     fn expression(&mut self, right_power: u8) -> Result<Node> {
@@ -178,49 +224,34 @@ impl Parser {
                 let mut expressions = Vec::new();
                 while !self.is(")") {
                     expressions.push(self.expression(0)?);
-                    if !self.is(";") {
+                    if !self.eat(";")? {
                         break;
                     }
-                    self.advance()?;
                 }
                 self.expect(")")?;
                 node(Kind::Block(expressions))
             }
-            Token::Operator("[") => {
-                let mut items = Vec::new();
-                if !self.is("]") {
-                    loop {
-                        let item = self.expression(0)?;
-                        if self.is("..") {
-                            let range = self.advance()?;
-                            let end = self.expression(0)?;
-                            items.push(Node::new(
-                                Kind::Range(Box::new(item), Box::new(end)),
-                                range.position,
-                            ));
-                        } else {
-                            items.push(item);
-                        }
-                        if !self.is(",") {
-                            break;
-                        }
-                        self.advance()?;
-                    }
+            Token::Operator("[") => node(Kind::Array(self.comma_list("]", true, |parser| {
+                let item = parser.expression(0)?;
+                if parser.is("..") {
+                    let range = parser.advance()?;
+                    Ok(Node::new(
+                        Kind::Range(Box::new(item), Box::new(parser.expression(0)?)),
+                        range.position,
+                    ))
+                } else {
+                    Ok(item)
                 }
-                self.expect("]")?;
-                node(Kind::Array(items))
-            }
+            })?)),
             Token::Operator("{") => node(Kind::Object(self.pairs()?)),
             Token::Operator("|") => {
                 let pattern = self.expression(0)?;
                 self.expect("|")?;
                 let update = self.expression(0)?;
-                let delete = if self.is(",") {
-                    self.advance()?;
-                    Some(Box::new(self.expression(0)?))
-                } else {
-                    None
-                };
+                let delete = self
+                    .eat(",")?
+                    .then(|| self.expression(0).map(Box::new))
+                    .transpose()?;
                 self.expect("|")?;
                 node(Kind::Transform {
                     pattern: Box::new(pattern),
@@ -250,42 +281,23 @@ impl Parser {
             return Err(Error::at("S0201", position, "Syntax error"));
         };
 
-        let binary =
-            |parser: &mut Self, operator: Operator, power: u8, left: Node| -> Result<Node> {
-                let rhs = parser.expression(power)?;
-                Ok(Node::new(
-                    Kind::Binary {
-                        operator,
-                        lhs: Box::new(left),
-                        rhs: Box::new(rhs),
-                    },
-                    position,
-                ))
-            };
+        if let Some((operator, _, right_power)) = binary_op(operator) {
+            let rhs = self.expression(right_power)?;
+            return Ok(Node::new(
+                Kind::Binary {
+                    operator,
+                    lhs: Box::new(left),
+                    rhs: Box::new(rhs),
+                },
+                position,
+            ));
+        }
 
         match operator {
             "." => {
                 let rest = self.expression(75)?;
                 join_path(left, rest, position)
             }
-            "+" => binary(self, Operator::Add, 50, left),
-            "-" => binary(self, Operator::Subtract, 50, left),
-            "*" => binary(self, Operator::Multiply, 60, left),
-            "/" => binary(self, Operator::Divide, 60, left),
-            "%" => binary(self, Operator::Remainder, 60, left),
-            "=" => binary(self, Operator::Equal, 40, left),
-            "!=" => binary(self, Operator::NotEqual, 40, left),
-            "<" => binary(self, Operator::Less, 40, left),
-            "<=" => binary(self, Operator::LessOrEqual, 40, left),
-            ">" => binary(self, Operator::Greater, 40, left),
-            ">=" => binary(self, Operator::GreaterOrEqual, 40, left),
-            "&" => binary(self, Operator::Concat, 50, left),
-            "and" => binary(self, Operator::And, 30, left),
-            "or" => binary(self, Operator::Or, 25, left),
-            "in" => binary(self, Operator::In, 40, left),
-            // The right side of these takes the rest of the expression.
-            "??" => binary(self, Operator::Coalesce, 0, left),
-            "?:" => binary(self, Operator::Default, 0, left),
             "~>" => {
                 let rhs = self.expression(40)?;
                 Ok(Node::new(
@@ -298,12 +310,10 @@ impl Parser {
             }
             "?" => {
                 let then = self.expression(0)?;
-                let otherwise = if self.is(":") {
-                    self.advance()?;
-                    Some(Box::new(self.expression(0)?))
-                } else {
-                    None
-                };
+                let otherwise = self
+                    .eat(":")?
+                    .then(|| self.expression(0).map(Box::new))
+                    .transpose()?;
                 Ok(Node::new(
                     Kind::Condition {
                         condition: Box::new(left),
@@ -342,29 +352,19 @@ impl Parser {
                         "Each step can only have one grouping expression",
                     ));
                 }
-                left.group = Some(Group { pairs });
+                left.group = Some(pairs);
                 Ok(left)
             }
             "^" => {
                 self.expect("(")?;
-                let mut terms = Vec::new();
-                loop {
-                    let descending = if self.is("<") {
-                        self.advance()?;
+                let terms = self.comma_list(")", false, |parser| {
+                    let descending = if parser.eat("<")? {
                         false
-                    } else if self.is(">") {
-                        self.advance()?;
-                        true
                     } else {
-                        false
+                        parser.eat(">")?
                     };
-                    terms.push((self.expression(0)?, descending));
-                    if !self.is(",") {
-                        break;
-                    }
-                    self.advance()?;
-                }
-                self.expect(")")?;
+                    Ok((parser.expression(0)?, descending))
+                })?;
 
                 let mut steps = into_steps(left);
                 steps.push(Node::new(Kind::Sort(terms), position));
@@ -392,45 +392,25 @@ impl Parser {
     }
 
     fn pairs(&mut self) -> Result<Vec<(Node, Node)>> {
-        let mut pairs = Vec::new();
-        if !self.is("}") {
-            loop {
-                let key = self.expression(0)?;
-                self.expect(":")?;
-                let value = self.expression(0)?;
-                pairs.push((key, value));
-                if !self.is(",") {
-                    break;
-                }
-                self.advance()?;
-            }
-        }
-        self.expect("}")?;
-        Ok(pairs)
+        self.comma_list("}", true, |parser| {
+            let key = parser.expression(0)?;
+            parser.expect(":")?;
+            Ok((key, parser.expression(0)?))
+        })
     }
 
     fn call(&mut self, procedure: Node, position: usize) -> Result<Node> {
-        let mut arguments = Vec::new();
-        if !self.is(")") {
-            loop {
-                if self.is("?") {
-                    let placeholder = self.advance()?;
-                    arguments.push(Node::new(Kind::Placeholder, placeholder.position));
-                } else {
-                    arguments.push(self.expression(0)?);
-                }
-                if !self.is(",") {
-                    break;
-                }
-                self.advance()?;
+        let arguments = self.comma_list(")", true, |parser| {
+            if parser.is("?") {
+                let placeholder = parser.advance()?;
+                Ok(Node::new(Kind::Placeholder, placeholder.position))
+            } else {
+                parser.expression(0)
             }
-        }
-        self.expect(")")?;
+        })?;
 
         // `function($x) { … }`, also written `λ($x)` or, as in Postman, `fn($x)`.
-        let lambda = matches!(&procedure.kind, Kind::Path { steps, .. }
-            if steps.len() == 1 && matches!(&steps[0].kind, Kind::Name(name) if name == "function" || name == "λ" || name == "fn"));
-        if !lambda {
+        if !matches!(procedure.single_name(), Some("function" | "λ" | "fn")) {
             return Ok(Node::new(
                 Kind::Call {
                     procedure: Box::new(procedure),
@@ -440,26 +420,23 @@ impl Parser {
             ));
         }
 
-        let mut parameters = Vec::new();
-        for argument in arguments {
-            match argument.kind {
-                Kind::Variable(name) => parameters.push(name),
-                _ => {
-                    return Err(Error::at(
-                        "S0208",
-                        argument.position,
-                        "Parameters of a function definition must be variables (start with $)",
-                    ));
-                }
-            }
-        }
+        let parameters = arguments
+            .into_iter()
+            .map(|argument| match argument.kind {
+                Kind::Variable(name) => Ok(name),
+                _ => Err(Error::at(
+                    "S0208",
+                    argument.position,
+                    "Parameters of a function definition must be variables (start with $)",
+                )),
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // A signature such as `<n-n:n>` documents the parameters' types.
         if self.is("<") {
             let mut depth = 0;
             loop {
-                let token = self.advance()?;
-                match token.token {
+                match self.advance()?.token {
                     Token::Operator("<") => depth += 1,
                     Token::Operator(">") => depth -= 1,
                     Token::End => return Err(self.unexpected()),
@@ -481,12 +458,9 @@ impl Parser {
         ))
     }
 
-    fn filter(&mut self, left: Node, position: usize) -> Result<Node> {
-        let mut left = left;
-
+    fn filter(&mut self, mut left: Node, position: usize) -> Result<Node> {
         // `[]` keeps a single result in an array.
-        if self.is("]") {
-            self.advance()?;
+        if self.eat("]")? {
             match &mut left.kind {
                 Kind::Path {
                     steps,
@@ -522,18 +496,6 @@ impl Parser {
 
         Ok(left)
     }
-}
-
-fn operator_static(operator: &str) -> &'static str {
-    const ALL: [&str; 35] = [
-        ".", "[", "]", "{", "}", "(", ")", ",", "@", "#", ";", ":", "?", "+", "-", "*", "/", "%",
-        "|", "=", "<", ">", "^", "..", ":=", "!=", ">=", "<=", "**", "~>", "?:", "??", "&", "and",
-        "or",
-    ];
-    ALL.iter()
-        .find(|candidate| **candidate == operator)
-        .copied()
-        .unwrap_or("")
 }
 
 fn describe(token: &Token) -> String {
@@ -603,15 +565,12 @@ fn join_path(left: Node, mut rest: Node, position: usize) -> Result<Node> {
     }
 
     // Array constructors at either end of a path keep their arrays.
-    if let Some(first) = steps.first_mut()
-        && matches!(first.kind, Kind::Array(_))
-    {
-        first.cons_array = true;
-    }
-    if let Some(last) = steps.last_mut()
-        && matches!(last.kind, Kind::Array(_))
-    {
-        last.cons_array = true;
+    for index in [0, steps.len().saturating_sub(1)] {
+        if let Some(step) = steps.get_mut(index)
+            && matches!(step.kind, Kind::Array(_))
+        {
+            step.cons_array = true;
+        }
     }
 
     Ok(path(steps, position))
@@ -640,8 +599,7 @@ fn bind_step(left: Node, focus: bool, name: String, position: usize) -> Result<N
         step.focus = Some(name);
     } else {
         // Filters of a step that was not in a path apply to its items.
-        let mut predicates = std::mem::take(&mut step.predicates);
-        step.stages.append(&mut predicates);
+        step.stages.append(&mut step.predicates);
         if step.stages.is_empty() {
             step.index = Some(name);
         } else {

@@ -1,11 +1,7 @@
 use std::rc::Rc;
 
-use gpui_kit::base::{ElementExt as _, Tab, Tabs, TextSelectionScopeId};
-use gpui_kit::component::{
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
-    kbd::Kbd,
-    *,
-};
+use gpui_kit::base::{ElementExt as _, Tabs, TextSelectionScopeId};
+use gpui_kit::component::*;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use request::{
     ErrorSummary, Execution, ExecutionError, ExecutionFailure, HeaderMap, HttpMetrics,
@@ -17,6 +13,7 @@ use super::content::ResponseContent;
 use super::events::EventLog;
 use super::scripts::{ShowScriptLine, script_results};
 use crate::actions::SendRequest;
+use crate::ui;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Section {
@@ -61,6 +58,16 @@ pub(super) enum ResponseState {
     },
 }
 
+impl ResponseState {
+    fn failed(summary: ErrorSummary) -> Self {
+        Self::Failed {
+            summary,
+            details_open: false,
+            details_copied: false,
+        }
+    }
+}
+
 pub struct ResponseView {
     pub(super) focus: FocusHandle,
     pub(super) state: ResponseState,
@@ -75,8 +82,8 @@ pub struct ResponseView {
     /// The toolbar's width in the last frame.
     toolbar_width: Option<Pixels>,
     pub(super) wrap: bool,
-    pub(super) headers_list: ListState,
-    pub(super) cookies_list: ListState,
+    headers_list: ListState,
+    cookies_list: ListState,
     pub(super) detail_open: [bool; 3],
     background_selection_scope: TextSelectionScopeId,
     /// Where the body was last saved, or why it could not be.
@@ -142,12 +149,23 @@ impl ResponseView {
         self
     }
 
-    pub(crate) fn start(&mut self, cx: &mut Context<Self>) {
-        self.state = ResponseState::Waiting;
+    fn event_log(&self) -> Option<&Entity<EventLog>> {
+        match &self.state {
+            ResponseState::Received { events, .. } => events.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn begin_response(&mut self) {
         self.saved = None;
         self.copy_reset_task = None;
         self.responses += 1;
         self.scripts.clear();
+    }
+
+    pub(crate) fn start(&mut self, cx: &mut Context<Self>) {
+        self.state = ResponseState::Waiting;
+        self.begin_response();
         cx.notify();
     }
 
@@ -180,19 +198,13 @@ impl ResponseView {
     }
 
     pub(crate) fn receive_events(&mut self, events: Vec<ServerSentEvent>, cx: &mut Context<Self>) {
-        if let ResponseState::Received {
-            events: Some(log), ..
-        } = &self.state
-        {
+        if let Some(log) = self.event_log() {
             log.update(cx, |log, cx| log.push(events, cx));
         }
     }
 
     pub(crate) fn stop_stream(&mut self, cx: &mut Context<Self>) {
-        if let ResponseState::Received {
-            events: Some(log), ..
-        } = &self.state
-        {
+        if let Some(log) = self.event_log() {
             log.update(cx, |log, cx| log.stop(cx));
         }
 
@@ -203,14 +215,11 @@ impl ResponseView {
         let message: SharedString = "Request cancelled".into();
         self.copy_reset_task = None;
 
-        match &self.state {
-            // An open stream keeps its head and events, ending with the cancellation.
-            ResponseState::Received { events, .. } => {
-                if let Some(log) = events.as_ref().filter(|log| log.read(cx).is_open()) {
-                    log.update(cx, |log, cx| log.finish(Some(message), cx));
-                }
-            }
-            _ => self.state = ResponseState::Empty(message),
+        // An open stream keeps its head and events, ending with the cancellation.
+        if let Some(log) = self.event_log().filter(|log| log.read(cx).is_open()) {
+            log.update(cx, |log, cx| log.finish(Some(message), cx));
+        } else if !matches!(self.state, ResponseState::Received { .. }) {
+            self.state = ResponseState::Empty(message);
         }
 
         cx.notify();
@@ -218,16 +227,9 @@ impl ResponseView {
 
     /// Show why a request from history failed after it was sent.
     pub(crate) fn fail(&mut self, message: SharedString, cx: &mut Context<Self>) {
-        self.state = ResponseState::Failed {
-            summary: ErrorSummary::from_message(&message),
-            details_open: false,
-            details_copied: false,
-        };
-        self.saved = None;
-        self.copy_reset_task = None;
-        self.responses += 1;
+        self.state = ResponseState::failed(ErrorSummary::from_message(&message));
+        self.begin_response();
         self.select(Section::Body);
-        self.scripts.clear();
         cx.notify();
     }
 
@@ -237,8 +239,7 @@ impl ResponseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.scripts.clear();
-        self.copy_reset_task = None;
+        self.begin_response();
 
         match result {
             Ok(mut content) => {
@@ -250,44 +251,30 @@ impl ResponseView {
                 }
 
                 // An event stream keeps showing its events.
-                let events = match &self.state {
-                    ResponseState::Received { events, .. } => events.clone(),
-                    _ => None,
-                };
+                let events = self.event_log().cloned();
                 if let Some(log) = &events {
                     log.update(cx, |log, cx| log.finish(None, cx));
                 }
 
                 self.show_content(content, events, window, cx);
-                self.saved = None;
-                self.responses += 1;
             }
             Err(failure) => {
                 let message: SharedString = failure.error.to_string().into();
                 let skipped = matches!(failure.error, ExecutionError::Skipped { .. });
-                let summary = (!skipped).then(|| failure.error.summary());
                 match failure.error {
                     ExecutionError::Skipped { .. } => self.select(Section::Body),
                     ExecutionError::Script { .. } => self.select(Section::Tests),
                     _ => {}
                 }
                 self.scripts = failure.scripts;
-                self.saved = None;
-                self.responses += 1;
 
-                match &self.state {
-                    // A broken stream keeps its head and events, ending with the error.
-                    ResponseState::Received {
-                        events: Some(log), ..
-                    } => log.update(cx, |log, cx| log.finish(Some(message), cx)),
-                    _ if skipped => self.state = ResponseState::Empty(message),
-                    _ => {
-                        self.state = ResponseState::Failed {
-                            summary: summary.expect("non-skipped failure has a summary"),
-                            details_open: false,
-                            details_copied: false,
-                        };
-                    }
+                // A broken stream keeps its head and events, ending with the error.
+                if let Some(log) = self.event_log() {
+                    log.update(cx, |log, cx| log.finish(Some(message), cx));
+                } else if skipped {
+                    self.state = ResponseState::Empty(message);
+                } else {
+                    self.state = ResponseState::failed(failure.error.summary());
                 }
             }
         }
@@ -357,13 +344,7 @@ impl ResponseView {
             }
             _ => (0, 0),
         };
-        let events = matches!(
-            self.state,
-            ResponseState::Received {
-                events: Some(_),
-                ..
-            }
-        );
+        let events = self.event_log().is_some();
 
         // One row at every width. The tabs keep their spacing and scroll when
         // they do not fit, and the metadata takes the space they leave.
@@ -397,22 +378,10 @@ impl ResponseView {
                         };
                         let selected = self.section == section;
 
-                        Tab::new(label)
+                        ui::section_tab(label, selected, cx)
                             .debug_selector(move || format!("response-section-{label}"))
-                            .selected(selected)
-                            .flex_none()
-                            .h_8()
-                            .px_2()
-                            .gap_1()
-                            .rounded(cx.theme().radius_tokens().md)
-                            .text_color(cx.theme().muted_foreground)
-                            .when(selected, |tab| {
-                                tab.bg(cx.theme().muted).text_color(cx.theme().foreground)
-                            })
-                            .hover(|tab| tab.bg(cx.theme().muted))
-                            .child(label)
                             .when(count > 0, |tab| {
-                                tab.child(crate::section_count::section_count(count, selected, cx))
+                                tab.child(ui::section_count(count, selected, cx))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select(section);
@@ -469,52 +438,31 @@ impl ResponseView {
     }
 
     fn empty_state(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if let ResponseState::Failed {
-            summary,
-            details_open,
-            details_copied,
-        } = &self.state
-        {
-            return self.failure_state(summary, *details_open, *details_copied, cx);
-        }
-
-        let media = EmptyMedia::new().with_variant(EmptyMediaVariant::Icon);
-        let header = match &self.state {
-            ResponseState::Waiting => EmptyHeader::new()
-                .media(media.child(Icon::new(IconName::Loader).with_animation(
-                    "response-loading",
-                    Animation::new(std::time::Duration::from_secs(1)).repeat(),
-                    |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-                )))
-                .title(EmptyTitle::new().child("Sending request…")),
-            ResponseState::Empty(title) => EmptyHeader::new()
-                .media(media.child(Icon::default().path("icons/send-horizontal.svg")))
-                .title(EmptyTitle::new().child(title.clone()))
-                .when_some(
-                    Kbd::binding_for_action(&SendRequest, Some("Workspace"), window),
-                    |header, kbd| {
-                        header.description(
-                            EmptyDescription::new().child(
-                                h_flex()
-                                    .justify_center()
-                                    .gap_1()
-                                    .child("Press")
-                                    .child(kbd)
-                                    .child("to send"),
-                            ),
-                        )
-                    },
+        let (media, title, description): (AnyElement, SharedString, Option<AnyElement>) =
+            match &self.state {
+                ResponseState::Failed {
+                    summary,
+                    details_open,
+                    details_copied,
+                } => return self.failure_state(summary, *details_open, *details_copied, cx),
+                ResponseState::Waiting => (
+                    ui::spinning_loader("response-loading").into_any_element(),
+                    "Sending request…".into(),
+                    None,
                 ),
-            // Its sections show a response, and failures use `failure_state`.
-            ResponseState::Received { .. } | ResponseState::Failed { .. } => EmptyHeader::new(),
-        };
+                ResponseState::Empty(title) => (
+                    Icon::default()
+                        .path("icons/send-horizontal.svg")
+                        .into_any_element(),
+                    title.clone(),
+                    ui::shortcut_description(&SendRequest, "to send", window),
+                ),
+                // Its sections show a response, and failures return above.
+                ResponseState::Received { .. } => return div().into_any_element(),
+            };
 
-        div()
+        ui::empty_state(media, title, description)
             .debug_selector(|| "response-empty".into())
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .child(Empty::new().header(header))
             .into_any_element()
     }
 }
@@ -537,16 +485,9 @@ impl Render for ResponseView {
         };
 
         let content = match (self.section, &self.state) {
-            (Section::Tests, _) if has_results => script_results(
+            (Section::Tests | Section::Console, _) if has_results => script_results(
                 &self.scripts,
-                false,
-                "send the request",
-                self.show_script_line.as_ref(),
-                cx,
-            ),
-            (Section::Console, _) if has_results => script_results(
-                &self.scripts,
-                true,
+                self.section == Section::Console,
                 "send the request",
                 self.show_script_line.as_ref(),
                 cx,
@@ -564,11 +505,29 @@ impl Render for ResponseView {
                     None => self.body(content, body, cx),
                 }
             }
-            (Section::Headers, ResponseState::Received { content, .. }) => {
-                self.headers(content, false, cx)
-            }
-            (Section::Cookies, ResponseState::Received { content, .. }) => {
-                self.headers(content, true, cx)
+            (Section::Headers | Section::Cookies, ResponseState::Received { content, .. }) => {
+                let cookies = self.section == Section::Cookies;
+                let (rows, state) = if cookies {
+                    (content.cookies.clone(), self.cookies_list.clone())
+                } else {
+                    (content.headers.clone(), self.headers_list.clone())
+                };
+
+                ui::pairs_table(
+                    ui::PairsTable {
+                        id: "response-header-table",
+                        row_prefix: "response-header",
+                        key_header: if cookies { "Cookie" } else { "Header" },
+                        empty: if cookies {
+                            "No cookies in this response"
+                        } else {
+                            "No response headers"
+                        },
+                    },
+                    rows,
+                    state,
+                    cx,
+                )
             }
             (Section::Request, ResponseState::Received { content, .. }) => {
                 self.sent_request(content, cx)
@@ -586,13 +545,7 @@ impl Render for ResponseView {
                     cx.notify();
                 }
             }))
-            // Plain SelectableText updates its selection without invalidating
-            // the owning view. Paint the changing highlight while dragging.
-            .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    cx.notify();
-                }
-            }))
+            .on_mouse_move(ui::repaint_on_drag(cx))
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -616,26 +569,18 @@ impl Render for ResponseView {
 }
 
 fn omitted_body(size: usize) -> AnyElement {
-    div()
-        .debug_selector(|| "response-body-omitted".into())
-        .flex()
-        .flex_1()
-        .min_h_0()
-        .child(
-            Empty::new().header(
-                EmptyHeader::new()
-                    .media(
-                        EmptyMedia::new()
-                            .with_variant(EmptyMediaVariant::Icon)
-                            .child(Icon::new(IconName::Inbox)),
-                    )
-                    .title(EmptyTitle::new().child("Body not kept in history"))
-                    .description(EmptyDescription::new().child(format!(
-                        "History keeps bodies up to {}. This one is {}. Send the request again to see it.",
-                        super::metadata::size_label(request_history::BODY_LIMIT),
-                        super::metadata::size_label(size),
-                    ))),
-            ),
-        )
-        .into_any_element()
+    ui::empty_state(
+        Icon::new(IconName::Inbox),
+        "Body not kept in history",
+        Some(
+            format!(
+                "History keeps bodies up to {}. This one is {}. Send the request again to see it.",
+                ui::size_label(request_history::BODY_LIMIT),
+                ui::size_label(size),
+            )
+            .into_any_element(),
+        ),
+    )
+    .debug_selector(|| "response-body-omitted".into())
+    .into_any_element()
 }

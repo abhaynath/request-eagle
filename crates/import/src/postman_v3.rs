@@ -5,19 +5,21 @@
 //! HTTP requests, folders and authorizations are rewritten in the shape of
 //! v2.1, so they convert as they do in an exported collection.
 
-use std::{ffi::OsStr, fs, io, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use collection::{ImportedCollection, ImportedItem};
 use request::{
-    Auth, GrpcDefinition, GrpcRequest, GrpcScripts, GrpcSettings, Request, RequestScripts,
-    WebSocketRequest,
+    Auth, GrpcDefinition, GrpcRequest, GrpcScripts, GrpcSettings, Request, WebSocketRequest,
 };
 use serde_json::{Map, Value, json};
 
 use crate::{
     CollectionImport, ImportError,
-    document::{clean_name, text},
-    postman::{self, Behavior, Inherited, Scripts},
+    document::{children, clean_name, file_name, read_error, read_to_string, text},
+    postman::{self, Inherited},
 };
 
 /// A collection's or folder's name, order, variables, scripts and
@@ -25,31 +27,20 @@ use crate::{
 const DEFINITION: &str = ".resources/definition.yaml";
 
 pub(crate) fn convert(directory: &Path) -> Result<CollectionImport, ImportError> {
-    let is_collection = is_collection(directory).map_err(|source| ImportError::Read {
-        path: directory.to_owned(),
-        source,
-    })?;
-    if !is_collection {
+    if !is_collection(directory)? {
         return Err(ImportError::NotPostmanFolder);
     }
 
     let definition = read_definition(directory)?;
-    let group = group(&definition);
     // The collection's scripts and authorization become its own, which its
     // requests run and inherit.
-    let inherited = Inherited {
-        auth: None,
-        scripts: Scripts::default(),
-        behavior: Behavior::default(),
-    };
     let mut skipped = Vec::new();
     let items = items(
         directory,
-        &inherited,
+        &Inherited::default(),
         &listed(&definition["auth"]),
         &mut skipped,
     )?;
-    let scripts = postman::scripts(&group);
 
     Ok(CollectionImport {
         collection: ImportedCollection {
@@ -60,11 +51,9 @@ pub(crate) fn convert(directory: &Path) -> Result<CollectionImport, ImportError>
             variables: postman::pairs(&entries(&definition["variables"]))
                 .into_iter()
                 .collect(),
-            scripts: RequestScripts {
-                pre_request: postman::join_scripts(&scripts.pre_request),
-                post_response: postman::join_scripts(&scripts.post_response),
-            },
-            auth: postman::own_auth(&group).map_or(Auth::Inherit, postman::auth),
+            scripts: postman::scripts(&events(&definition["scripts"])).join(),
+            auth: postman::own_auth(&auth(&definition["auth"]))
+                .map_or(Auth::Inherit, postman::auth),
             items,
         },
         skipped,
@@ -73,20 +62,21 @@ pub(crate) fn convert(directory: &Path) -> Result<CollectionImport, ImportError>
 
 /// Whether the folder is a collection. Its definition is optional, so a
 /// folder without one is a collection when it holds requests.
-pub(crate) fn is_collection(directory: &Path) -> io::Result<bool> {
+pub(crate) fn is_collection(directory: &Path) -> Result<bool, ImportError> {
     if directory.join(DEFINITION).is_file() {
         return Ok(true);
     }
 
-    Ok(fs::read_dir(directory)?
+    Ok(fs::read_dir(directory)
+        .map_err(|source| read_error(directory, source))?
         .any(|entry| entry.is_ok_and(|entry| request_name(&entry.path()).is_some())))
 }
 
 /// A folder or request file in a collection.
-struct Entry<'a> {
+struct Entry {
     name: String,
     order: Option<f64>,
-    path: &'a Path,
+    path: PathBuf,
     document: Value,
     is_folder: bool,
 }
@@ -99,45 +89,29 @@ fn items(
     auths: &[&Value],
     skipped: &mut Vec<String>,
 ) -> Result<Vec<ImportedItem>, ImportError> {
-    let read_error = |source| ImportError::Read {
-        path: directory.to_owned(),
-        source,
-    };
-    let paths = fs::read_dir(directory)
-        .map_err(read_error)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(read_error)?;
-
     let mut entries = Vec::new();
-    for path in &paths {
-        let file_name = file_name(path).unwrap_or_default();
+    for path in children(directory)? {
+        let file_name = file_name(&path).unwrap_or_default();
         // `.resources` holds definitions, examples and saved messages.
         if file_name.starts_with('.') {
             continue;
         }
+        let (is_folder, fallback, document) = if path.is_dir() {
+            (true, file_name, read_definition(&path)?)
+        } else if let Some(stem) = request_name(&path) {
+            (false, stem, yaml(&path)?)
+        } else {
+            continue;
+        };
 
-        if path.is_dir() {
-            let document = read_definition(path)?;
-
-            entries.push(Entry {
-                name: clean_name(document["name"].as_str().or(Some(file_name)), "Untitled"),
-                order: document["order"].as_f64(),
-                path,
-                document,
-                is_folder: true,
-            });
-        } else if let Some(stem) = request_name(path) {
-            let document = yaml(path)?;
-
-            entries.push(Entry {
-                name: clean_name(document["name"].as_str().or(Some(stem)), "Untitled"),
-                order: document["order"].as_f64(),
-                path,
-                document,
-                is_folder: false,
-            });
-        }
+        let name = clean_name(document["name"].as_str().or(Some(fallback)), "Untitled");
+        entries.push(Entry {
+            name,
+            order: document["order"].as_f64(),
+            path,
+            document,
+            is_folder,
+        });
     }
 
     // Items without an order come last.
@@ -151,20 +125,22 @@ fn items(
     let mut converted = Vec::new();
     for entry in entries {
         if entry.is_folder {
-            let group = group(&entry.document);
+            let folder_auth = auth(&entry.document["auth"]);
             let inherited = Inherited {
-                auth: postman::own_auth(&group).or(inherited.auth),
-                scripts: inherited.scripts.then(postman::scripts(&group)),
+                auth: postman::own_auth(&folder_auth).or(inherited.auth),
+                scripts: inherited
+                    .scripts
+                    .then(postman::scripts(&events(&entry.document["scripts"]))),
                 behavior: inherited.behavior,
             };
             let auths = [auths, &listed(&entry.document["auth"])].concat();
 
             converted.push(ImportedItem::Folder {
-                items: items(entry.path, &inherited, &auths, skipped)?,
+                items: items(&entry.path, &inherited, &auths, skipped)?,
                 name: entry.name,
             });
         } else {
-            match request(&entry.document, entry.path, inherited, auths) {
+            match request(&entry.document, &entry.path, inherited, auths) {
                 Some(request) => converted.push(ImportedItem::Request {
                     name: entry.name,
                     request,
@@ -189,13 +165,13 @@ fn request(
 
     match request["$kind"].as_str()? {
         "http-request" => postman::request(&http_item(request, auth), inherited).map(Request::Http),
-        "grpc-request" => Some(Request::Grpc(grpc(request, auth, path, inherited))),
+        "grpc-request" => Some(Request::Grpc(grpc(request, &auth, path, inherited))),
         // Postman keeps a connection's saved messages in separate files.
         "websocket-request" => Some(Request::WebSocket(WebSocketRequest {
             url: text(request.get("url")),
             headers: postman::fields(&entries(&request["headers"])),
             // Postman sends a WebSocket handshake only its own authorization.
-            auth: postman::own_auth(&json!({ "auth": auth })).map_or(Auth::None, postman::auth),
+            auth: postman::own_auth(&auth).map_or(Auth::None, postman::auth),
             ..WebSocketRequest::default()
         })),
         _ => None,
@@ -219,8 +195,7 @@ fn http_item(request: &Value, auth: Value) -> Value {
     })
 }
 
-fn grpc(request: &Value, auth: Value, path: &Path, inherited: &Inherited) -> GrpcRequest {
-    let own = json!({ "auth": auth });
+fn grpc(request: &Value, auth: &Value, path: &Path, inherited: &Inherited) -> GrpcRequest {
     let settings = &request["settings"];
 
     GrpcRequest {
@@ -229,7 +204,7 @@ fn grpc(request: &Value, auth: Value, path: &Path, inherited: &Inherited) -> Grp
         method: method(request["methodPath"].as_str().unwrap_or_default()),
         message: text(request["message"].get("content")),
         metadata: postman::fields(&entries(&request["metadata"])),
-        auth: postman::request_auth(postman::own_auth(&own), inherited),
+        auth: postman::request_auth(postman::own_auth(auth), inherited),
         definition: service_definition(&request["schema"], path.parent().unwrap_or(path)),
         settings: GrpcSettings {
             verify_certificates: settings["strictSSL"].as_bool(),
@@ -238,7 +213,7 @@ fn grpc(request: &Value, auth: Value, path: &Path, inherited: &Inherited) -> Grp
             include_default_fields: settings["includeDefaultFields"].as_bool().unwrap_or(true),
             // Postman also counts in MiB and takes zero as any size.
             max_response_message_mb: settings["maxResponseMessageSize"].as_u64(),
-            timeout_ms: None,
+            ..GrpcSettings::default()
         },
         scripts: grpc_scripts(&request["scripts"]),
     }
@@ -304,14 +279,6 @@ fn body(body: &Value) -> Value {
     }
 }
 
-/// A folder's authorization and scripts in the shape of a v2.1 item.
-fn group(definition: &Value) -> Value {
-    json!({
-        "auth": auth(&definition["auth"]),
-        "event": events(&definition["scripts"]),
-    })
-}
-
 /// The authorizations a collection or folder lists.
 fn listed(auth: &Value) -> Vec<&Value> {
     auth.as_array().into_iter().flatten().collect()
@@ -320,17 +287,11 @@ fn listed(auth: &Value) -> Vec<&Value> {
 /// The authorization a request uses. One that inherits can name one of the
 /// authorizations its collection and folders list by its `id`.
 fn selected_auth<'a>(auth: &'a Value, auths: &[&'a Value]) -> &'a Value {
-    // Postman writes credentials as a map and also reads a list of entries.
-    let id = match &auth["credentials"] {
-        Value::Array(credentials) => credentials
-            .iter()
-            .find(|credential| credential["key"] == "id")
-            .map_or(&Value::Null, |credential| &credential["value"]),
-        credentials => &credentials["id"],
-    };
-    if auth["type"] != "inherit" || id.is_null() {
+    let Some(id) = postman::entry_value(&auth["credentials"], "id")
+        .filter(|id| auth["type"] == "inherit" && !id.is_null())
+    else {
         return auth;
-    }
+    };
 
     auths
         .iter()
@@ -352,11 +313,10 @@ fn auth(auth: &Value) -> Value {
         return Value::Null;
     };
 
-    let mut converted = Map::new();
-    converted.insert("type".into(), kind.into());
-    converted.insert(kind.into(), auth["credentials"].clone());
-
-    Value::Object(converted)
+    Value::Object(Map::from_iter([
+        ("type".into(), kind.into()),
+        (kind.into(), auth["credentials"].clone()),
+    ]))
 }
 
 /// Scripts as v2.1 events. Collections and folders prefix a script's type
@@ -407,15 +367,6 @@ fn request_name(path: &Path) -> Option<&str> {
 }
 
 fn yaml(path: &Path) -> Result<Value, ImportError> {
-    let source = fs::read_to_string(path).map_err(|source| ImportError::Read {
-        path: path.to_owned(),
-        source,
-    })?;
-
-    serde_saphyr::from_str(&source)
+    serde_saphyr::from_str(&read_to_string(path)?)
         .map_err(|error| ImportError::Syntax(format!("{}: {error}", path.display())))
-}
-
-fn file_name(path: &Path) -> Option<&str> {
-    path.file_name().and_then(OsStr::to_str)
 }

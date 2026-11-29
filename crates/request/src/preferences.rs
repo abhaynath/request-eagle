@@ -1,10 +1,11 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{ClientCertificate, ProxyPreferences};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HttpVersion {
     /// Negotiate the version; a Host override differing from the URL uses HTTP/1.1.
@@ -37,6 +38,34 @@ pub struct RequestPreferences {
     /// Presented to the servers of their hosts when they ask for a certificate.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub client_certificates: Vec<ClientCertificate>,
+}
+
+impl RequestPreferences {
+    /// The deadline for a request, applying its override when set. Zero
+    /// disables the deadline.
+    pub fn effective_timeout(&self, override_ms: Option<u64>) -> Option<Duration> {
+        override_timeout(
+            (self.timeout_ms != 0).then(|| Duration::from_millis(self.timeout_ms)),
+            override_ms,
+        )
+    }
+}
+
+pub(crate) fn override_timeout(
+    base: Option<Duration>,
+    override_ms: Option<u64>,
+) -> Option<Duration> {
+    match override_ms {
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => base,
+    }
+}
+
+/// Convert a MiB limit to bytes; zero means unlimited (`None`).
+pub(crate) fn mib_to_usize(megabytes: u64) -> Option<usize> {
+    (megabytes != 0)
+        .then(|| usize::try_from(megabytes.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
 }
 
 impl Default for RequestPreferences {

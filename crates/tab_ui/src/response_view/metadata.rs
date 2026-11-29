@@ -3,13 +3,14 @@ use std::time::Duration;
 use gpui_kit::base::{ElementExt as _, SelectableText, TextSelectionScopeId};
 use gpui_kit::component::{hover_card::HoverCard, *};
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use request::StatusCode;
+use request::{HttpMetrics, StatusCode};
 
 use super::{
     content::ResponseContent,
     timing::{duration_label, timing_details},
     view::ResponseView,
 };
+use crate::ui;
 
 impl ResponseView {
     /// The status, time, size and HTTP version. A status wider than
@@ -40,10 +41,6 @@ impl ResponseView {
             });
         let decoded = !encoded || metrics.encoded_response_body_bytes.is_some();
         let color = status_color(status, cx);
-        let focus = self.focus.clone();
-        let time_focus = focus.clone();
-        let size_focus = focus.clone();
-        let owner = cx.entity_id();
 
         // Details that do not fit wrap onto a second line, which is clipped,
         // so they hide whole, from the last. Each part fills the line's
@@ -58,81 +55,115 @@ impl ResponseView {
             .overflow_hidden()
             .text_xs()
             .text_color(cx.theme().muted_foreground)
-            .child(h_flex().h_8().child(
-                HoverCard::new("response-status-details")
-                    .on_open_change(cx.listener(|this, open, _, cx| {
-                        this.detail_open[0] = *open;
-                        cx.notify();
-                    }))
-                    .anchor(Anchor::TopRight)
-                    .open_delay(Duration::from_millis(250))
-                    .p_2()
-                    .trigger(div()
+            .child(
+                h_flex().h_8().child(
+                    self.hover_detail(
+                        "response-status-details",
+                        "response-status-overlay",
+                        0,
+                        ui::status_badge(
+                            SelectableText::new("response-status-text", status.to_string()),
+                            color,
+                            cx,
+                        )
                         .debug_selector(|| "response-status".into())
-                        .px_2().py_1().rounded(cx.theme().radius_tokens().md)
-                        .bg(color.opacity(0.15)).text_color(color)
-                        .font_weight(FontWeight::SEMIBOLD).truncate().cursor_text()
-                        .when_some(max_width, |pill, width| pill.max_w(width))
-                        .child(SelectableText::new("response-status-text", status.to_string())))
-                    .content(move |_, _, cx| {
-                        panel("response-status-overlay", focus.clone(), owner, cx)
-                            .w_64()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_xs()
-                                .child(SelectableText::new("status-title", status.to_string())))
-                            .child(SelectableText::new("status-description", status_description(status)).document_order(1))
-                            .text_selection_scope(TextSelectionScopeId::default())
-                    }),
-            ))
+                        .truncate()
+                        .cursor_text()
+                        .when_some(max_width, |pill, width| pill.max_w(width)),
+                        move |panel, _| {
+                            panel
+                                .w_64()
+                                .child(
+                                    div().font_weight(FontWeight::SEMIBOLD).text_xs().child(
+                                        SelectableText::new("status-title", status.to_string()),
+                                    ),
+                                )
+                                .child(
+                                    SelectableText::new(
+                                        "status-description",
+                                        status_description(status),
+                                    )
+                                    .document_order(1),
+                                )
+                        },
+                        cx,
+                    ),
+                ),
+            )
+            .child(detail(self.hover_detail(
+                "response-time-details",
+                "response-time-overlay",
+                1,
+                text_trigger(
+                    "response-time",
+                    "response-time-text",
+                    duration_label(elapsed),
+                    1,
+                ),
+                move |panel, cx| {
+                    panel
+                        .w(rems(28.))
+                        .child(timing_details(metrics, processing, elapsed, cx))
+                },
+                cx,
+            )))
+            .child(detail(self.hover_detail(
+                "response-size-details",
+                "response-size-overlay",
+                2,
+                text_trigger(
+                    "response-size",
+                    "response-size-text",
+                    ui::size_label(downloaded_body_bytes + metrics.response_header_bytes),
+                    2,
+                ),
+                move |panel, cx| {
+                    size_details(
+                        panel,
+                        metrics,
+                        body_bytes,
+                        downloaded_body_bytes,
+                        decoded,
+                        cx,
+                    )
+                },
+                cx,
+            )))
             .child(detail(
-                HoverCard::new("response-time-details")
-                    .on_open_change(cx.listener(|this, open, _, cx| {
-                        this.detail_open[1] = *open;
-                        cx.notify();
-                    }))
-                    .anchor(Anchor::TopRight)
-                    .open_delay(Duration::from_millis(250))
-                    .p_2()
-                    .trigger(div().debug_selector(|| "response-time".into()).whitespace_nowrap().cursor_text()
-                        .child(SelectableText::new("response-time-text", duration_label(elapsed)).document_order(1)))
-                    .content(move |_, _, cx| {
-                        panel("response-time-overlay", time_focus.clone(), owner, cx)
-                            .w(rems(28.))
-                            .child(timing_details(metrics, processing, elapsed, cx))
-                            .text_selection_scope(TextSelectionScopeId::default())
-                    }),
+                div().whitespace_nowrap().cursor_text().child(
+                    SelectableText::new("response-version", format!("{:?}", response.version))
+                        .document_order(3),
+                ),
             ))
-            .child(detail(
-                HoverCard::new("response-size-details")
-                    .on_open_change(cx.listener(|this, open, _, cx| {
-                        this.detail_open[2] = *open;
-                        cx.notify();
-                    }))
-                    .anchor(Anchor::TopRight)
-                    .open_delay(Duration::from_millis(250))
-                    .p_2()
-                    .trigger(div().debug_selector(|| "response-size".into()).whitespace_nowrap().cursor_text()
-                        .child(SelectableText::new("response-size-text", size_label(downloaded_body_bytes + metrics.response_header_bytes)).document_order(2)))
-                    .content(move |_, _, cx| {
-                        panel("response-size-overlay", size_focus.clone(), owner, cx)
-                            .w_72()
-                            .child(detail_row("response-total", 0, "Response size", bytes_label(downloaded_body_bytes + metrics.response_header_bytes)).font_weight(FontWeight::SEMIBOLD))
-                            .child(detail_row("response-headers", 1, "Headers (estimated)", bytes_label(metrics.response_header_bytes)))
-                            .child(detail_row("response-body", 2, "Downloaded body", bytes_label(downloaded_body_bytes)))
-                            .child(detail_row("response-decoded", 3, "Uncompressed", if decoded { bytes_label(body_bytes) } else { "Not decoded".to_owned() }))
-                            .child(div().h(px(1.)).my_1().bg(cx.theme().border))
-                            .child(detail_row("request-total", 4, "Request size (known)", bytes_label(metrics.request_header_bytes + metrics.request_body_bytes)).font_weight(FontWeight::SEMIBOLD))
-                            .child(detail_row("request-headers", 5, "Prepared headers", bytes_label(metrics.request_header_bytes)))
-                            .child(detail_row("request-body", 6, "Body", bytes_label(metrics.request_body_bytes)))
-                            .child(div().pt_1().text_xs().text_color(cx.theme().muted_foreground)
-                                .child(SelectableText::new("size-note", "Header sizes estimate prepared name: value text, excluding transport framing, HTTP/2 pseudo-headers and header compression.").document_order(14)))
-                            .text_selection_scope(TextSelectionScopeId::default())
-                    }),
-            ))
-            .child(detail(div().whitespace_nowrap().cursor_text().child(SelectableText::new("response-version", format!("{:?}", response.version)).document_order(3))))
     }
-}
 
-impl ResponseView {
+    fn hover_detail(
+        &self,
+        id: &'static str,
+        overlay: &'static str,
+        slot: usize,
+        trigger: impl IntoElement + 'static,
+        build: impl Fn(Div, &App) -> Div + 'static,
+        cx: &Context<Self>,
+    ) -> HoverCard {
+        let focus = self.focus.clone();
+        let owner = cx.entity_id();
+
+        HoverCard::new(id)
+            .on_open_change(cx.listener(move |this, open, _, cx| {
+                this.detail_open[slot] = *open;
+                cx.notify();
+            }))
+            .anchor(Anchor::TopRight)
+            .open_delay(Duration::from_millis(250))
+            .p_2()
+            .trigger(trigger)
+            .content(move |_, _, cx| {
+                build(panel(overlay, focus.clone(), owner, cx), cx)
+                    .text_selection_scope(TextSelectionScopeId::default())
+            })
+    }
+
     /// The status of an event stream that is open, whose time and size are
     /// still growing, or that broke before they were measured. A status wider
     /// than `max_width` is shortened.
@@ -155,34 +186,20 @@ impl ResponseView {
             .justify_end()
             .gap_x_2()
             .overflow_hidden()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
             .whitespace_nowrap()
             .child(
                 h_flex().h_8().child(
-                    div()
+                    ui::status_badge(status.to_string(), color, cx)
                         .debug_selector(|| "response-status".into())
                         .when_some(max_width, |pill, width| pill.max_w(width))
-                        .truncate()
-                        .px_2()
-                        .py_1()
-                        .rounded(cx.theme().radius_tokens().md)
-                        .bg(color.opacity(0.15))
-                        .text_color(color)
-                        .child(status.to_string()),
+                        .truncate(),
                 ),
             )
             .when(streaming, |row| {
                 row.child(
                     h_flex().h_8().child(
-                        div()
-                            .debug_selector(|| "response-streaming".into())
-                            .px_2()
-                            .py_1()
-                            .rounded(cx.theme().radius_tokens().md)
-                            .bg(cx.theme().info.opacity(0.15))
-                            .text_color(cx.theme().info)
-                            .child("STREAMING"),
+                        ui::status_badge("STREAMING", cx.theme().info, cx)
+                            .debug_selector(|| "response-streaming".into()),
                     ),
                 )
             })
@@ -200,6 +217,81 @@ pub fn status_color(status: StatusCode, cx: &App) -> Hsla {
     } else {
         cx.theme().danger
     }
+}
+
+fn text_trigger(selector: &'static str, id: &'static str, text: String, order: u64) -> Div {
+    div()
+        .debug_selector(move || selector.into())
+        .whitespace_nowrap()
+        .cursor_text()
+        .child(SelectableText::new(id, text).document_order(order))
+}
+
+fn size_details(
+    panel: Div,
+    metrics: HttpMetrics,
+    body_bytes: usize,
+    downloaded: usize,
+    decoded: bool,
+    cx: &App,
+) -> Div {
+    let response_total = downloaded + metrics.response_header_bytes;
+    let request_total = metrics.request_header_bytes + metrics.request_body_bytes;
+    let response_rows = [
+        ("response-total", "Response size", Some(response_total)),
+        (
+            "response-headers",
+            "Headers (estimated)",
+            Some(metrics.response_header_bytes),
+        ),
+        ("response-body", "Downloaded body", Some(downloaded)),
+        (
+            "response-decoded",
+            "Uncompressed",
+            decoded.then_some(body_bytes),
+        ),
+    ];
+    let request_rows = [
+        ("request-total", "Request size (known)", Some(request_total)),
+        (
+            "request-headers",
+            "Prepared headers",
+            Some(metrics.request_header_bytes),
+        ),
+        ("request-body", "Body", Some(metrics.request_body_bytes)),
+    ];
+
+    panel
+        .w_72()
+        .children(size_rows(response_rows, 0))
+        .child(div().h(px(1.)).my_1().bg(cx.theme().border))
+        .children(size_rows(request_rows, 4))
+        .child(
+            div()
+                .pt_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    SelectableText::new(
+                        "size-note",
+                        "Header sizes estimate prepared name: value text, excluding transport framing, HTTP/2 pseudo-headers and header compression.",
+                    )
+                    .document_order(14),
+                ),
+        )
+}
+
+fn size_rows<const N: usize>(
+    rows: [(&'static str, &'static str, Option<usize>); N],
+    start: u64,
+) -> impl Iterator<Item = Div> {
+    rows.into_iter()
+        .enumerate()
+        .map(move |(index, (id, label, bytes))| {
+            let value = bytes.map_or_else(|| "Not decoded".to_owned(), bytes_label);
+            detail_row(id, start + index as u64, label, value)
+                .when(index == 0, |row| row.font_weight(FontWeight::SEMIBOLD))
+        })
 }
 
 fn panel(id: &'static str, focus: FocusHandle, owner: EntityId, cx: &App) -> Div {
@@ -243,19 +335,11 @@ fn detail_row(id: &'static str, order: u64, label: &'static str, value: String) 
         )
 }
 
-pub(super) fn size_label(bytes: usize) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} B"),
-        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
-    }
-}
-
 fn bytes_label(bytes: usize) -> String {
     if bytes < 1024 {
-        size_label(bytes)
+        ui::size_label(bytes)
     } else {
-        format!("{} ({bytes} B)", size_label(bytes))
+        format!("{} ({bytes} B)", ui::size_label(bytes))
     }
 }
 

@@ -1,6 +1,5 @@
 mod binding;
 mod service;
-mod storage;
 
 #[cfg(test)]
 mod tests;

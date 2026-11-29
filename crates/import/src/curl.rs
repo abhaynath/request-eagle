@@ -20,147 +20,31 @@ const URL_ENCODED: &AsciiSet = &NON_ALPHANUMERIC
 const SHORT_WITH_VALUE: &str = "AbcCdDeEFHKmoPQrTtuUwXxyYz";
 
 /// Long options that take a value. Unknown options are taken to be flags.
-const LONG_WITH_VALUE: &[&str] = &[
-    "abstract-unix-socket",
-    "alt-svc",
-    "aws-sigv4",
-    "cacert",
-    "capath",
-    "cert",
-    "cert-type",
-    "ciphers",
-    "config",
-    "connect-timeout",
-    "connect-to",
-    "continue-at",
-    "cookie",
-    "cookie-jar",
-    "create-file-mode",
-    "crlfile",
-    "curves",
-    "data",
-    "data-ascii",
-    "data-binary",
-    "data-raw",
-    "data-urlencode",
-    "delegation",
-    "dns-interface",
-    "dns-ipv4-addr",
-    "dns-ipv6-addr",
-    "dns-servers",
-    "doh-url",
-    "dump-header",
-    "ech",
-    "egd-file",
-    "engine",
-    "etag-compare",
-    "etag-save",
-    "expect100-timeout",
-    "form",
-    "form-string",
-    "ftp-account",
-    "ftp-alternative-to-user",
-    "ftp-method",
-    "ftp-port",
-    "ftp-ssl-ccc-mode",
-    "happy-eyeballs-timeout-ms",
-    "haproxy-clientip",
-    "header",
-    "hostpubmd5",
-    "hostpubsha256",
-    "hsts",
-    "interface",
-    "ip-tos",
-    "ipfs-gateway",
-    "json",
-    "keepalive-cnt",
-    "keepalive-time",
-    "key",
-    "key-type",
-    "krb",
-    "libcurl",
-    "limit-rate",
-    "local-port",
-    "login-options",
-    "mail-auth",
-    "mail-from",
-    "mail-rcpt",
-    "max-filesize",
-    "max-redirs",
-    "max-time",
-    "netrc-file",
-    "noproxy",
-    "oauth2-bearer",
-    "output",
-    "output-dir",
-    "parallel-max",
-    "pass",
-    "pinnedpubkey",
-    "preproxy",
-    "proto",
-    "proto-default",
-    "proto-redir",
-    "proxy",
-    "proxy-cacert",
-    "proxy-capath",
-    "proxy-cert",
-    "proxy-cert-type",
-    "proxy-ciphers",
-    "proxy-crlfile",
-    "proxy-header",
-    "proxy-key",
-    "proxy-key-type",
-    "proxy-pass",
-    "proxy-pinnedpubkey",
-    "proxy-service-name",
-    "proxy-tls13-ciphers",
-    "proxy-tlsauthtype",
-    "proxy-tlspassword",
-    "proxy-tlsuser",
-    "proxy-user",
-    "proxy1.0",
-    "pubkey",
-    "quote",
-    "random-file",
-    "range",
-    "rate",
-    "referer",
-    "request",
-    "request-target",
-    "resolve",
-    "retry",
-    "retry-delay",
-    "retry-max-time",
-    "sasl-authzid",
-    "service-name",
-    "socks4",
-    "socks4a",
-    "socks5",
-    "socks5-gssapi-service",
-    "socks5-hostname",
-    "speed-limit",
-    "speed-time",
-    "stderr",
-    "telnet-option",
-    "tftp-blksize",
-    "time-cond",
-    "tls-max",
-    "tls13-ciphers",
-    "tlsauthtype",
-    "tlspassword",
-    "tlsuser",
-    "trace",
-    "trace-ascii",
-    "trace-config",
-    "unix-socket",
-    "upload-file",
-    "url",
-    "url-query",
-    "user",
-    "user-agent",
-    "variable",
-    "write-out",
-];
+const LONG_WITH_VALUE: &str = "\
+abstract-unix-socket alt-svc aws-sigv4 cacert capath cert cert-type ciphers config \
+connect-timeout connect-to continue-at cookie cookie-jar create-file-mode crlfile curves \
+data data-ascii data-binary data-raw data-urlencode delegation dns-interface dns-ipv4-addr \
+dns-ipv6-addr dns-servers doh-url dump-header ech egd-file engine etag-compare etag-save \
+expect100-timeout form form-string ftp-account ftp-alternative-to-user ftp-method ftp-port \
+ftp-ssl-ccc-mode happy-eyeballs-timeout-ms haproxy-clientip header hostpubmd5 hostpubsha256 \
+hsts interface ip-tos ipfs-gateway json keepalive-cnt keepalive-time key key-type krb libcurl \
+limit-rate local-port login-options mail-auth mail-from mail-rcpt max-filesize max-redirs \
+max-time netrc-file noproxy oauth2-bearer output output-dir parallel-max pass pinnedpubkey \
+preproxy proto proto-default proto-redir proxy proxy-cacert proxy-capath proxy-cert \
+proxy-cert-type proxy-ciphers proxy-crlfile proxy-header proxy-key proxy-key-type proxy-pass \
+proxy-pinnedpubkey proxy-service-name proxy-tls13-ciphers proxy-tlsauthtype proxy-tlspassword \
+proxy-tlsuser proxy-user proxy1.0 pubkey quote random-file range rate referer request \
+request-target resolve retry retry-delay retry-max-time sasl-authzid service-name socks4 \
+socks4a socks5 socks5-gssapi-service socks5-hostname speed-limit speed-time stderr \
+telnet-option tftp-blksize time-cond tls-max tls13-ciphers tlsauthtype tlspassword tlsuser \
+trace trace-ascii trace-config unix-socket upload-file url url-query user user-agent variable \
+write-out";
+
+fn long_takes_value(name: &str) -> bool {
+    LONG_WITH_VALUE
+        .split_whitespace()
+        .any(|option| option == name)
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CurlError {
@@ -209,10 +93,8 @@ pub fn parse_curl(command: &str) -> Result<HttpRequest, CurlError> {
         if let Some(option) = word.strip_prefix("--").filter(|option| !option.is_empty()) {
             // The value can follow in the next word or after `=`: `--request=PUT`.
             let (name, value) = match option.split_once('=') {
-                Some((name, value)) if LONG_WITH_VALUE.contains(&name) => {
-                    (name, Some(value.to_owned()))
-                }
-                _ if LONG_WITH_VALUE.contains(&option) => (
+                Some((name, value)) if long_takes_value(name) => (name, Some(value.to_owned())),
+                _ if long_takes_value(option) => (
                     option,
                     Some(
                         arguments
@@ -276,8 +158,8 @@ struct Options {
     method: Option<String>,
     head: bool,
     get: bool,
-    headers: Vec<(String, String)>,
-    /// Lowercase names of headers removed with `-H 'Name:'`.
+    headers: Vec<Field>,
+    /// Names of headers removed with `-H 'Name:'`.
     removed: Vec<String>,
     /// The last `--user-agent`, which a User-Agent header overrides.
     user_agent: Option<String>,
@@ -313,24 +195,7 @@ impl Options {
         match name {
             "url" => self.url = Some(value),
             "request" => self.method = Some(value),
-            "header" => {
-                if value.starts_with('@') {
-                    return Err(CurlError::File(format!("--header {value}")));
-                }
-                self.header(&value);
-            }
-            "user-agent" => self.user_agent = Some(value),
-            "referer" => {
-                let referer = value.strip_suffix(";auto").unwrap_or(&value);
-                if !referer.is_empty() {
-                    self.headers.push(("Referer".into(), referer.to_owned()));
-                }
-            }
-            // Without `=`, the value names a cookie file to read.
-            "cookie" if value.contains('=') => self.cookies.push(value),
-            "user" => self.user = Some(value),
-            "aws-sigv4" => self.aws_sigv4 = Some(value),
-            "oauth2-bearer" => self.bearer = Some(value),
+            "upload-file" => return Err(CurlError::File(format!("--{name} {value}"))),
             // Only `--data-binary` sends a file as it is.
             "data-binary" if value.starts_with('@') => {
                 if self.file.is_some() || self.data.is_some() {
@@ -338,54 +203,58 @@ impl Options {
                 }
                 self.file = Some(value[1..].to_owned());
             }
-            "data" | "data-ascii" | "data-binary" | "json" => {
-                if value.starts_with('@') {
-                    return Err(CurlError::File(format!("--{name} {value}")));
+            "header" | "data" | "data-ascii" | "json" if value.starts_with('@') => {
+                return Err(CurlError::File(format!("--{name} {value}")));
+            }
+            "header" => self.header(&value),
+            "user-agent" => self.user_agent = Some(value),
+            "referer" => {
+                let referer = value.strip_suffix(";auto").unwrap_or(&value);
+                if !referer.is_empty() {
+                    self.headers.push(Field::new("Referer", referer));
                 }
+            }
+            // Without `=`, the value names a cookie file to read.
+            "cookie" if value.contains('=') => self.cookies.push(value),
+            "user" => self.user = Some(value),
+            "aws-sigv4" => self.aws_sigv4 = Some(value),
+            "oauth2-bearer" => self.bearer = Some(value),
+            "data" | "data-ascii" | "data-binary" | "data-raw" | "data-urlencode" | "json" => {
                 if self.file.is_some() {
                     return Err(CurlError::File(format!("--{name} {value} with a file")));
                 }
+                let data = if name == "data-urlencode" {
+                    url_encode_data(&value)?
+                } else {
+                    value
+                };
                 self.json |= name == "json";
-                self.add_data(&value, name != "json");
+                self.add_data(&data, name != "json");
             }
-            "data-raw" | "data-urlencode" if self.file.is_some() => {
-                return Err(CurlError::File(format!("--{name} {value} with a file")));
-            }
-            "data-raw" => self.add_data(&value, true),
-            "data-urlencode" => self.add_data(&url_encode_data(&value)?, true),
-            "form" => {
+            "form" | "form-string" => {
                 let (field, content) = value.split_once('=').unwrap_or((&value, ""));
-                // `<file` sends the file's text as the value.
-                if content.starts_with('<') {
-                    return Err(CurlError::File(format!("--form {value}")));
-                }
-                let Some(files) = content.strip_prefix('@') else {
+                let mut push = |value, file| {
                     self.form.push(FormPart {
                         name: field.to_owned(),
-                        value: form_value(content),
-                        file: false,
+                        value,
+                        file,
                     });
-                    return Ok(());
                 };
 
-                // `@a.txt,b.txt` sends both files in the field.
-                for file in form_files(files) {
-                    self.form.push(FormPart {
-                        name: field.to_owned(),
-                        value: form_value(file),
-                        file: true,
-                    });
+                if name == "form-string" {
+                    push(content.to_owned(), false);
+                } else if content.starts_with('<') {
+                    // `<file` sends the file's text as the value.
+                    return Err(CurlError::File(format!("--form {value}")));
+                } else if let Some(files) = content.strip_prefix('@') {
+                    // `@a.txt,b.txt` sends both files in the field.
+                    for file in form_files(files) {
+                        push(form_value(file), true);
+                    }
+                } else {
+                    push(form_value(content), false);
                 }
             }
-            "form-string" => {
-                let (field, content) = value.split_once('=').unwrap_or((&value, ""));
-                self.form.push(FormPart {
-                    name: field.to_owned(),
-                    value: content.to_owned(),
-                    file: false,
-                });
-            }
-            "upload-file" => return Err(CurlError::File(format!("--upload-file {value}"))),
             // In seconds, which may have a fraction. Zero is no limit, as in
             // Request Eagle.
             "max-time" => {
@@ -422,35 +291,40 @@ impl Options {
         if let Some((name, value)) = header.split_once(':') {
             let (name, value) = (name.trim(), value.trim());
             if value.is_empty() {
-                self.removed.push(name.to_ascii_lowercase());
+                self.removed.push(name.to_owned());
             } else {
-                self.headers.push((name.to_owned(), value.to_owned()));
+                self.headers.push(Field::new(name, value));
             }
         } else if let Some(name) = header.trim().strip_suffix(';') {
-            self.headers.push((name.trim().to_owned(), String::new()));
+            self.headers.push(Field::new(name.trim(), ""));
         }
     }
 
-    fn has_header(&self, name: &str) -> bool {
-        self.headers
+    fn is_removed(&self, name: &str) -> bool {
+        self.removed
             .iter()
-            .any(|(header, _)| header.eq_ignore_ascii_case(name))
+            .any(|removed| removed.eq_ignore_ascii_case(name))
+    }
+
+    fn header_values(&self, name: &str) -> impl Iterator<Item = &str> {
+        Field::enabled(&self.headers)
+            .filter(move |(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
     }
 
     /// Adds a header cURL would add, unless the command sets or removes it.
     fn add_default(&mut self, name: &str, value: &str) {
-        if !self.has_header(name) && !self.removed.contains(&name.to_ascii_lowercase()) {
-            self.headers.push((name.to_owned(), value.to_owned()));
+        if !Field::has_ignore_ascii_case(&self.headers, name) && !self.is_removed(name) {
+            self.headers.push(Field::new(name, value));
         }
     }
 
     /// The language data is highlighted in, by the type it is sent as.
     fn language(&self) -> RawLanguage {
         let content_type = self
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map(|(_, value)| value.to_ascii_lowercase())
+            .header_values("content-type")
+            .next()
+            .map(str::to_ascii_lowercase)
             .unwrap_or_default();
 
         if content_type.contains("json") {
@@ -481,7 +355,7 @@ impl Options {
 
         if !self.cookies.is_empty() {
             self.headers
-                .push(("Cookie".into(), self.cookies.join("; ")));
+                .push(Field::new("Cookie", self.cookies.join("; ")));
         }
 
         let mut body = None;
@@ -519,7 +393,9 @@ impl Options {
         }
 
         let method = match self.method.as_deref() {
-            Some(method) => method_named(method)?,
+            Some(method) => method
+                .parse()
+                .map_err(|_| CurlError::UnsupportedMethod(method.to_owned()))?,
             None if self.head => Method::Head,
             None if body.is_some() => Method::Post,
             None => Method::Get,
@@ -532,25 +408,23 @@ impl Options {
 
         // Sending names Request Eagle unless the request names a client, so
         // a command that removes cURL's name keeps an empty one.
-        if self.removed.iter().any(|name| name == "user-agent") && !self.has_header("user-agent") {
-            self.headers.push(("User-Agent".into(), String::new()));
+        if self.is_removed("user-agent")
+            && !Field::has_ignore_ascii_case(&self.headers, "user-agent")
+        {
+            self.headers.push(Field::new("User-Agent", ""));
         }
 
         // Sending adds these itself, as the commands Request Eagle writes do,
         // unless the request sends the header again.
-        let count = |name: &str| {
-            self.headers
-                .iter()
-                .filter(|(header, _)| header.eq_ignore_ascii_case(name))
-                .count()
-        };
-        let (user_agents, lengths) = (count("user-agent"), count("content-length"));
-        self.headers.retain(|(name, value)| {
-            let name = name.to_ascii_lowercase();
-            !(name == "user-agent" && user_agents == 1 && value == request::USER_AGENT
-                || name == "content-length"
+        let user_agents = self.header_values("user-agent").count();
+        let lengths = self.header_values("content-length").count();
+        self.headers.retain(|field| {
+            !(field.key.eq_ignore_ascii_case("user-agent")
+                && user_agents == 1
+                && field.value == request::USER_AGENT
+                || field.key.eq_ignore_ascii_case("content-length")
                     && lengths == 1
-                    && value == "0"
+                    && field.value == "0"
                     && body.is_none()
                     && matches!(method, Method::Post | Method::Put | Method::Patch))
         });
@@ -558,21 +432,18 @@ impl Options {
         Ok(HttpRequest {
             method,
             path: url,
-            headers: self.headers.into_iter().map(Field::from).collect(),
+            headers: self.headers,
             body,
             auth,
             settings: HttpSettings {
                 timeout_ms: self.timeout_ms,
-                follow_redirects: None,
                 verify_certificates: self.insecure.then_some(false),
                 ..HttpSettings::default()
             },
             ..HttpRequest::default()
         })
     }
-}
 
-impl Options {
     /// The authorization of `--user`, `--digest`, `--aws-sigv4` and
     /// `--oauth2-bearer`. Without them, the request inherits its collection's.
     fn auth(&mut self, url: &str) -> Auth {
@@ -593,22 +464,20 @@ impl Options {
                 .unwrap_or_default();
             let mut labels = host.split('.').filter(|_| host.matches('.').count() >= 2);
             let (service, region) = (labels.next(), labels.next());
+            let mut next = |fallback| {
+                parts
+                    .next()
+                    .filter(|part| !part.is_empty())
+                    .or(fallback)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
 
             return Auth::AwsSignature(Box::new(AwsSignatureAuth {
                 access_key: username.to_owned(),
                 secret_key: password.to_owned(),
-                region: parts
-                    .next()
-                    .filter(|region| !region.is_empty())
-                    .or(region)
-                    .unwrap_or_default()
-                    .to_owned(),
-                service: parts
-                    .next()
-                    .filter(|service| !service.is_empty())
-                    .or(service)
-                    .unwrap_or_default()
-                    .to_owned(),
+                region: next(region),
+                service: next(service),
                 ..AwsSignatureAuth::default()
             }));
         }
@@ -626,19 +495,6 @@ impl Options {
             None => Auth::Inherit,
         }
     }
-}
-
-fn method_named(method: &str) -> Result<Method, CurlError> {
-    Ok(match method.to_ascii_uppercase().as_str() {
-        "GET" => Method::Get,
-        "POST" => Method::Post,
-        "PUT" => Method::Put,
-        "PATCH" => Method::Patch,
-        "DELETE" => Method::Delete,
-        "HEAD" => Method::Head,
-        "OPTIONS" => Method::Options,
-        _ => return Err(CurlError::UnsupportedMethod(method.to_owned())),
-    })
 }
 
 /// The text of a `--form` field. cURL ends an unquoted value at `;`, where
@@ -773,29 +629,26 @@ fn words(command: &str) -> Result<Vec<String>, CurlError> {
             '\'' => {
                 in_word = true;
                 loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(char) => word.push(char),
-                        None => return Err(CurlError::UnclosedQuote),
+                    match chars.next().ok_or(CurlError::UnclosedQuote)? {
+                        '\'' => break,
+                        char => word.push(char),
                     }
                 }
             }
             '"' => {
                 in_word = true;
                 loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') => match chars.next() {
-                            Some('\n') => {}
-                            Some(escaped @ ('$' | '`' | '"' | '\\')) => word.push(escaped),
-                            Some(other) => {
+                    match chars.next().ok_or(CurlError::UnclosedQuote)? {
+                        '"' => break,
+                        '\\' => match chars.next().ok_or(CurlError::UnclosedQuote)? {
+                            '\n' => {}
+                            escaped @ ('$' | '`' | '"' | '\\') => word.push(escaped),
+                            other => {
                                 word.push('\\');
                                 word.push(other);
                             }
-                            None => return Err(CurlError::UnclosedQuote),
                         },
-                        Some(char) => word.push(char),
-                        None => return Err(CurlError::UnclosedQuote),
+                        char => word.push(char),
                     }
                 }
             }
@@ -844,34 +697,17 @@ fn ansi_c_quoted(
                     'e' | 'E' => bytes.push(0x1b),
                     'f' => bytes.push(0x0c),
                     'v' => bytes.push(0x0b),
-                    'x' => match code(chars, 16, 2) {
-                        Some(byte) => bytes.push(byte as u8),
-                        None => bytes.extend_from_slice(b"\\x"),
-                    },
-                    'u' | 'U' => {
-                        let digits = if escaped == 'u' { 4 } else { 8 };
-                        match code(chars, 16, digits) {
-                            Some(code) => {
-                                push(&mut bytes, char::from_u32(code).unwrap_or('\u{fffd}'))
-                            }
-                            None => {
-                                bytes.push(b'\\');
-                                push(&mut bytes, escaped);
-                            }
-                        }
-                    }
+                    '\\' | '\'' | '"' | '?' => bytes.push(escaped as u8),
                     '0'..='7' => {
-                        let mut byte = escaped.to_digit(8).unwrap_or_default();
-                        for _ in 0..2 {
-                            let Some(digit) = chars.peek().and_then(|char| char.to_digit(8)) else {
-                                break;
-                            };
-                            chars.next();
-                            byte = byte * 8 + digit;
-                        }
-                        bytes.push(byte as u8);
+                        bytes.push(code(chars, 8, 2, escaped.to_digit(8)).unwrap_or(0) as u8);
                     }
-                    '\\' | '\'' | '"' | '?' => push(&mut bytes, escaped),
+                    'x' if let Some(byte) = code(chars, 16, 2, None) => bytes.push(byte as u8),
+                    'u' | 'U'
+                        if let Some(code) =
+                            code(chars, 16, if escaped == 'u' { 4 } else { 8 }, None) =>
+                    {
+                        push(&mut bytes, char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
                     other => {
                         bytes.push(b'\\');
                         push(&mut bytes, other);
@@ -887,22 +723,21 @@ fn ansi_c_quoted(
     Ok(())
 }
 
-/// Reads up to `digits` digits in `radix`, or nothing when the next
-/// character is not one.
+/// Reads up to `digits` digits in `radix`, starting from `value`, or nothing
+/// when there is no initial value and the next character is not a digit.
 fn code(
     chars: &mut std::iter::Peekable<std::str::Chars>,
     radix: u32,
     digits: usize,
+    mut value: Option<u32>,
 ) -> Option<u32> {
-    let mut code = None;
-
     for _ in 0..digits {
         let Some(digit) = chars.peek().and_then(|char| char.to_digit(radix)) else {
             break;
         };
         chars.next();
-        code = Some(code.unwrap_or(0) * radix + digit);
+        value = Some(value.unwrap_or(0) * radix + digit);
     }
 
-    code
+    value
 }

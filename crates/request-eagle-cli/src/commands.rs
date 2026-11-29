@@ -1,4 +1,9 @@
-use request::Field;
+use collection::MovePlacement;
+use preferences::{AppearanceMode, HttpVersion, ProxyMode, ProxyProtocol};
+use request::{
+    Auth, Body, Field, FormPart as SavedFormPart, GrpcDefinition, GrpcRequest, GrpcScripts,
+    GrpcSettings, HttpRequest, HttpSettings, Method, RawLanguage, Request, RequestScripts,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -142,18 +147,7 @@ pub enum Command {
     #[serde(rename = "settings.get")]
     SettingsGet {},
     #[serde(rename = "settings.request")]
-    SettingsRequest {
-        http_version: Option<HttpVersion>,
-        timeout_ms: Option<u64>,
-        max_response_size_mb: Option<u64>,
-        ssl_certificate_verification: Option<bool>,
-        follow_all_redirects: Option<bool>,
-        /// Keep the cookies that responses set and send them with later requests.
-        cookie_jar: Option<bool>,
-        /// A PEM file of certificate authorities to trust in addition to the
-        /// system's. An empty path stops trusting them.
-        ca_certificates: Option<PathBuf>,
-    },
+    SettingsRequest(RequestSettings),
     /// The cookies in the app's cookie jar, optionally of one domain. Each has
     /// its domain, path, name, value, attributes and expiry in Unix seconds,
     /// or null for a session cookie.
@@ -169,44 +163,71 @@ pub enum Command {
     /// TLS). Supply PEM files, or a PKCS #12 file. The passphrase is kept in the
     /// OS credential store. The result lists the certificate with its ID.
     #[serde(rename = "settings.client_certificates.add")]
-    SettingsClientCertificatesAdd {
-        /// `api.example.com`, optionally with a port. `*.example.com` matches
-        /// its subdomains. Without a port, any port matches.
-        host: String,
-        /// A PEM certificate, followed by any intermediates. It may hold the key.
-        certificate: Option<PathBuf>,
-        /// A PEM private key, if it is not in the certificate file.
-        key: Option<PathBuf>,
-        /// A PKCS #12 file (.p12 or .pfx), instead of PEM files.
-        pkcs12: Option<PathBuf>,
-        /// Decrypts an encrypted key or the PKCS #12 file.
-        passphrase: Option<String>,
-    },
+    SettingsClientCertificatesAdd(ClientCertificateInput),
     #[serde(rename = "settings.client_certificates.remove")]
     SettingsClientCertificatesRemove { id: String },
     #[serde(rename = "settings.appearance")]
-    SettingsAppearance {
-        mode: Option<AppearanceMode>,
-        light_theme: Option<String>,
-        dark_theme: Option<String>,
-        editor_font: Option<String>,
-        interface_font_size: Option<f32>,
-    },
+    SettingsAppearance(AppearanceSettings),
     /// Patch proxy settings. Supply username and password together to replace
     /// credentials. Changing the endpoint without them disables authentication.
     #[serde(rename = "settings.proxy")]
-    SettingsProxy {
-        mode: Option<ProxyMode>,
-        protocol: Option<ProxyProtocol>,
-        host: Option<String>,
-        port: Option<u16>,
-        http: Option<bool>,
-        https: Option<bool>,
-        authentication: Option<bool>,
-        username: Option<String>,
-        password: Option<String>,
-        bypass: Option<String>,
-    },
+    SettingsProxy(ProxySettings),
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestSettings {
+    pub http_version: Option<HttpVersion>,
+    pub timeout_ms: Option<u64>,
+    pub max_response_size_mb: Option<u64>,
+    pub ssl_certificate_verification: Option<bool>,
+    pub follow_all_redirects: Option<bool>,
+    /// Keep the cookies that responses set and send them with later requests.
+    pub cookie_jar: Option<bool>,
+    /// A PEM file of certificate authorities to trust in addition to the
+    /// system's. An empty path stops trusting them.
+    pub ca_certificates: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCertificateInput {
+    /// `api.example.com`, optionally with a port. `*.example.com` matches
+    /// its subdomains. Without a port, any port matches.
+    pub host: String,
+    /// A PEM certificate, followed by any intermediates. It may hold the key.
+    pub certificate: Option<PathBuf>,
+    /// A PEM private key, if it is not in the certificate file.
+    pub key: Option<PathBuf>,
+    /// A PKCS #12 file (.p12 or .pfx), instead of PEM files.
+    pub pkcs12: Option<PathBuf>,
+    /// Decrypts an encrypted key or the PKCS #12 file.
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppearanceSettings {
+    pub mode: Option<AppearanceMode>,
+    pub light_theme: Option<String>,
+    pub dark_theme: Option<String>,
+    pub editor_font: Option<String>,
+    pub interface_font_size: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProxySettings {
+    pub mode: Option<ProxyMode>,
+    pub protocol: Option<ProxyProtocol>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub http: Option<bool>,
+    pub https: Option<bool>,
+    pub authentication: Option<bool>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub bypass: Option<String>,
 }
 
 /// A complete HTTP or gRPC request.
@@ -233,16 +254,15 @@ pub struct GrpcRequestInput {
     #[serde(default)]
     pub message: String,
     #[serde(default)]
-    #[schemars(with = "Vec<FieldSchema>")]
     pub metadata: Vec<Field>,
     /// The authorization, as `requests.get` shows it, such as
     /// `{"type": "bearer", "token": "{{token}}"}`. Left out, the request
     /// inherits its collection's; `{"type": "none"}` sends none. Kinds:
     /// api_key, bearer, basic, digest, oauth1, oauth2, jwt and aws_signature
     /// (gRPC requests cannot use digest, oauth1 or aws_signature).
-    #[serde(default, skip_serializing_if = "request::Auth::is_inherit")]
+    #[serde(default, skip_serializing_if = "Auth::is_inherit")]
     #[schemars(with = "Option<Value>")]
-    pub auth: request::Auth,
+    pub auth: Auth,
     /// A `.proto` file; relative paths resolve from the collection directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proto_file: Option<PathBuf>,
@@ -289,24 +309,22 @@ pub struct RequestInput {
     pub method: Method,
     pub url: String,
     #[serde(default)]
-    #[schemars(with = "Vec<FieldSchema>")]
     pub headers: Vec<Field>,
     #[serde(default)]
-    #[schemars(with = "Vec<FieldSchema>")]
     pub query: Vec<Field>,
     /// Values for `:name` segments of the URL's path, such as `id` in
     /// `/pets/:id`. A variable without a value is sent as written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_variables: Vec<(String, String)>,
-    pub body: Option<Body>,
+    pub body: Option<BodyInput>,
     /// The authorization, as `requests.get` shows it, such as
     /// `{"type": "bearer", "token": "{{token}}"}`. Left out, the request
     /// inherits its collection's; `{"type": "none"}` sends none. Kinds:
     /// api_key, bearer, basic, digest, oauth1, oauth2, jwt and aws_signature
     /// (gRPC requests cannot use digest, oauth1 or aws_signature).
-    #[serde(default, skip_serializing_if = "request::Auth::is_inherit")]
+    #[serde(default, skip_serializing_if = "Auth::is_inherit")]
     #[schemars(with = "Option<Value>")]
-    pub auth: request::Auth,
+    pub auth: Auth,
 
     #[serde(default)]
     pub pre_request: String,
@@ -335,27 +353,11 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
-/// A header, query parameter or metadata row as `[key, value]`, or as an
-/// object to switch it off or describe it. Rows that are off are not sent.
-#[derive(JsonSchema)]
-#[serde(untagged)]
-#[allow(dead_code)]
-enum FieldSchema {
-    Pair(String, String),
-    Row {
-        key: String,
-        value: String,
-        #[serde(default)]
-        disabled: bool,
-        #[serde(default)]
-        description: String,
-    },
-}
-
 /// A request body. Text alone is a raw JSON body.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged)]
-pub enum Body {
+#[schemars(rename = "Body")]
+pub enum BodyInput {
     Text(String),
     Typed(TypedBody),
 }
@@ -364,7 +366,7 @@ pub enum Body {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypedBody {
     /// Text sent as written. The language sets the default Content-Type.
-    Raw { language: Language, text: String },
+    Raw { language: RawLanguage, text: String },
     /// An application/x-www-form-urlencoded form. Sending encodes each name
     /// and value after filling in its variables.
     UrlEncoded { fields: Vec<(String, String)> },
@@ -373,14 +375,6 @@ pub enum TypedBody {
     /// The contents of a file, read when the request runs. A relative path
     /// starts at the collection's directory.
     Binary { file: PathBuf },
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Language {
-    Json,
-    Xml,
-    Text,
 }
 
 /// A text field, or with `file: true` a file whose path is `value`. A
@@ -394,19 +388,52 @@ pub struct FormPart {
     pub file: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum Method {
-    Get,
-    Post,
-    Put,
-    Patch,
-    Head,
-    Options,
-    Delete,
+impl From<TypedBody> for Body {
+    fn from(body: TypedBody) -> Self {
+        match body {
+            TypedBody::Raw { language, text } => Self::Raw { language, text },
+            TypedBody::UrlEncoded { fields } => Self::UrlEncoded { fields },
+            TypedBody::Multipart { parts } => Self::Multipart {
+                parts: parts
+                    .into_iter()
+                    .map(|part| SavedFormPart {
+                        name: part.name,
+                        value: part.value,
+                        file: part.file,
+                    })
+                    .collect(),
+            },
+            TypedBody::Binary { file } => Self::Binary { file },
+        }
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+impl From<&Body> for TypedBody {
+    fn from(body: &Body) -> Self {
+        match body {
+            Body::Raw { language, text } => Self::Raw {
+                language: *language,
+                text: text.clone(),
+            },
+            Body::UrlEncoded { fields } => Self::UrlEncoded {
+                fields: fields.clone(),
+            },
+            Body::Multipart { parts } => Self::Multipart {
+                parts: parts
+                    .iter()
+                    .map(|part| FormPart {
+                        name: part.name.clone(),
+                        value: part.value.clone(),
+                        file: part.file,
+                    })
+                    .collect(),
+            },
+            Body::Binary { file } => Self::Binary { file: file.clone() },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
     Before,
@@ -414,35 +441,136 @@ pub enum Placement {
     Inside,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum HttpVersion {
-    Auto,
-    Http1_1,
-    Http2,
+impl From<Placement> for MovePlacement {
+    fn from(placement: Placement) -> Self {
+        match placement {
+            Placement::Before => Self::Before,
+            Placement::After => Self::After,
+            Placement::Inside => Self::Inside,
+        }
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AppearanceMode {
-    System,
-    Light,
-    Dark,
+impl From<SavedRequest> for Request {
+    fn from(request: SavedRequest) -> Self {
+        match request {
+            SavedRequest::Http(request) => HttpRequest::from(request).into(),
+            SavedRequest::Grpc(request) => GrpcRequest::from(request).into(),
+        }
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyMode {
-    System,
-    Custom,
-    Disabled,
+impl From<GrpcRequestInput> for GrpcRequest {
+    fn from(input: GrpcRequestInput) -> Self {
+        Self {
+            url: input.url,
+            tls: input.tls,
+            method: input.method,
+            message: input.message,
+            metadata: input.metadata,
+            auth: input.auth,
+            definition: match input.proto_file {
+                Some(path) => GrpcDefinition::ProtoFile {
+                    path,
+                    import_paths: input.import_paths,
+                },
+                None => GrpcDefinition::Reflection,
+            },
+            settings: GrpcSettings {
+                verify_certificates: input.verify_certificates,
+                server_name: input.server_name,
+                include_default_fields: input.include_default_fields.unwrap_or(true),
+                max_response_message_mb: input.max_response_message_mb,
+                timeout_ms: input.timeout_ms,
+            },
+            scripts: GrpcScripts {
+                before_invoke: input.before_invoke,
+                on_message: input.on_message,
+                after_response: input.after_response,
+            },
+        }
+    }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyProtocol {
-    Http,
-    Https,
+impl From<&GrpcRequest> for GrpcRequestInput {
+    fn from(request: &GrpcRequest) -> Self {
+        let (proto_file, import_paths) = match &request.definition {
+            GrpcDefinition::ProtoFile { path, import_paths } => {
+                (Some(path.clone()), import_paths.clone())
+            }
+            GrpcDefinition::Reflection => (None, Vec::new()),
+        };
+
+        Self {
+            protocol: GrpcProtocol::Grpc,
+            url: request.url.clone(),
+            tls: request.tls,
+            method: request.method.clone(),
+            message: request.message.clone(),
+            metadata: request.metadata.clone(),
+            auth: request.auth.clone(),
+            proto_file,
+            import_paths,
+            verify_certificates: request.settings.verify_certificates,
+            server_name: request.settings.server_name.clone(),
+            include_default_fields: (!request.settings.include_default_fields).then_some(false),
+            max_response_message_mb: request.settings.max_response_message_mb,
+            timeout_ms: request.settings.timeout_ms,
+            before_invoke: request.scripts.before_invoke.clone(),
+            on_message: request.scripts.on_message.clone(),
+            after_response: request.scripts.after_response.clone(),
+        }
+    }
+}
+
+impl From<RequestInput> for HttpRequest {
+    fn from(input: RequestInput) -> Self {
+        Self {
+            method: input.method,
+            path: input.url,
+            headers: input.headers,
+            query: input.query,
+            path_variables: input.path_variables,
+            body: input.body.map(|body| match body {
+                BodyInput::Text(text) => Body::json(text),
+                BodyInput::Typed(body) => body.into(),
+            }),
+            auth: input.auth,
+            scripts: RequestScripts {
+                pre_request: input.pre_request,
+                post_response: input.post_response,
+            },
+            settings: HttpSettings {
+                timeout_ms: input.timeout_ms,
+                follow_redirects: input.follow_redirects,
+                verify_certificates: input.verify_certificates,
+                send_cookies: input.send_cookies,
+            },
+        }
+    }
+}
+
+impl From<&HttpRequest> for RequestInput {
+    fn from(request: &HttpRequest) -> Self {
+        Self {
+            method: request.method,
+            url: request.path.clone(),
+            headers: request.headers.clone(),
+            query: request.query.clone(),
+            path_variables: request.path_variables.clone(),
+            body: request
+                .body
+                .as_ref()
+                .map(|body| BodyInput::Typed(body.into())),
+            auth: request.auth.clone(),
+            pre_request: request.scripts.pre_request.clone(),
+            post_response: request.scripts.post_response.clone(),
+            timeout_ms: request.settings.timeout_ms,
+            follow_redirects: request.settings.follow_redirects,
+            verify_certificates: request.settings.verify_certificates,
+            send_cookies: request.settings.send_cookies,
+        }
+    }
 }
 
 pub fn schema() -> Value {

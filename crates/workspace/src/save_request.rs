@@ -37,18 +37,9 @@ pub(crate) fn open(
         let name = cx.new(|cx| InputState::new(window, cx).default_value(suggested));
         let filter = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search for a collection or folder"));
-        let subscriptions = [&name, &filter]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe(input, |_, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                })
-            })
-            .collect();
+        let subscriptions = vec![notify_on_change(&name, cx), notify_on_change(&filter, cx)];
         let destinations = collections.read(cx).save_destinations();
-        let selected = None;
+
         SaveRequestDialog {
             main,
             collections,
@@ -57,7 +48,7 @@ pub(crate) fn open(
             name,
             filter,
             destinations,
-            selected,
+            selected: None,
             new_collection: None,
             error: None,
             _subscriptions: subscriptions,
@@ -72,6 +63,36 @@ pub(crate) fn open(
             .child(dialog.clone())
     });
     name.update(cx, |name, cx| name.focus(window, cx));
+}
+
+fn notify_on_change(
+    input: &Entity<InputState>,
+    cx: &mut Context<SaveRequestDialog>,
+) -> Subscription {
+    cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
+        }
+    })
+}
+
+fn chevron(cx: &App) -> Icon {
+    Icon::new(IconName::ChevronRight)
+        .size_3()
+        .text_color(cx.theme().muted_foreground)
+}
+
+fn field_label(text: &'static str, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
+fn tagged_input(selector: &'static str, input: &Entity<InputState>, label: &'static str) -> Div {
+    div()
+        .debug_selector(move || selector.into())
+        .child(Input::new(input).aria_label(label))
 }
 
 struct SaveRequestDialog {
@@ -121,12 +142,7 @@ impl SaveRequestDialog {
             input.focus(window, cx);
             input
         });
-        self._subscriptions
-            .push(cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
+        self._subscriptions.push(notify_on_change(&input, cx));
 
         self.selected = None;
         self.new_collection = Some(input);
@@ -195,15 +211,58 @@ impl SaveRequestDialog {
             }
         }
     }
-}
 
-impl Render for SaveRequestDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.filter.read(cx).value().to_lowercase();
-        let valid_name = !self.name.read(cx).value().trim().is_empty();
-        let current = self.selected.map(|index| &self.destinations[index]);
-        let new_collection_problem = self.new_collection_problem(cx);
-        let has_target = self.selected.is_some() || self.new_collection.is_some();
+    fn breadcrumbs(&self, current: Option<&SaveDestination>, cx: &Context<Self>) -> Div {
+        let crumb = |target: Option<usize>, label: SharedString| {
+            let (id, selector, muted): (ElementId, String, bool) = match target {
+                None => (
+                    "save-location-root".into(),
+                    "save-location-root".into(),
+                    true,
+                ),
+                Some(i) => (
+                    ("save-location", i).into(),
+                    format!("save-location-{i}"),
+                    self.selected != Some(i),
+                ),
+            };
+            Button::new(id)
+                .debug_selector(move || selector)
+                .ghost()
+                .xsmall()
+                .when(muted, |b| b.text_color(cx.theme().muted_foreground))
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.navigate(target, window, cx)))
+        };
+
+        let mut bar = h_flex().gap_1().child(crumb(None, "Collections".into()));
+        if self.new_collection.is_some() {
+            bar = bar
+                .child(chevron(cx))
+                .child(div().px_1().text_xs().child("New collection"));
+        } else if let Some(current) = current {
+            for (index, ancestor) in self
+                .destinations
+                .iter()
+                .enumerate()
+                .filter(|(_, destination)| current.path.starts_with(&destination.path))
+            {
+                bar = bar
+                    .child(chevron(cx))
+                    .child(crumb(Some(index), ancestor.name().into()));
+            }
+        }
+
+        bar
+    }
+
+    fn destination_list(
+        &self,
+        query: &str,
+        current: Option<&SaveDestination>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
         let visible: Vec<_> = self
             .destinations
             .iter()
@@ -213,55 +272,126 @@ impl Render for SaveRequestDialog {
                     Some(parent) => destination.path.parent() == Some(parent.path.as_path()),
                     None => destination.is_collection(),
                 };
-                inside && destination.name().to_lowercase().contains(&query)
+                inside && destination.name().to_lowercase().contains(query)
             })
             .collect();
-        let mut breadcrumbs = h_flex().gap_1().child(
-            Button::new("save-location-root")
-                .debug_selector(|| "save-location-root".into())
-                .ghost()
-                .xsmall()
-                .text_color(cx.theme().muted_foreground)
-                .label("Collections")
-                .on_click(cx.listener(|this, _, window, cx| this.navigate(None, window, cx))),
-        );
-        if self.new_collection.is_some() {
-            breadcrumbs = breadcrumbs
-                .child(
-                    Icon::new(IconName::ChevronRight)
-                        .size_3()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(div().px_1().text_xs().child("New collection"));
-        } else if let Some(current) = current {
-            for (index, ancestor) in self
-                .destinations
-                .iter()
-                .enumerate()
-                .filter(|(_, destination)| current.path.starts_with(&destination.path))
-            {
-                let label = ancestor.name();
-                breadcrumbs = breadcrumbs
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .size_3()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(
-                        Button::new(("save-location", index))
-                            .debug_selector(move || format!("save-location-{index}"))
+
+        let empty_text = if !query.is_empty() {
+            "No matching collections or folders."
+        } else if self.selected.is_some() {
+            "Save here, or choose another location above."
+        } else {
+            "Create a collection to save this request."
+        };
+
+        v_flex()
+            .border_1()
+            .border_color(theme.border)
+            .rounded(theme.radius_tokens().md)
+            .child(tagged_input(
+                "save-location-filter",
+                &self.filter,
+                "Search collections and folders",
+            ))
+            .child(
+                v_flex()
+                    .id("save-destinations")
+                    .h(rems(15.))
+                    .overflow_y_scroll()
+                    .when(visible.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .p_3()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(empty_text),
+                        )
+                    })
+                    .children(visible.into_iter().map(|(index, destination)| {
+                        let label = SharedString::from(destination.name());
+                        Button::new(("save-destination", index))
+                            .debug_selector(move || format!("save-destination-{index}"))
                             .ghost()
-                            .xsmall()
-                            .when(self.selected != Some(index), |button| {
-                                button.text_color(cx.theme().muted_foreground)
-                            })
-                            .label(label)
+                            .w_full()
+                            .accessibility_label(label.clone())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(Icon::new(IconName::Folder).size_4())
+                                    .child(label)
+                                    .child(div().flex_1())
+                                    .child(chevron(cx)),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.navigate(Some(index), window, cx)
+                            }))
+                    })),
+            )
+    }
+}
+
+impl Render for SaveRequestDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let query = self.filter.read(cx).value().to_lowercase();
+        let valid_name = !self.name.read(cx).value().trim().is_empty();
+        let current = self.selected.map(|index| &self.destinations[index]);
+        let new_collection_problem = self.new_collection_problem(cx);
+        let has_target = self.selected.is_some() || self.new_collection.is_some();
+
+        let location_body = match &self.new_collection {
+            Some(input) => v_flex()
+                .gap_1()
+                .child(tagged_input(
+                    "save-new-collection-name",
+                    input,
+                    "Collection name",
+                ))
+                .when_some(new_collection_problem, |field, problem| {
+                    field.child(
+                        div()
+                            .debug_selector(|| "save-new-collection-problem".into())
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(problem),
+                    )
+                }),
+            None => self.destination_list(&query, current, cx),
+        };
+
+        let footer =
+            h_flex()
+                .gap_2()
+                .when(self.new_collection.is_none(), |footer| {
+                    footer.child(
+                        Button::new("save-new-collection")
+                            .debug_selector(|| "save-new-collection".into())
+                            .ghost()
+                            .text_color(theme.muted_foreground)
+                            .child(div().underline().child("New collection"))
+                            .accessibility_label("New collection")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_new_collection(window, cx)
                             })),
-                    );
-            }
-        }
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    Button::new("confirm-save-request")
+                        .debug_selector(|| "confirm-save-request".into())
+                        .primary()
+                        .label("Save")
+                        .disabled(!valid_name || !has_target || new_collection_problem.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                )
+                .child(
+                    Button::new("cancel-save-request")
+                        .debug_selector(|| "cancel-save-request".into())
+                        .label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                );
+
         v_flex()
             .key_context("Workspace")
             .on_action(
@@ -274,17 +404,12 @@ impl Render for SaveRequestDialog {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Request name"),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "save-request-name".into())
-                            .child(Input::new(&self.name).aria_label("Request name")),
-                    ),
+                    .child(field_label("Request name", cx))
+                    .child(tagged_input(
+                        "save-request-name",
+                        &self.name,
+                        "Request name",
+                    )),
             )
             .child(
                 v_flex()
@@ -292,146 +417,19 @@ impl Render for SaveRequestDialog {
                     .child(
                         h_flex()
                             .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Save to"),
-                            )
-                            .child(breadcrumbs),
+                            .child(field_label("Save to", cx))
+                            .child(self.breadcrumbs(current, cx)),
                     )
-                    .map(|section| match &self.new_collection {
-                        Some(input) => section.child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .debug_selector(|| "save-new-collection-name".into())
-                                        .child(Input::new(input).aria_label("Collection name")),
-                                )
-                                .when_some(new_collection_problem, |field, problem| {
-                                    field.child(
-                                        div()
-                                            .debug_selector(|| "save-new-collection-problem".into())
-                                            .text_xs()
-                                            .text_color(cx.theme().danger)
-                                            .child(problem),
-                                    )
-                                }),
-                        ),
-                        None => section.child(
-                            v_flex()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .rounded(cx.theme().radius_tokens().md)
-                                .child(
-                                    div()
-                                        .debug_selector(|| "save-location-filter".into())
-                                        .child(
-                                            Input::new(&self.filter)
-                                                .aria_label("Search collections and folders"),
-                                        ),
-                                )
-                                .child(
-                                    v_flex()
-                                        .id("save-destinations")
-                                        .h(rems(15.))
-                                        .overflow_y_scroll()
-                                        .when(visible.is_empty(), |list| {
-                                            list.child(
-                                            div()
-                                                .p_3()
-                                                .text_sm()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(if !query.is_empty() {
-                                                    "No matching collections or folders."
-                                                } else if self.selected.is_some() {
-                                                    "Save here, or choose another location above."
-                                                } else {
-                                                    "Create a collection to save this request."
-                                                }),
-                                        )
-                                        })
-                                        .children(visible.into_iter().map(
-                                            |(index, destination)| {
-                                                let label = SharedString::from(destination.name());
-                                                Button::new(("save-destination", index))
-                                                    .debug_selector(move || {
-                                                        format!("save-destination-{index}")
-                                                    })
-                                                    .ghost()
-                                                    .w_full()
-                                                    .accessibility_label(label.clone())
-                                                    .child(
-                                                        h_flex()
-                                                            .w_full()
-                                                            .gap_2()
-                                                            .child(
-                                                                Icon::new(IconName::Folder)
-                                                                    .size_4(),
-                                                            )
-                                                            .child(label)
-                                                            .child(div().flex_1())
-                                                            .child(
-                                                                Icon::new(IconName::ChevronRight)
-                                                                    .size_3()
-                                                                    .text_color(
-                                                                        cx.theme().muted_foreground,
-                                                                    ),
-                                                            ),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.navigate(Some(index), window, cx)
-                                                        },
-                                                    ))
-                                            },
-                                        )),
-                                ),
-                        ),
-                    }),
+                    .child(location_body),
             )
             .when_some(self.error.clone(), |view, error| {
                 view.child(
                     div()
                         .debug_selector(|| "save-request-error".into())
-                        .text_color(cx.theme().danger)
+                        .text_color(theme.danger)
                         .child(error),
                 )
             })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .when(self.new_collection.is_none(), |footer| {
-                        footer.child(
-                            Button::new("save-new-collection")
-                                .debug_selector(|| "save-new-collection".into())
-                                .ghost()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(div().underline().child("New collection"))
-                                .accessibility_label("New collection")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.begin_new_collection(window, cx)
-                                })),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("confirm-save-request")
-                            .debug_selector(|| "confirm-save-request".into())
-                            .primary()
-                            .label("Save")
-                            .disabled(
-                                !valid_name || !has_target || new_collection_problem.is_some(),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                    )
-                    .child(
-                        Button::new("cancel-save-request")
-                            .debug_selector(|| "cancel-save-request".into())
-                            .label("Cancel")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-            )
+            .child(footer)
     }
 }

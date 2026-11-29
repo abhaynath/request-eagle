@@ -2,171 +2,122 @@ use anyhow::{Result, bail};
 use preferences::{CertificateFiles, ClientCertificate, Preferences, PreferencesFile};
 use serde_json::{Value, json};
 
-use crate::commands::{AppearanceMode, Command, HttpVersion, ProxyMode, ProxyProtocol};
+use crate::commands::{AppearanceSettings, ClientCertificateInput, ProxySettings, RequestSettings};
 
-pub async fn dispatch(file: &PreferencesFile, command: Command) -> Result<Value> {
-    let preferences = match command {
-        Command::SettingsGet {} => file.read()?,
-        Command::SettingsRequest {
+macro_rules! set {
+    ($target:expr, $patch:expr, $($field:ident),+ $(,)?) => {
+        $(if let Some(value) = $patch.$field { $target.$field = value; })+
+    };
+}
+
+pub fn get(file: &PreferencesFile) -> Result<Value> {
+    Ok(snapshot(&file.read()?))
+}
+
+pub fn request(file: &PreferencesFile, patch: RequestSettings) -> Result<Value> {
+    update(file, |preferences| {
+        let request = &mut preferences.request;
+        set!(
+            request,
+            patch,
             http_version,
             timeout_ms,
             max_response_size_mb,
             ssl_certificate_verification,
             follow_all_redirects,
             cookie_jar,
-            ca_certificates,
-        } => file.update(|preferences| {
-            let request = &mut preferences.request;
-            if let Some(version) = http_version {
-                request.http_version = match version {
-                    HttpVersion::Auto => preferences::HttpVersion::Auto,
-                    HttpVersion::Http1_1 => preferences::HttpVersion::Http1_1,
-                    HttpVersion::Http2 => preferences::HttpVersion::Http2,
-                };
-            }
-            if let Some(value) = timeout_ms {
-                request.timeout_ms = value;
-            }
-            if let Some(value) = max_response_size_mb {
-                request.max_response_size_mb = value;
-            }
-            if let Some(value) = ssl_certificate_verification {
-                request.ssl_certificate_verification = value;
-            }
-            if let Some(value) = follow_all_redirects {
-                request.follow_all_redirects = value;
-            }
-            if let Some(value) = cookie_jar {
-                request.cookie_jar = value;
-            }
-            if let Some(path) = ca_certificates {
-                // Later commands can run from another working directory.
-                request.ca_certificates = if path.as_os_str().is_empty() {
-                    None
-                } else {
-                    Some(std::path::absolute(path)?)
-                };
-            }
-            Ok(())
-        })?,
-        Command::SettingsClientCertificatesAdd {
-            host,
-            certificate,
-            key,
-            pkcs12,
-            passphrase,
-        } => {
-            let files = match (certificate, key, pkcs12) {
-                (Some(certificate), key, None) => CertificateFiles::Pem { certificate, key },
-                (None, None, Some(path)) => CertificateFiles::Pkcs12 { path },
-                _ => bail!("Supply a PEM certificate, with an optional key, or a PKCS #12 file"),
-            };
+        );
+        if let Some(path) = patch.ca_certificates {
+            // Later commands can run from another working directory.
+            request.ca_certificates = (!path.as_os_str().is_empty())
+                .then(|| std::path::absolute(path))
+                .transpose()?;
+        }
+        Ok(())
+    })
+}
 
-            file.add_client_certificate(ClientCertificate {
-                id: String::new(),
-                host,
-                files,
-                has_passphrase: false,
-                passphrase: passphrase.unwrap_or_default(),
-                passphrase_unavailable: false,
-            })
-            .await?
-        }
-        Command::SettingsClientCertificatesRemove { id } => {
-            file.remove_client_certificate(&id).await?
-        }
-        Command::SettingsAppearance {
-            mode,
-            light_theme,
-            dark_theme,
-            editor_font,
-            interface_font_size,
-        } => file.update(|preferences| {
-            let appearance = &mut preferences.appearance;
-            if let Some(mode) = mode {
-                appearance.mode = match mode {
-                    AppearanceMode::System => preferences::AppearanceMode::System,
-                    AppearanceMode::Light => preferences::AppearanceMode::Light,
-                    AppearanceMode::Dark => preferences::AppearanceMode::Dark,
-                };
-            }
-            if let Some(value) = light_theme {
-                appearance.light_theme = value;
-            }
-            if let Some(value) = dark_theme {
-                appearance.dark_theme = value;
-            }
-            if let Some(value) = editor_font {
-                appearance.editor_font = value.trim().into();
-            }
-            if let Some(value) = interface_font_size {
-                if !(12. ..=24.).contains(&value) {
-                    bail!("Interface font size must be between 12 and 24");
-                }
-                appearance.interface_font_size = value;
-            }
-            Ok(())
-        })?,
-        Command::SettingsProxy {
-            mode,
-            protocol,
-            host,
-            port,
-            http,
-            https,
-            authentication,
-            username,
-            password,
-            bypass,
-        } => {
-            let credentials = match (username, password) {
-                (Some(username), Some(password)) => Some((username, password)),
-                (None, None) => None,
-                _ => bail!("Supply username and password together to replace proxy credentials"),
-            };
-            file.update_proxy(
-                |proxy| {
-                    if let Some(mode) = mode {
-                        proxy.mode = match mode {
-                            ProxyMode::System => preferences::ProxyMode::System,
-                            ProxyMode::Custom => preferences::ProxyMode::Custom,
-                            ProxyMode::Disabled => preferences::ProxyMode::Disabled,
-                        };
-                    }
-                    if let Some(protocol) = protocol {
-                        proxy.protocol = match protocol {
-                            ProxyProtocol::Http => preferences::ProxyProtocol::Http,
-                            ProxyProtocol::Https => preferences::ProxyProtocol::Https,
-                        };
-                    }
-                    if let Some(value) = host {
-                        proxy.host = value.trim().into();
-                    }
-                    if let Some(value) = port {
-                        proxy.port = value;
-                    }
-                    if let Some(value) = http {
-                        proxy.http = value;
-                    }
-                    if let Some(value) = https {
-                        proxy.https = value;
-                    }
-                    if let Some(value) = authentication {
-                        proxy.authentication = value;
-                    }
-                    if let Some(value) = bypass {
-                        proxy.bypass = value;
-                    }
-                    Ok(())
-                },
-                credentials,
-            )
-            .await?
-        }
-        _ => bail!("Expected a settings operation"),
+pub async fn add_client_certificate(
+    file: &PreferencesFile,
+    input: ClientCertificateInput,
+) -> Result<Value> {
+    let files = match (input.certificate, input.key, input.pkcs12) {
+        (Some(certificate), key, None) => CertificateFiles::Pem { certificate, key },
+        (None, None, Some(path)) => CertificateFiles::Pkcs12 { path },
+        _ => bail!("Supply a PEM certificate, with an optional key, or a PKCS #12 file"),
     };
 
+    let preferences = file
+        .add_client_certificate(ClientCertificate {
+            id: String::new(),
+            host: input.host,
+            files,
+            has_passphrase: false,
+            passphrase: input.passphrase.unwrap_or_default(),
+            passphrase_unavailable: false,
+        })
+        .await?;
     Ok(snapshot(&preferences))
+}
+
+pub async fn remove_client_certificate(file: &PreferencesFile, id: &str) -> Result<Value> {
+    Ok(snapshot(&file.remove_client_certificate(id).await?))
+}
+
+pub fn appearance(file: &PreferencesFile, patch: AppearanceSettings) -> Result<Value> {
+    update(file, |preferences| {
+        let appearance = &mut preferences.appearance;
+        set!(appearance, patch, mode, light_theme, dark_theme);
+        if let Some(value) = patch.editor_font {
+            appearance.editor_font = value.trim().into();
+        }
+        if let Some(value) = patch.interface_font_size {
+            if !(12. ..=24.).contains(&value) {
+                bail!("Interface font size must be between 12 and 24");
+            }
+            appearance.interface_font_size = value;
+        }
+        Ok(())
+    })
+}
+
+pub async fn proxy(file: &PreferencesFile, mut patch: ProxySettings) -> Result<Value> {
+    let credentials = match (patch.username.take(), patch.password.take()) {
+        (Some(username), Some(password)) => Some((username, password)),
+        (None, None) => None,
+        _ => bail!("Supply username and password together to replace proxy credentials"),
+    };
+
+    let preferences = file
+        .update_proxy(
+            |proxy| {
+                set!(
+                    proxy,
+                    patch,
+                    mode,
+                    protocol,
+                    port,
+                    http,
+                    https,
+                    authentication,
+                    bypass
+                );
+                if let Some(value) = patch.host {
+                    proxy.host = value.trim().into();
+                }
+                Ok(())
+            },
+            credentials,
+        )
+        .await?;
+    Ok(snapshot(&preferences))
+}
+
+fn update(
+    file: &PreferencesFile,
+    change: impl FnOnce(&mut Preferences) -> Result<()>,
+) -> Result<Value> {
+    Ok(snapshot(&file.update(change)?))
 }
 
 fn snapshot(preferences: &Preferences) -> Value {

@@ -50,60 +50,56 @@ impl SavedRequest {
 /// Request block that sends it. Generated values such as `{{$guid}}` are
 /// left out.
 pub fn request_variables(request: &HttpRequest, collection_auth: &Auth) -> Vec<String> {
-    let auth = match &request.auth {
-        Auth::Inherit => collection_auth.sending(),
-        auth => auth.sending(),
+    let mut names: Vec<String> = Vec::new();
+    let mut scan = |text: &str| {
+        for reference in text.split("{{").skip(1) {
+            if let Some((name, _)) = reference.split_once("}}") {
+                let name = name.trim();
+                if !name.is_empty()
+                    && !name.starts_with(['$', '!'])
+                    && environment::valid_variable_name(name)
+                    && !names.iter().any(|existing| existing == name)
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    };
+
+    scan(&request.path);
+    for (name, value) in Field::enabled(&request.headers).chain(Field::enabled(&request.query)) {
+        scan(name);
+        scan(value);
     }
-    .texts();
-    let mut texts: Vec<&str> = vec![&request.path];
-    for (name, value) in Field::enabled(&request.headers)
-        .chain(Field::enabled(&request.query))
-        .chain(
-            request
-                .path_variables
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-        )
-    {
-        texts.push(name);
-        texts.push(value);
+    for (name, value) in &request.path_variables {
+        scan(name);
+        scan(value);
     }
     match &request.body {
-        Some(Body::Raw { text, .. }) => texts.push(text),
+        Some(Body::Raw { text, .. }) => scan(text),
         Some(Body::UrlEncoded { fields }) => {
             for (name, value) in fields {
-                texts.push(name);
-                texts.push(value);
+                scan(name);
+                scan(value);
             }
         }
         Some(Body::Multipart { parts }) => {
             for part in parts {
-                texts.push(&part.name);
-                texts.push(&part.value);
+                scan(&part.name);
+                scan(&part.value);
             }
         }
         Some(Body::Binary { .. }) | None => {}
     }
-    texts.extend(auth.iter().map(String::as_str));
-    texts.push(&request.scripts.pre_request);
-    texts.push(&request.scripts.post_response);
-
-    let mut names: Vec<String> = Vec::new();
-    for text in texts {
-        for reference in text.split("{{").skip(1) {
-            let Some((name, _)) = reference.split_once("}}") else {
-                continue;
-            };
-            let name = name.trim();
-            if !name.is_empty()
-                && !name.starts_with(['$', '!'])
-                && environment::valid_variable_name(name)
-                && !names.iter().any(|existing| existing == name)
-            {
-                names.push(name.to_owned());
-            }
-        }
+    let auth = match &request.auth {
+        Auth::Inherit => collection_auth,
+        auth => auth,
+    };
+    for text in auth.sending().texts() {
+        scan(&text);
     }
+    scan(&request.scripts.pre_request);
+    scan(&request.scripts.post_response);
 
     names
 }
@@ -124,14 +120,14 @@ pub(crate) fn response_json(execution: &Execution) -> (bool, Value) {
 
     let mut headers = Map::new();
     for (name, value) in &response.headers {
-        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        let value = String::from_utf8_lossy(value.as_bytes());
         match headers.get_mut(name.as_str()) {
             Some(Value::String(existing)) => {
                 existing.push_str(", ");
                 existing.push_str(&value);
             }
             _ => {
-                headers.insert(name.as_str().to_owned(), Value::String(value));
+                headers.insert(name.as_str().to_owned(), Value::String(value.into_owned()));
             }
         }
     }

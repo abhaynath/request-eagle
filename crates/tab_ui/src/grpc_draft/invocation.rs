@@ -2,7 +2,6 @@ use std::task::Poll;
 
 use futures::StreamExt as _;
 use gpui_kit::*;
-use preferences::Preferences;
 use request::{GrpcCall, GrpcClient, GrpcEvent, GrpcEvents, GrpcFailure, RequestVariables};
 use request_history::Outcome;
 use uuid::Uuid;
@@ -41,10 +40,7 @@ pub(super) enum Call {
 impl GrpcDraft {
     /// A client for the current request preferences, reused until they change.
     pub(super) fn client(&mut self, cx: &App) -> GrpcClient {
-        let preferences = cx
-            .try_global::<Preferences>()
-            .map(|preferences| preferences.request.clone())
-            .unwrap_or_default();
+        let preferences = crate::request_settings::preferences(cx);
 
         match &self.client {
             Some((settings, client)) if *settings == preferences => client.clone(),
@@ -352,7 +348,7 @@ impl GrpcDraft {
 
     /// Send the composed message on the open stream.
     pub(super) fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.message_state(window, cx).read(cx).value();
+        let text = self.message_state(window, cx).editor.read(cx).value();
         let Call::Open {
             call, send_error, ..
         } = &mut self.call

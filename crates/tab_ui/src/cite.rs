@@ -1,12 +1,19 @@
 //! What a tab quotes to the agent: the selection in a request or its
 //! response, or the whole part that has focus.
 
-use std::{ops::Range, path::PathBuf};
+use std::{fmt::Write as _, ops::Range, path::PathBuf};
 
-use gpui_kit::base::input;
-use gpui_kit::component::{input::EditorState, native_menu::NativeMenu};
-use gpui_kit::{Action, App, Entity, EntityId, Focusable as _, SharedString, Window, actions};
+use gpui_kit::base::{TextSelection, input};
+use gpui_kit::component::{
+    input::{EditorState, InputState},
+    native_menu::NativeMenu,
+};
+use gpui_kit::{
+    Action, App, Context, Entity, EntityId, Focusable as _, SharedString, Window, actions,
+};
 use request::{Body, Field, HttpRequest};
+
+use crate::storage::Storage;
 
 // Quotes the selection, or the field with focus, in the agent's message.
 actions!(agent, [AddToAgent]);
@@ -139,6 +146,41 @@ pub struct CiteOrigin {
     pub unsaved_changes: bool,
 }
 
+impl CiteOrigin {
+    pub(crate) fn from_storage(
+        page: EntityId,
+        storage: &Storage,
+        request: String,
+        status: Option<String>,
+        unsaved_changes: bool,
+    ) -> Self {
+        Self {
+            page,
+            name: storage.name().unwrap_or_else(|| "Unsaved request".into()),
+            request,
+            status,
+            file: storage.location().map(|location| location.path.clone()),
+            unsaved_changes,
+        }
+    }
+}
+
+/// Dispatch `CiteToAgent` for `quote`, or propagate `AddToAgent` so the
+/// workspace still shows the agent when nothing can be quoted.
+pub(crate) fn dispatch_cite<T: 'static>(
+    quote: Option<Quote>,
+    origin: impl FnOnce() -> CiteOrigin,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let Some(quote) = quote else {
+        cx.propagate();
+        return;
+    };
+
+    window.dispatch_action(Box::new(CiteToAgent(quote.cite(origin()))), cx);
+}
+
 /// Whether an editor has focus, or its Vim mode does.
 pub(crate) fn editor_focused(
     editor: &Entity<EditorState>,
@@ -150,20 +192,64 @@ pub(crate) fn editor_focused(
         || vim.is_some_and(|vim| vim.focus_handle(cx).contains_focused(window, cx))
 }
 
+/// Quote the selection (or full text) of `input` when it has focus.
+pub(crate) fn quote_input(
+    input: Option<&Entity<InputState>>,
+    source: CiteSource,
+    window: &Window,
+    cx: &App,
+) -> Option<Quote> {
+    let input = input
+        .filter(|input| input.focus_handle(cx).is_focused(window))?
+        .read(cx);
+
+    Quote::of(source, &input.value(), input.selected_range(), None)
+}
+
+/// Quote the selection (or full text) of `editor` when it (or its Vim wrapper) has focus.
+pub(crate) fn quote_editor(
+    editor: Option<&Entity<EditorState>>,
+    vim: Option<&Entity<crate::vim::Vim>>,
+    source: CiteSource,
+    language: Option<&'static str>,
+    window: &Window,
+    cx: &App,
+) -> Option<Quote> {
+    let editor = editor
+        .filter(|editor| editor_focused(editor, vim, window, cx))?
+        .read(cx);
+
+    Quote::of(source, &editor.value(), editor.selected_range(), language)
+}
+
+/// Quote the active `SelectableText` selection in `window`, if any.
+pub(crate) fn quote_selection(
+    source: CiteSource,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Quote> {
+    if !TextSelection::has_selection(window, cx) {
+        return None;
+    }
+
+    Quote::of(
+        source,
+        &TextSelection::selected_text(window, cx),
+        0..0,
+        None,
+    )
+}
+
 /// What a text field offers on right-click: its editing commands, and
 /// quoting its selection to the agent. `selected` enables Cut and Copy.
-pub(crate) fn field_menu(menu: NativeMenu, editable: bool, selected: bool) -> NativeMenu {
-    let menu = if editable {
-        menu.menu_with_disabled("Cut", !selected, Box::new(input::Cut))
-    } else {
-        menu
-    };
-    let menu = menu.menu_with_disabled("Copy", !selected, Box::new(input::Copy));
-    let menu = if editable {
-        menu.menu("Paste", Box::new(input::Paste))
-    } else {
-        menu
-    };
+pub(crate) fn field_menu(mut menu: NativeMenu, editable: bool, selected: bool) -> NativeMenu {
+    if editable {
+        menu = menu.menu_with_disabled("Cut", !selected, Box::new(input::Cut));
+    }
+    menu = menu.menu_with_disabled("Copy", !selected, Box::new(input::Copy));
+    if editable {
+        menu = menu.menu("Paste", Box::new(input::Paste));
+    }
 
     menu.separator()
         .menu("Select All", Box::new(input::SelectAll))
@@ -200,11 +286,7 @@ pub(crate) fn quote(
     let lines = text.contains('\n').then(|| {
         let line_of = |offset: usize| text[..offset].matches('\n').count() + 1;
         // A selection that ends at the start of a line ends on the line before.
-        let end = if quoted.ends_with('\n') {
-            selection.end - 1
-        } else {
-            selection.end
-        };
+        let end = selection.end - usize::from(quoted.ends_with('\n'));
         (line_of(selection.start), line_of(end))
     });
 
@@ -216,7 +298,7 @@ pub(crate) fn quote(
 pub(crate) fn http_message(request: &HttpRequest) -> String {
     let mut message = format!("{} {}\n", request.method.as_str(), request.path);
     for (key, value) in Field::enabled(&request.headers) {
-        message.push_str(&format!("{key}: {value}\n"));
+        let _ = writeln!(message, "{key}: {value}");
     }
 
     match &request.body {
@@ -230,22 +312,20 @@ pub(crate) fn http_message(request: &HttpRequest) -> String {
                 .iter()
                 .map(|(key, value)| format!("{key}={value}"))
                 .collect();
-            message.push('\n');
-            message.push_str(&fields.join("&"));
+            let _ = write!(message, "\n{}", fields.join("&"));
         }
         Some(Body::Multipart { parts }) => {
             message.push_str("\nmultipart/form-data:\n");
             for part in parts {
-                let value = if part.file {
-                    format!("file {}", part.value)
+                if part.file {
+                    let _ = writeln!(message, "{}: file {}", part.name, part.value);
                 } else {
-                    part.value.clone()
-                };
-                message.push_str(&format!("{}: {value}\n", part.name));
+                    let _ = writeln!(message, "{}: {}", part.name, part.value);
+                }
             }
         }
         Some(Body::Binary { file }) => {
-            message.push_str(&format!("\nThe body is the file {}", file.display()));
+            let _ = write!(message, "\nThe body is the file {}", file.display());
         }
     }
 

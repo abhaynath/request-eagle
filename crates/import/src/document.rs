@@ -6,6 +6,7 @@ use std::{
 };
 
 use collection::ImportedCollection;
+use request::Field;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -70,15 +71,13 @@ pub fn sources(path: &Path) -> Vec<PathBuf> {
     let environments = workspace.join("environments");
 
     // A folder that cannot be listed is read itself, which explains why.
-    let mut sources = Vec::new();
-    match children(&collections) {
-        Ok(folders) => {
-            sources.extend(folders.into_iter().filter(|folder| {
-                folder.is_dir() && postman_v3::is_collection(folder).unwrap_or(true)
-            }))
-        }
-        Err(_) => sources.push(collections),
-    }
+    let collect = |folder: PathBuf, keep: fn(&Path) -> bool| match children(&folder) {
+        Ok(entries) => entries.into_iter().filter(|entry| keep(entry)).collect(),
+        Err(_) => vec![folder],
+    };
+    let mut sources = collect(collections, |folder| {
+        folder.is_dir() && postman_v3::is_collection(folder).unwrap_or(true)
+    });
     // The workspace's `collections` folder may be chosen itself.
     sources.extend(
         children(path)
@@ -86,14 +85,9 @@ pub fn sources(path: &Path) -> Vec<PathBuf> {
             .into_iter()
             .filter(|folder| folder.is_dir() && postman_v3::is_collection(folder).unwrap_or(false)),
     );
-    match children(&environments) {
-        Ok(files) => sources.extend(
-            files
-                .into_iter()
-                .filter(|file| file.is_file() && is_environment_file(file)),
-        ),
-        Err(_) => sources.push(environments),
-    }
+    sources.extend(collect(environments, |file| {
+        file.is_file() && is_environment_file(file)
+    }));
 
     let repository = match file_name(path) {
         Some("postman") => path.parent().unwrap_or(path),
@@ -138,16 +132,17 @@ fn listed(repository: &Path) -> Vec<PathBuf> {
 }
 
 /// The folder's entries in name order. A missing folder has none.
-fn children(folder: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn children(folder: &Path) -> Result<Vec<PathBuf>, ImportError> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+        Err(source) => return Err(read_error(folder, source)),
     };
 
     let mut children = entries
         .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|source| read_error(folder, source))?;
     children.sort();
 
     Ok(children)
@@ -161,8 +156,19 @@ fn is_environment_file(path: &Path) -> bool {
         .any(|extension| name.ends_with(extension))
 }
 
-fn file_name(path: &Path) -> Option<&str> {
+pub(crate) fn file_name(path: &Path) -> Option<&str> {
     path.file_name().and_then(OsStr::to_str)
+}
+
+pub(crate) fn read_to_string(path: &Path) -> Result<String, ImportError> {
+    fs::read_to_string(path).map_err(|source| read_error(path, source))
+}
+
+pub(crate) fn read_error(path: &Path, source: io::Error) -> ImportError {
+    ImportError::Read {
+        path: path.to_owned(),
+        source,
+    }
 }
 
 /// Converts a file, as [`parse`] does, or a Postman collection folder.
@@ -171,37 +177,34 @@ pub fn read(path: &Path) -> Result<Import, ImportError> {
         return postman_v3::convert(path).map(Import::Collection);
     }
 
-    let source = fs::read_to_string(path).map_err(|source| ImportError::Read {
-        path: path.to_owned(),
-        source,
-    })?;
-
+    let document = document(&read_to_string(path)?)?;
     // An environment file may leave out its variables, which content alone
     // would not show to be an environment.
-    if is_environment_file(path) {
-        let document = document(&source)?;
-        let values = &document["values"];
-        if document["name"].is_string() && (values.is_null() || values.is_array()) {
-            return Ok(Import::Environment(postman_environment::convert(&document)));
-        }
+    if is_environment_file(path)
+        && document["name"].is_string()
+        && (document["values"].is_null() || document["values"].is_array())
+    {
+        return Ok(Import::Environment(postman_environment::convert(&document)));
     }
 
-    parse(&source)
+    parse_document(&document)
 }
 
 /// Converts a Postman collection or environment, or an OpenAPI specification,
 /// recognized by its content.
 pub fn parse(source: &str) -> Result<Import, ImportError> {
-    let document = document(source)?;
+    parse_document(&document(source)?)
+}
 
+fn parse_document(document: &Value) -> Result<Import, ImportError> {
     if document.get("openapi").is_some() || document.get("swagger").is_some() {
-        openapi::convert(&document).map(Import::Collection)
+        openapi::convert(document).map(Import::Collection)
     } else if document.get("info").is_some() && document.get("item").is_some() {
-        postman::convert(&document).map(Import::Collection)
+        postman::convert(document).map(Import::Collection)
     } else if document.get("requests").is_some() && document.get("order").is_some() {
         Err(ImportError::PostmanV1)
-    } else if postman_environment::is_environment(&document) {
-        Ok(Import::Environment(postman_environment::convert(&document)))
+    } else if postman_environment::is_environment(document) {
+        Ok(Import::Environment(postman_environment::convert(document)))
     } else if document.get("$kind").is_some() {
         Err(ImportError::PostmanV3File)
     } else {
@@ -218,6 +221,13 @@ fn document(source: &str) -> Result<Value, ImportError> {
         serde_json::from_str(source).map_err(|error| ImportError::Syntax(error.to_string()))
     } else {
         serde_saphyr::from_str(source).map_err(|error| ImportError::Syntax(error.to_string()))
+    }
+}
+
+/// Adds a `Content-Type` header unless the request already has one.
+pub(crate) fn set_content_type(headers: &mut Vec<Field>, content_type: &str) {
+    if !Field::has_ignore_ascii_case(headers, "content-type") {
+        headers.push(Field::new("Content-Type", content_type));
     }
 }
 

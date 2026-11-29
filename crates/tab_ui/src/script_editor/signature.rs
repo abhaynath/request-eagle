@@ -9,6 +9,8 @@ use lsp_types::{Documentation, ParameterLabel, SignatureHelp, SignatureInformati
 use request::ScriptPhase;
 use ropey::{Rope, extra::esoterica::ropes_are_instances};
 
+use crate::ui::deferred_popover;
+
 pub(super) struct ScriptSignature {
     editor: Entity<EditorState>,
     phase: ScriptPhase,
@@ -46,6 +48,12 @@ impl ScriptSignature {
         visible
     }
 
+    fn matches_snapshot(&self, text: &Rope, offset: usize) -> bool {
+        self.snapshot.as_ref().is_some_and(|(current, cursor)| {
+            *cursor == offset && ropes_are_instances(current, text)
+        })
+    }
+
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let editor = self.editor.read(cx);
         if !editor.focus_handle(cx).is_focused(window) || !editor.selected_range().is_empty() {
@@ -57,9 +65,7 @@ impl ScriptSignature {
         }
 
         let offset = editor.cursor();
-        if self.snapshot.as_ref().is_some_and(|(text, cursor)| {
-            *cursor == offset && ropes_are_instances(text, editor.text())
-        }) {
+        if self.matches_snapshot(editor.text(), offset) {
             // The source is unchanged, but scrolling can move the popup's anchor.
             cx.notify();
             return;
@@ -81,10 +87,7 @@ impl ScriptSignature {
                 Ok(None)
             };
             let _ = this.update(cx, |this, cx| {
-                let current = this.snapshot.as_ref().is_some_and(|(current, cursor)| {
-                    *cursor == offset && ropes_are_instances(current, &text)
-                });
-                if current {
+                if this.matches_snapshot(&text, offset) {
                     this.help = help.ok().flatten();
                     this.task = None;
                     cx.notify();
@@ -93,33 +96,7 @@ impl ScriptSignature {
         }));
         cx.notify();
     }
-}
 
-fn active_parameter_range(signature: &SignatureInformation, active: usize) -> Option<Range<usize>> {
-    let parameters = signature.parameters.as_ref()?;
-    let parameter = parameters.get(active.min(parameters.len().checked_sub(1)?))?;
-    match &parameter.label {
-        ParameterLabel::Simple(label) => {
-            let start = signature.label.find(label)?;
-            Some(start..start + label.len())
-        }
-        ParameterLabel::LabelOffsets([start, end]) => {
-            let byte_offset = |offset: u32| {
-                let mut utf16 = 0;
-                for (byte, ch) in signature.label.char_indices() {
-                    if utf16 == offset {
-                        return Some(byte);
-                    }
-                    utf16 += ch.len_utf16() as u32;
-                }
-                (utf16 == offset).then_some(signature.label.len())
-            };
-            Some(byte_offset(*start)?..byte_offset(*end)?)
-        }
-    }
-}
-
-impl ScriptSignature {
     fn render_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let editor = self.editor.read(cx);
         let Some(help) = &self.help else {
@@ -150,7 +127,7 @@ impl ScriptSignature {
             .active_parameter
             .or(help.active_parameter)
             .unwrap_or(0) as usize;
-        let highlights = active_parameter_range(signature, active)
+        let highlights: Vec<_> = active_parameter_range(signature, active)
             .into_iter()
             .map(|range| {
                 (
@@ -162,7 +139,7 @@ impl ScriptSignature {
                     },
                 )
             })
-            .collect::<Vec<_>>();
+            .collect();
         let documentation = signature
             .parameters
             .as_ref()
@@ -222,6 +199,30 @@ impl ScriptSignature {
     }
 }
 
+fn active_parameter_range(signature: &SignatureInformation, active: usize) -> Option<Range<usize>> {
+    let parameters = signature.parameters.as_ref()?;
+    let parameter = parameters.get(active.min(parameters.len().checked_sub(1)?))?;
+    match &parameter.label {
+        ParameterLabel::Simple(label) => {
+            let start = signature.label.find(label)?;
+            Some(start..start + label.len())
+        }
+        ParameterLabel::LabelOffsets([start, end]) => {
+            let byte_offset = |offset: u32| {
+                let mut utf16 = 0;
+                for (byte, ch) in signature.label.char_indices() {
+                    if utf16 == offset {
+                        return Some(byte);
+                    }
+                    utf16 += ch.len_utf16() as u32;
+                }
+                (utf16 == offset).then_some(signature.label.len())
+            };
+            Some(byte_offset(*start)?..byte_offset(*end)?)
+        }
+    }
+}
+
 impl Render for ScriptSignature {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.help.is_none() {
@@ -231,24 +232,9 @@ impl Render for ScriptSignature {
         let signature = cx.entity();
 
         // Position after the editor has published this frame's caret geometry.
-        deferred(
-            canvas(
-                move |_, window, cx| {
-                    let mut popover =
-                        signature.update(cx, |signature, cx| signature.render_popover(window, cx));
-                    popover.prepaint_as_root(
-                        Point::default(),
-                        window.viewport_size().map(AvailableSpace::Definite),
-                        window,
-                        cx,
-                    );
-                    popover
-                },
-                |_, mut popover, window, cx| popover.paint(window, cx),
-            )
-            .absolute(),
-        )
-        .into_any_element()
+        deferred_popover(move |window, cx| {
+            signature.update(cx, |signature, cx| signature.render_popover(window, cx))
+        })
     }
 }
 

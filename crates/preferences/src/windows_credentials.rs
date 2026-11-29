@@ -14,13 +14,7 @@ use crate::credentials::{Secret, unavailable};
 /// Generic credentials in Windows Credential Manager, named like the macOS
 /// Keychain entries.
 fn target(secret: Secret, id: &str) -> Vec<u16> {
-    let account = match secret {
-        Secret::ProxyCredentials => "proxy",
-        Secret::CertificatePassphrase => "certificate",
-        Secret::AgentEnvironment => "agent-environment",
-    };
-
-    format!("request-eagle.{account}/{id}")
+    format!("request-eagle.{}/{id}", secret.account())
         .encode_utf16()
         .chain([0])
         .collect()

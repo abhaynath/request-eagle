@@ -24,16 +24,12 @@ pub(crate) struct Lexed {
     pub position: usize,
 }
 
-/// Operators of two characters, which are matched before those of one.
-const DOUBLE: [&str; 9] = ["..", ":=", "!=", ">=", "<=", "**", "~>", "?:", "??"];
-const SINGLE: [&str; 23] = [
-    ".", "[", "]", "{", "}", "(", ")", ",", "@", "#", ";", ":", "?", "+", "-", "*", "/", "%", "|",
-    "=", "<", ">", "^",
-];
+/// Single-character operators (all ASCII, so 1-byte slices are `&'static str`).
+const OPERATORS: &str = ".[]{}(),@#;:?+-*/%|=<>^&";
 
 /// Characters that end a name.
 fn is_operator_char(ch: char) -> bool {
-    ".[]{}(),@#;:?+-*/%|=<>^&!~".contains(ch)
+    OPERATORS.contains(ch) || matches!(ch, '!' | '~')
 }
 
 pub(crate) struct Lexer {
@@ -53,48 +49,51 @@ impl Lexer {
         self.chars.get(self.position + offset).copied()
     }
 
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek(0)?;
+        self.position += 1;
+        Some(ch)
+    }
+
     pub fn next(&mut self, prefix: bool) -> Result<Lexed> {
         self.skip_space()?;
-        let start = self.position;
-        let lexed = |token| {
-            Ok(Lexed {
-                token,
-                position: start,
-            })
-        };
+        let position = self.position;
+        let token = self.next_token(prefix, position)?;
+        Ok(Lexed { token, position })
+    }
 
+    fn next_token(&mut self, prefix: bool, start: usize) -> Result<Token> {
         let Some(ch) = self.peek(0) else {
-            return lexed(Token::End);
+            return Ok(Token::End);
         };
 
         if prefix && ch == '/' {
-            return self.regex().map(|token| Lexed {
-                token,
-                position: start,
-            });
+            return self.regex(start);
         }
 
-        if let Some(next) = self.peek(1) {
-            let pair: String = [ch, next].iter().collect();
-            if let Some(operator) = DOUBLE.iter().find(|operator| **operator == pair) {
-                self.position += 2;
-                return lexed(Token::Operator(operator));
-            }
+        if let Some(operator) = match (ch, self.peek(1)) {
+            ('.', Some('.')) => Some(".."),
+            (':', Some('=')) => Some(":="),
+            ('!', Some('=')) => Some("!="),
+            ('>', Some('=')) => Some(">="),
+            ('<', Some('=')) => Some("<="),
+            ('*', Some('*')) => Some("**"),
+            ('~', Some('>')) => Some("~>"),
+            ('?', Some(':')) => Some("?:"),
+            ('?', Some('?')) => Some("??"),
+            _ => None,
+        } {
+            self.position += 2;
+            return Ok(Token::Operator(operator));
         }
-        if ch == '&' {
+
+        if let Some(index) = OPERATORS.find(ch) {
             self.position += 1;
-            return lexed(Token::Operator("&"));
-        }
-        if let Some(operator) = SINGLE.iter().find(|operator| operator.starts_with(ch)) {
-            self.position += 1;
-            return lexed(Token::Operator(operator));
+            return Ok(Token::Operator(&OPERATORS[index..index + 1]));
         }
 
         match ch {
-            '"' | '\'' => self.string(ch).map(|text| Lexed {
-                token: Token::String(text),
-                position: start,
-            }),
+            '"' | '\'' => self.string(ch, start),
             '`' => {
                 let end = (self.position + 1..self.chars.len())
                     .find(|&index| self.chars[index] == '`')
@@ -107,7 +106,7 @@ impl Lexer {
                     })?;
                 let name = self.chars[self.position + 1..end].iter().collect();
                 self.position = end + 1;
-                lexed(Token::Name(name))
+                Ok(Token::Name(name))
             }
             '0'..='9' => self.number(start),
             '!' | '~' => Err(Error::at(
@@ -115,7 +114,7 @@ impl Lexer {
                 start,
                 format!("Unknown operator: \"{ch}\""),
             )),
-            _ => self.name(start),
+            _ => Ok(self.name(start)),
         }
     }
 
@@ -148,39 +147,29 @@ impl Lexer {
         }
     }
 
-    fn string(&mut self, quote: char) -> Result<String> {
-        let start = self.position;
+    fn string(&mut self, quote: char, start: usize) -> Result<Token> {
+        let unterminated = || {
+            Error::at(
+                "S0101",
+                start,
+                "String literal must be terminated by a matching quote",
+            )
+        };
         self.position += 1;
         let mut text = String::new();
 
         loop {
-            let Some(ch) = self.peek(0) else {
-                return Err(Error::at(
-                    "S0101",
-                    start,
-                    "String literal must be terminated by a matching quote",
-                ));
-            };
-            self.position += 1;
-
+            let ch = self.bump().ok_or_else(unterminated)?;
             if ch == quote {
-                return Ok(text);
+                return Ok(Token::String(text));
             }
             if ch != '\\' {
                 text.push(ch);
                 continue;
             }
 
-            let Some(escape) = self.peek(0) else {
-                return Err(Error::at(
-                    "S0101",
-                    start,
-                    "String literal must be terminated by a matching quote",
-                ));
-            };
-            self.position += 1;
-            match escape {
-                '"' | '\\' | '/' | '\'' => text.push(escape),
+            match self.bump().ok_or_else(unterminated)? {
+                escape @ ('"' | '\\' | '/' | '\'') => text.push(escape),
                 'b' => text.push('\u{8}'),
                 'f' => text.push('\u{c}'),
                 'n' => text.push('\n'),
@@ -189,18 +178,17 @@ impl Lexer {
                 'u' => {
                     let unit = self.hex_unit(start)?;
                     // A surrogate pair is two escapes for one character.
-                    if (0xD800..0xDC00).contains(&unit)
+                    let code = if (0xD800..0xDC00).contains(&unit)
                         && self.peek(0) == Some('\\')
                         && self.peek(1) == Some('u')
                     {
                         self.position += 2;
                         let low = self.hex_unit(start)?;
-                        let code =
-                            0x10000 + ((unit - 0xD800) << 10) + (low.wrapping_sub(0xDC00) & 0x3FF);
-                        text.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        0x10000 + ((unit - 0xD800) << 10) + (low.wrapping_sub(0xDC00) & 0x3FF)
                     } else {
-                        text.push(char::from_u32(unit).unwrap_or('\u{FFFD}'));
-                    }
+                        unit
+                    };
+                    text.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                 }
                 other => {
                     return Err(Error::at(
@@ -215,25 +203,21 @@ impl Lexer {
 
     fn hex_unit(&mut self, start: usize) -> Result<u32> {
         let digits: String = (0..4).filter_map(|offset| self.peek(offset)).collect();
-        if digits.len() != 4 {
-            return Err(Error::at(
-                "S0104",
-                start,
-                "The escape sequence \\u must be followed by 4 hex digits",
-            ));
-        }
-        let unit = u32::from_str_radix(&digits, 16).map_err(|_| {
-            Error::at(
-                "S0104",
-                start,
-                "The escape sequence \\u must be followed by 4 hex digits",
-            )
-        })?;
+        let unit = (digits.len() == 4)
+            .then(|| u32::from_str_radix(&digits, 16).ok())
+            .flatten()
+            .ok_or_else(|| {
+                Error::at(
+                    "S0104",
+                    start,
+                    "The escape sequence \\u must be followed by 4 hex digits",
+                )
+            })?;
         self.position += 4;
         Ok(unit)
     }
 
-    fn number(&mut self, start: usize) -> Result<Lexed> {
+    fn number(&mut self, start: usize) -> Result<Token> {
         let digits = |lexer: &mut Self| {
             while lexer.peek(0).is_some_and(|ch| ch.is_ascii_digit()) {
                 lexer.position += 1;
@@ -263,24 +247,15 @@ impl Lexer {
         }
 
         let text: String = self.chars[start..self.position].iter().collect();
-        let number: f64 = text
-            .parse()
-            .map_err(|_| Error::at("S0102", start, format!("Number out of range: {text}")))?;
-        if !number.is_finite() {
-            return Err(Error::at(
-                "S0102",
-                start,
-                format!("Number out of range: {text}"),
-            ));
-        }
-
-        Ok(Lexed {
-            token: Token::Number(number),
-            position: start,
-        })
+        let number = text
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| Error::at("S0102", start, format!("Number out of range: {text}")))?;
+        Ok(Token::Number(number))
     }
 
-    fn name(&mut self, start: usize) -> Result<Lexed> {
+    fn name(&mut self, start: usize) -> Token {
         while self
             .peek(0)
             .is_some_and(|ch| !ch.is_whitespace() && !is_operator_char(ch))
@@ -289,48 +264,34 @@ impl Lexer {
         }
 
         let text: String = self.chars[start..self.position].iter().collect();
-        let token = if let Some(variable) = text.strip_prefix('$') {
-            Token::Variable(variable.to_owned())
-        } else {
-            match text.as_str() {
-                "and" => Token::Operator("and"),
-                "or" => Token::Operator("or"),
-                "in" => Token::Operator("in"),
-                "true" => Token::Bool(true),
-                "false" => Token::Bool(false),
-                "null" => Token::Null,
-                _ => Token::Name(text),
-            }
-        };
-
-        Ok(Lexed {
-            token,
-            position: start,
-        })
+        if let Some(variable) = text.strip_prefix('$') {
+            return Token::Variable(variable.to_owned());
+        }
+        match text.as_str() {
+            "and" => Token::Operator("and"),
+            "or" => Token::Operator("or"),
+            "in" => Token::Operator("in"),
+            "true" => Token::Bool(true),
+            "false" => Token::Bool(false),
+            "null" => Token::Null,
+            _ => Token::Name(text),
+        }
     }
 
-    fn regex(&mut self) -> Result<Token> {
-        let start = self.position;
+    fn regex(&mut self, start: usize) -> Result<Token> {
         self.position += 1;
         let mut pattern = String::new();
         let mut in_class = false;
 
         loop {
-            let Some(ch) = self.peek(0) else {
-                return Err(Error::at(
-                    "S0302",
-                    start,
-                    "No terminating / in regular expression",
-                ));
-            };
-            self.position += 1;
-
+            let ch = self.bump().ok_or_else(|| {
+                Error::at("S0302", start, "No terminating / in regular expression")
+            })?;
             match ch {
                 '\\' => {
                     pattern.push(ch);
-                    if let Some(escaped) = self.peek(0) {
+                    if let Some(escaped) = self.bump() {
                         pattern.push(escaped);
-                        self.position += 1;
                     }
                 }
                 '[' => {

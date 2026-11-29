@@ -121,11 +121,7 @@ impl CookieJar {
             return Ok(());
         }
 
-        let directory = file
-            .path
-            .parent()
-            .ok_or_else(|| io::Error::other("the cookie file has no directory"))?;
-        fs::create_dir_all(directory)?;
+        fs::create_dir_all(parent_dir(&file.path)?)?;
 
         let lock = fs::OpenOptions::new()
             // Windows only locks files opened for writing; appending is not enough.
@@ -179,14 +175,7 @@ impl CookieJar {
     /// An unsaved jar that starts with this jar's cookies. Later changes to
     /// either jar leave the other as it is.
     pub fn copy(&self) -> Self {
-        let cookies = self
-            .0
-            .cookies
-            .lock()
-            .unwrap()
-            .iter_unexpired()
-            .cloned()
-            .collect::<Vec<_>>();
+        let cookies = unexpired(&self.0.cookies.lock().unwrap());
 
         Self(Arc::new(Jar {
             cookies: Mutex::new(store(&cookies)),
@@ -201,20 +190,13 @@ impl CookieJar {
             return;
         }
 
-        let added = other
-            .0
-            .cookies
-            .lock()
-            .unwrap()
-            .iter_unexpired()
-            .cloned()
-            .collect::<Vec<_>>();
+        let added = unexpired(&other.0.cookies.lock().unwrap());
         if added.is_empty() {
             return;
         }
 
         let mut cookies = self.0.cookies.lock().unwrap();
-        let mut merged = cookies.iter_unexpired().cloned().collect::<Vec<_>>();
+        let mut merged = unexpired(&cookies);
 
         for cookie in added {
             let added_key = key(&cookie);
@@ -253,10 +235,11 @@ impl CookieJar {
     /// The cookies a request to `url` sends, in the order it sends them.
     pub(crate) fn matching(&self, url: &Url) -> Vec<Cookie> {
         let cookies = self.0.cookies.lock().unwrap();
-        let mut matching = cookies.matches(url);
-        matching.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
 
-        matching.into_iter().filter_map(listed).collect()
+        matching_sorted(&cookies, url)
+            .into_iter()
+            .filter_map(listed)
+            .collect()
     }
 
     /// The cookies that these Set-Cookie headers from `url` named and that
@@ -381,12 +364,12 @@ impl CookieJar {
     /// a Cookie header value. None when it adds none, also for an invalid URL.
     pub fn cookie_header(&self, url: &str, headers: &[(String, String)]) -> Option<String> {
         let url = Url::parse(url).ok()?;
-        let own = headers
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-            .map(|(_, value)| value.as_bytes())
-            .collect::<Vec<_>>()
-            .join(&b"; "[..]);
+        let own = join_cookie_headers(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                .map(|(_, value)| value.as_bytes()),
+        );
 
         self.added(&url, &own)
             .map(|cookies| String::from_utf8_lossy(&cookies).into_owned())
@@ -395,12 +378,8 @@ impl CookieJar {
     /// The Cookie header to send to `url`: the cookies already in `headers`,
     /// then those the jar adds. None when the jar adds none.
     pub(crate) fn request_header(&self, url: &Url, headers: &HeaderMap) -> Option<HeaderValue> {
-        let mut value = headers
-            .get_all(COOKIE)
-            .iter()
-            .map(HeaderValue::as_bytes)
-            .collect::<Vec<_>>()
-            .join(&b"; "[..]);
+        let mut value =
+            join_cookie_headers(headers.get_all(COOKIE).iter().map(HeaderValue::as_bytes));
         let added = self.added(url, &value)?;
 
         if !value.is_empty() {
@@ -421,13 +400,8 @@ impl CookieJar {
             .collect::<Vec<_>>();
 
         let cookies = self.0.cookies.lock().unwrap();
-        let mut matching = cookies.matches(url);
-        // Longer paths first, as RFC 6265 recommends. The sort is stable, so
-        // otherwise the cookies stored first come first.
-        matching.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
-
         let mut added = Vec::new();
-        for cookie in matching {
+        for cookie in matching_sorted(&cookies, url) {
             let (name, value) = cookie.name_value();
 
             if named.contains(&name.as_bytes()) {
@@ -522,18 +496,35 @@ fn read(path: &Path) -> io::Result<Vec<StoredCookie<'static>>> {
 }
 
 fn write(path: &Path, cookies: &[StoredCookie<'static>]) -> io::Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| io::Error::other("the cookie file has no directory"))?;
-
     // Only the user can read the temporary file, and renaming it replaces
     // the saved cookies at once.
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent_dir(path)?)?;
     temporary.write_all(&serde_json::to_vec_pretty(cookies)?)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
 
     Ok(())
+}
+
+fn unexpired(store: &CookieStore) -> Vec<StoredCookie<'static>> {
+    store.iter_unexpired().cloned().collect()
+}
+
+/// Matching cookies with longer paths first, as RFC 6265 recommends. The sort
+/// is stable, so equally specific cookies keep their storage order.
+fn matching_sorted<'a>(store: &'a CookieStore, url: &Url) -> Vec<&'a StoredCookie<'static>> {
+    let mut matching = store.matches(url);
+    matching.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
+    matching
+}
+
+fn join_cookie_headers<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    values.into_iter().collect::<Vec<_>>().join(&b"; "[..])
+}
+
+fn parent_dir(path: &Path) -> io::Result<&Path> {
+    path.parent()
+        .ok_or_else(|| io::Error::other("the cookie file has no directory"))
 }
 
 /// Apply the changes from `saved` to `ours` to the `current` file contents:

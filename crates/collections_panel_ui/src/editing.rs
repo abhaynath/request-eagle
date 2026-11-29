@@ -4,16 +4,25 @@ use std::{
     sync::Arc,
 };
 
-use collection::CollectionEditError;
+use collection::{CollectionEditError, Collections};
 use gpui_kit::{
     component::input::{InputEvent, InputState},
     *,
 };
+use request::Request;
 
 use super::{
     panel::CollectionPanel,
-    tree::{CollectionTree, ItemKind},
+    tree::{CollectionTree, ItemKind, TreeItem},
 };
+
+pub(super) enum NewItem<'a> {
+    Collection,
+    Http(&'a Path),
+    Grpc(&'a Path),
+    WebSocket(&'a Path),
+    Folder(&'a Path),
+}
 
 pub(super) struct RenameEditor {
     pub path: PathBuf,
@@ -23,116 +32,88 @@ pub(super) struct RenameEditor {
 
 impl CollectionPanel {
     pub fn create_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = self
-            .collections
-            .update(cx, |collections, cx| collections.create_collection(cx));
-        self.finish_creation(result, window, cx);
+        self.create(NewItem::Collection, window, cx);
     }
 
-    pub(super) fn create_request(
+    pub(super) fn create(
         &mut self,
-        parent: &Path,
+        item: NewItem<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = self
-            .collections
-            .update(cx, |collections, cx| collections.create_request(parent, cx));
-        self.finish_creation(result, window, cx);
-    }
-
-    pub(super) fn create_grpc_request(
-        &mut self,
-        parent: &Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let result = self.collections.update(cx, |collections, cx| {
-            collections.create_request_with(
-                parent,
-                "New gRPC Request",
-                request::GrpcRequest::default().into(),
-                cx,
-            )
-        });
-        self.finish_creation(result, window, cx);
-    }
-
-    pub(super) fn create_websocket(
-        &mut self,
-        parent: &Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let result = self.collections.update(cx, |collections, cx| {
-            collections.create_request_with(
-                parent,
-                "New WebSocket",
-                request::WebSocketRequest::default().into(),
-                cx,
-            )
-        });
-        self.finish_creation(result, window, cx);
-    }
-
-    pub(super) fn create_folder(
-        &mut self,
-        parent: &Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let result = self
-            .collections
-            .update(cx, |collections, cx| collections.create_folder(parent, cx));
-        self.finish_creation(result, window, cx);
-    }
-
-    fn finish_creation(
-        &mut self,
-        result: Result<PathBuf, CollectionEditError>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match result {
-            Ok(path) => {
-                self.rename = None;
-                self.pending_delete = None;
-                self.error = None;
-                self.reveal(&path, None, window, cx);
-
-                if let Some(row) = self.selected_row() {
-                    self.scroll_handle
-                        .scroll_to_item(row, ScrollStrategy::Nearest);
+        let Some(path) = self.edit_collections(
+            "Could not create item",
+            |c, cx| match item {
+                NewItem::Collection => c.create_collection(cx),
+                NewItem::Http(parent) => c.create_request(parent, cx),
+                NewItem::Grpc(parent) => {
+                    let req = Request::Grpc(Default::default());
+                    c.create_request_with(parent, "New gRPC Request", req, cx)
                 }
-                if let Some(index) = self.selected {
-                    self.begin_rename(index, window, cx);
+                NewItem::WebSocket(parent) => {
+                    let req = Request::WebSocket(Default::default());
+                    c.create_request_with(parent, "New WebSocket", req, cx)
                 }
-            }
-            Err(error) => self.error = Some(format!("Could not create item: {error}")),
+                NewItem::Folder(parent) => c.create_folder(parent, cx),
+            },
+            cx,
+        ) else {
+            return;
+        };
+
+        self.clear_transient_state();
+        self.reveal(&path, None, window, cx);
+        if let Some(row) = self.selected_row() {
+            self.scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Nearest);
         }
+        self.begin_rename(self.selected, window, cx);
+    }
 
-        cx.notify();
+    pub(super) fn clear_transient_state(&mut self) {
+        self.rename = None;
+        self.pending_delete = None;
+        self.error = None;
+    }
+
+    pub(super) fn edit_collections<T>(
+        &mut self,
+        error_prefix: &str,
+        edit: impl FnOnce(&mut Collections, &mut Context<Collections>) -> Result<T, CollectionEditError>,
+        cx: &mut Context<Self>,
+    ) -> Option<T> {
+        match self.collections.update(cx, edit) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.error = Some(format!("{error_prefix}: {error}"));
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn non_empty_item(&self, index: Option<usize>) -> Option<(usize, &TreeItem)> {
+        let index = index?;
+        self.tree
+            .items
+            .get(index)
+            .filter(|item| item.kind != ItemKind::Empty)
+            .map(|item| (index, item))
     }
 
     pub(super) fn begin_rename(
         &mut self,
-        index: usize,
+        index: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = self
-            .tree
-            .items
-            .get(index)
-            .filter(|item| item.kind != ItemKind::Empty)
-        else {
+        let Some((index, item)) = self.non_empty_item(index) else {
             return;
         };
         let path = item.path.clone();
         let name = item.label.clone();
-        self.rename = None;
-        self.pending_delete = None;
-        self.error = None;
+
+        self.clear_transient_state();
         self.selected = Some(index);
 
         let input = cx.new(|cx| {
@@ -168,11 +149,8 @@ impl CollectionPanel {
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key == "escape" {
-            self.rename = None;
-            self.error = None;
-            window.focus(&self.focus, cx);
+            self.cancel_edit(window, cx);
             cx.stop_propagation();
-            cx.notify();
         }
     }
 
@@ -180,39 +158,31 @@ impl CollectionPanel {
         let Some(rename) = &self.rename else { return };
         let path = rename.path.clone();
         let name = rename.input.read(cx).value();
+        let Some(destination) = self.edit_collections(
+            "Could not rename",
+            |collections, cx| collections.rename(&path, &name, cx),
+            cx,
+        ) else {
+            return;
+        };
 
-        match self
-            .collections
-            .update(cx, |collections, cx| collections.rename(&path, &name, cx))
-        {
-            Ok(destination) => {
-                self.rename = None;
-                self.error = None;
-                self.rebuild_tree(Some(&destination), Some((&path, &destination)), cx);
-                window.focus(&self.focus, cx);
-            }
-            Err(error) => self.error = Some(format!("Could not rename: {error}")),
-        }
-        cx.notify();
+        self.clear_transient_state();
+        self.rebuild_tree(Some(&destination), Some((&path, &destination)), cx);
+        window.focus(&self.focus, cx);
     }
 
     pub(super) fn request_delete(
         &mut self,
-        index: usize,
+        index: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = self
-            .tree
-            .items
-            .get(index)
-            .filter(|item| item.kind != ItemKind::Empty)
-        else {
+        let Some((index, item)) = self.non_empty_item(index) else {
             return;
         };
         let path = item.path.clone();
-        self.rename = None;
-        self.error = None;
+
+        self.clear_transient_state();
         if let Ok(row) = self.visible.binary_search(&index) {
             self.select_row(row, cx);
         }
@@ -221,9 +191,8 @@ impl CollectionPanel {
         cx.notify();
     }
 
-    pub(super) fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_delete = None;
-        self.error = None;
+    pub(super) fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_transient_state();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -238,23 +207,17 @@ impl CollectionPanel {
             return;
         }
 
-        if event.keystroke.key == "escape" {
-            self.cancel_delete(window, cx);
-            cx.stop_propagation();
-        } else if event.keystroke.key == "enter"
-            && event.keystroke.modifiers == Modifiers::default()
-        {
-            self.confirm_delete(window, cx);
-            cx.stop_propagation();
-        } else if self.delete_focus.is_focused(window)
-            && matches!(
-                event.keystroke.key.as_str(),
-                "backspace" | "space" | "left" | "right"
-            )
-        {
+        match event.keystroke.key.as_str() {
+            "escape" => self.cancel_edit(window, cx),
+            "enter" if event.keystroke.modifiers == Modifiers::default() => {
+                self.confirm_delete(window, cx);
+            }
             // Repeating the delete key must never confirm or collapse the prompt.
-            cx.stop_propagation();
+            "backspace" | "space" | "left" | "right" if self.delete_focus.is_focused(window) => {}
+            _ => return,
         }
+
+        cx.stop_propagation();
     }
 
     pub(super) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,26 +227,29 @@ impl CollectionPanel {
         let row = self.selected_row().unwrap_or(0);
 
         // A linked collection's folder stays; only the app forgets it.
-        match self.collections.update(cx, |collections, cx| {
-            if collections.registry().is_linked(&path) {
-                collections.unlink(&path, cx)
-            } else {
-                collections.delete(&path, cx)
-            }
-        }) {
-            Ok(()) => {
-                self.pending_delete = None;
-                self.rename = None;
-                self.error = None;
-                self.rebuild_tree(None, None, cx);
-                if !self.visible.is_empty() {
-                    self.select_row(row.min(self.visible.len() - 1), cx);
-                }
-                window.focus(&self.focus, cx);
-            }
-            Err(error) => self.error = Some(format!("Could not delete: {error}")),
+        if self
+            .edit_collections(
+                "Could not delete",
+                |c, cx| {
+                    if c.registry().is_linked(&path) {
+                        c.unlink(&path, cx)
+                    } else {
+                        c.delete(&path, cx)
+                    }
+                },
+                cx,
+            )
+            .is_none()
+        {
+            return;
         }
-        cx.notify();
+
+        self.clear_transient_state();
+        self.rebuild_tree(None, None, cx);
+        if !self.visible.is_empty() {
+            self.select_row(row.min(self.visible.len() - 1), cx);
+        }
+        window.focus(&self.focus, cx);
     }
 
     /// Clear the filter and expand the ancestors of a created or moved item so
@@ -315,15 +281,7 @@ impl CollectionPanel {
         let collapsed: HashSet<_> = self
             .collapsed
             .iter()
-            .map(|&index| {
-                let path = &self.tree.items[index].path;
-                if let Some((old, new)) = renamed
-                    && let Ok(relative) = path.strip_prefix(old)
-                {
-                    return new.join(relative);
-                }
-                path.clone()
-            })
+            .map(|&index| remap_path(&self.tree.items[index].path, renamed))
             .collect();
 
         let collections = self.collections.read(cx);
@@ -331,13 +289,12 @@ impl CollectionPanel {
         self.revision = collections.revision();
         self.collapsed = self.tree.branches_at(&collapsed);
         self.selected = selected.and_then(|path| self.tree.index_of(path));
-        let browsing = Arc::new(self.tree.visible_rows(&self.collapsed, ""));
-        self.unfiltered_rows = Some(browsing.clone());
-        let rows = if self.query.is_empty() {
-            browsing
-        } else {
-            Arc::new(self.tree.visible_rows(&self.collapsed, &self.query))
-        };
-        self.apply_rows(rows, false, cx);
+        self.apply_unfiltered_rows(cx);
     }
+}
+
+pub(super) fn remap_path(path: &Path, renamed: Option<(&Path, &Path)>) -> PathBuf {
+    renamed
+        .and_then(|(old, new)| path.strip_prefix(old).ok().map(|rel| new.join(rel)))
+        .unwrap_or_else(|| path.to_path_buf())
 }

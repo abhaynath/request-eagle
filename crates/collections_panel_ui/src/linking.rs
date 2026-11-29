@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use collection::{LinkedFolder, directory_name};
+use collection::{CollectionEditError, LinkedFolder, directory_name};
 use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::*;
 
@@ -36,7 +36,7 @@ impl CollectionPanel {
             };
 
             // A large folder takes a while to read.
-            let folders: Vec<(PathBuf, _)> = cx
+            let folders = cx
                 .background_spawn(async move {
                     paths
                         .into_iter()
@@ -44,7 +44,7 @@ impl CollectionPanel {
                             let folder = LinkedFolder::read(&path);
                             (path, folder)
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
                 })
                 .await;
 
@@ -57,10 +57,7 @@ impl CollectionPanel {
 
     fn link_folders(
         &mut self,
-        folders: Vec<(
-            PathBuf,
-            Result<LinkedFolder, collection::CollectionEditError>,
-        )>,
+        folders: Vec<(PathBuf, Result<LinkedFolder, CollectionEditError>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -82,14 +79,9 @@ impl CollectionPanel {
             }
         }
 
-        if linked.is_some() {
-            analytics::capture("collection_folder_opened", serde_json::json!({}), cx);
-        }
-
-        self.rename = None;
-        self.pending_delete = None;
-        self.error = None;
+        self.clear_transient_state();
         if let Some(path) = linked {
+            analytics::capture("collection_folder_opened", serde_json::json!({}), cx);
             self.reveal(&path, None, window, cx);
             window.focus(&self.focus, cx);
         }

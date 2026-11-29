@@ -1,4 +1,4 @@
-use gpui_kit::base::{Tab, Tabs};
+use gpui_kit::base::Tabs;
 use gpui_kit::component::{
     button::*,
     input::{Input, InputGroup, InputGroupAddon, InputGroupAddonAlignment},
@@ -10,8 +10,10 @@ use request::Field;
 
 use super::definition::DefinitionState;
 use super::draft::{GrpcDraft, GrpcSection};
+use super::methods::short_service_name;
 use crate::actions::SendRequest;
 use crate::variable_input::with_variables;
+use crate::{draft, ui};
 
 impl GrpcDraft {
     /// The TLS lock, server URL and method picker share one frame, followed
@@ -37,11 +39,7 @@ impl GrpcDraft {
                     .rsplit_once('/')
                     .unwrap_or(("", &self.request.method));
 
-                format!(
-                    "{} / {method}",
-                    service.rsplit('.').next().unwrap_or(service)
-                )
-                .into()
+                format!("{} / {method}", short_service_name(service)).into()
             }
         };
         let empty: SharedString = match &self.definition {
@@ -62,11 +60,11 @@ impl GrpcDraft {
                     .flex_1()
                     .min_w_0()
                     .child(with_variables(
-                        self.url_completion.as_ref().unwrap(),
+                        &url.completion,
                         InputGroup::new("grpc-url-group")
                             .invalid(url_missing)
                             .input(
-                                Input::new(&url)
+                                Input::new(&url.input)
                                     .aria_label("Server URL")
                                     .context_menu(crate::cite::editable_field_menu),
                             )
@@ -102,23 +100,11 @@ impl GrpcDraft {
                                 ),
                             )
                             .when(url_missing, |group| {
-                                group.addon(
-                                    InputGroupAddon::new("grpc-url-missing")
-                                        .align(InputGroupAddonAlignment::InlineEnd)
-                                        // Shares the empty URL's room, so both
-                                        // shrink in narrow windows.
-                                        .flex_1()
-                                        .min_w_0()
-                                        .justify_end()
-                                        .pr_3()
-                                        .text_color(cx.theme().danger)
-                                        .child(
-                                            div()
-                                                .debug_selector(|| "grpc-url-missing".into())
-                                                .truncate()
-                                                .child("Enter a server URL"),
-                                        ),
-                                )
+                                group.addon(draft::url_missing_addon(
+                                    "grpc-url-missing",
+                                    "Enter a server URL",
+                                    cx,
+                                ))
                             })
                             .addon(
                                 InputGroupAddon::new("grpc-method-addon")
@@ -186,10 +172,11 @@ impl GrpcDraft {
         self.request.set_tls(tls);
 
         if self.request.url != url
-            && let Some(input) = &self.url
+            && let Some(url) = &self.url
         {
-            let url = self.request.url.clone();
-            input.update(cx, |input, cx| input.set_value(url, window, cx));
+            let value = self.request.url.clone();
+            url.input
+                .update(cx, |input, cx| input.set_value(value, window, cx));
         }
 
         self.schedule_reflection(window, cx);
@@ -221,23 +208,10 @@ impl GrpcDraft {
                 .children(sections.into_iter().map(|(label, section, count)| {
                     let selected = section == self.section;
 
-                    Tab::new(label)
+                    ui::section_tab(label, selected, cx)
                         .debug_selector(move || format!("grpc-section-{label}"))
-                        .selected(selected)
-                        .accessibility_label(label)
-                        .flex_none()
-                        .h_8()
-                        .px_2()
-                        .gap_1()
-                        .rounded(cx.theme().radius_tokens().md)
-                        .text_color(cx.theme().muted_foreground)
-                        .when(selected, |this| {
-                            this.bg(cx.theme().muted).text_color(cx.theme().foreground)
-                        })
-                        .hover(|this| this.bg(cx.theme().muted))
-                        .child(label)
                         .when(count > 0, |this| {
-                            this.child(crate::section_count::section_count(count, selected, cx))
+                            this.child(ui::section_count(count, selected, cx))
                         })
                         .when(
                             section == GrpcSection::Definition && definition_failed,

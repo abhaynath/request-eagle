@@ -129,12 +129,7 @@ impl HttpExecutor {
 
         // Keep query pairs from the URL, including repeated keys, then append
         // the editor's pairs with URL encoding. Fragments are never sent.
-        url.set_fragment(None);
-
-        let query: Vec<_> = Field::enabled(&request.query).collect();
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
+        crate::request_url::append_query(&mut url, Field::enabled(&request.query));
 
         let request_body_bytes = body.as_ref().map_or(0, Bytes::len);
         let mut builder = Request::builder()
@@ -185,11 +180,7 @@ impl HttpExecutor {
             }
         }
 
-        let mut request_header_bytes = request
-            .headers()
-            .iter()
-            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
-            .sum::<usize>();
+        let mut request_header_bytes = headers_bytes(request.headers());
 
         // The jar's cookies join the request's own Cookie header when it is
         // sent, unless the request leaves them out.
@@ -199,15 +190,15 @@ impl HttpExecutor {
             .filter(|_| send_cookies)
             .and_then(|jar| jar.request_header(&url, request.headers()))
         {
-            let own = request
+            let own: usize = request
                 .headers()
                 .get_all(COOKIE)
                 .iter()
-                .map(|value| COOKIE.as_str().len() + value.as_bytes().len() + 4)
-                .sum::<usize>();
+                .map(|value| header_bytes(COOKIE.as_str(), value.as_bytes()))
+                .sum();
             // The request's own Cookie headers are counted above and replaced.
             request_header_bytes =
-                request_header_bytes - own + COOKIE.as_str().len() + cookie.as_bytes().len() + 4;
+                request_header_bytes - own + header_bytes(COOKIE.as_str(), cookie.as_bytes());
         }
 
         if generated_host {
@@ -301,11 +292,7 @@ impl HttpExecutor {
         // Decoders also grow their output as they go.
         body.shrink_to_fit();
         let download = received.elapsed();
-        let response_header_bytes = parts
-            .headers
-            .iter()
-            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
-            .sum();
+        let response_header_bytes = headers_bytes(&parts.headers);
 
         let response = HttpResponse {
             status: parts.status,
@@ -332,32 +319,14 @@ impl Clients {
     /// certificates, unless its proxy is reached over TLS.
     fn get(&self, url: &Url, verify: bool, version: HttpVersion) -> Result<Client, ExecutionError> {
         let preferences = &self.preferences;
-        let secure = url.scheme() == "https";
-        let tls_proxy = preferences.proxy.uses_tls(url);
-        let client_certificate = secure
-            .then(|| {
-                crate::certificates::client_certificate(
-                    &preferences.client_certificates,
-                    url.host_str()?,
-                    url.port_or_known_default()?,
-                )
-            })
-            .flatten();
-
-        if let Some(certificate) = client_certificate
-            && tls_proxy
-        {
-            return Err(ExecutionError::Certificate(format!(
-                "the client certificate for {} is not sent through a proxy reached over HTTPS, which would also be offered it. Use an HTTP proxy, or bypass the proxy for this host",
-                certificate.host
-            )));
-        }
-
+        let tls = Tls::for_http_url(preferences, url, verify)?;
         let key = ClientKey {
             verify,
             version,
-            ca_certificates: verify && (secure || tls_proxy),
-            certificate: client_certificate.map(|certificate| certificate.id.clone()),
+            ca_certificates: tls.ca_certificates.is_some(),
+            certificate: tls
+                .client_certificate
+                .map(|certificate| certificate.id.clone()),
         };
         if let Some(client) = self.built.lock().unwrap().get(&key) {
             return Ok(client.clone());
@@ -368,17 +337,7 @@ impl Clients {
             HttpVersion::Http1_1 => &[b"http/1.1"],
             HttpVersion::Http2 => &[b"h2"],
         };
-        let tls = Tls {
-            verify: key.verify,
-            server_name: None,
-            ca_certificates: preferences
-                .ca_certificates
-                .as_deref()
-                .filter(|_| key.ca_certificates),
-            client_certificate,
-        }
-        .config(alpn)
-        .map_err(ExecutionError::Certificate)?;
+        let tls = tls.config(alpn).map_err(ExecutionError::Certificate)?;
 
         let builder = client_builder(preferences, tls)?;
         let builder = match key.version {
@@ -391,6 +350,17 @@ impl Clients {
 
         Ok(client)
     }
+}
+
+fn header_bytes(name: &str, value: &[u8]) -> usize {
+    name.len() + value.len() + 4
+}
+
+fn headers_bytes(headers: &HeaderMap) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| header_bytes(name.as_str(), value.as_bytes()))
+        .sum()
 }
 
 /// A client with the TLS configuration and proxy preferences, shared by HTTP

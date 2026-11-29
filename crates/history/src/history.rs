@@ -93,10 +93,9 @@ impl History {
 
     /// Read the list of sent requests. A missing list is empty.
     pub fn load(&mut self) -> Result<(), HistoryError> {
-        self.entries = match fs::read(self.directory.join(INDEX)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
+        self.entries = match read_optional(&self.directory.join(INDEX))? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => Vec::new(),
         };
 
         Ok(())
@@ -221,16 +220,8 @@ impl Change {
         let entries = self.directory.join(ENTRIES);
 
         if self.cleared {
-            for result in [
-                fs::remove_dir_all(&entries),
-                fs::remove_file(self.directory.join(INDEX)),
-            ] {
-                if let Err(error) = result
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(error.into());
-                }
-            }
+            ignore_not_found(fs::remove_dir_all(&entries))?;
+            ignore_not_found(fs::remove_file(self.directory.join(INDEX)))?;
 
             return Ok(());
         }
@@ -250,11 +241,7 @@ impl Change {
 
         for id in &self.removed {
             for extension in ["json", "body"] {
-                if let Err(error) = fs::remove_file(entries.join(format!("{id}.{extension}")))
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(error.into());
-                }
+                ignore_not_found(fs::remove_file(entries.join(format!("{id}.{extension}"))))?;
             }
         }
 
@@ -273,24 +260,27 @@ pub struct RecordFiles {
 
 impl RecordFiles {
     pub fn read(&self) -> Result<Record, HistoryError> {
-        let mut record: Record = match fs::read(&self.record) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(HistoryError::Missing);
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let bytes = read_optional(&self.record)?.ok_or(HistoryError::Missing)?;
+        let mut record: Record = serde_json::from_slice(&bytes)?;
 
         if let Some(response) = &mut record.response {
-            response.body = match fs::read(&self.body) {
-                Ok(body) => Some(body),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
+            response.body = read_optional(&self.body)?;
         }
 
         Ok(record)
     }
+}
+
+fn ignore_not_found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    ignore_not_found(fs::read(path))
 }
 
 /// Replace a file whole, so an interrupted write leaves the previous one.

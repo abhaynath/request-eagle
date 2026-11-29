@@ -27,7 +27,8 @@ use tokio_tungstenite::{
 
 use crate::{
     Auth, ExecutionError, Field, Method, RequestPreferences, RequestVariables, WebSocketRequest,
-    executor::with_timeout, tls::Tls,
+    executor::{race_timeout, with_timeout},
+    tls::Tls,
 };
 
 /// Events wait in a queue until the tab reads them. When it holds this many
@@ -61,7 +62,7 @@ pub fn websocket_handshake_headers(
 ) -> Vec<(String, String)> {
     let url = websocket_url(url);
     let templated = url.contains("{{");
-    let has = |name: &str| Field::enabled(headers).any(|(key, _)| key.eq_ignore_ascii_case(name));
+    let has = |name: &str| Field::has_ignore_ascii_case(headers, name);
 
     // The HTTP client sends Host and Accept. Credentials in the URL become
     // Basic authorization, as for HTTP requests.
@@ -188,24 +189,29 @@ impl WebSocketClose {
 }
 
 fn close_code_name(code: u16) -> &'static str {
-    match code {
-        1000 => "Normal Closure",
-        1001 => "Going Away",
-        1002 => "Protocol Error",
-        1003 => "Unsupported Data",
-        1005 => "No Status Received",
-        1006 => "Abnormal Closure",
-        1007 => "Invalid Payload Data",
-        1008 => "Policy Violation",
-        1009 => "Message Too Big",
-        1010 => "Mandatory Extension",
-        1011 => "Internal Error",
-        1012 => "Service Restart",
-        1013 => "Try Again Later",
-        1014 => "Bad Gateway",
-        1015 => "TLS Handshake",
-        _ => "",
-    }
+    const NAMES: [&str; 16] = [
+        "Normal Closure",
+        "Going Away",
+        "Protocol Error",
+        "Unsupported Data",
+        "",
+        "No Status Received",
+        "Abnormal Closure",
+        "Invalid Payload Data",
+        "Policy Violation",
+        "Message Too Big",
+        "Mandatory Extension",
+        "Internal Error",
+        "Service Restart",
+        "Try Again Later",
+        "Bad Gateway",
+        "TLS Handshake",
+    ];
+
+    code.checked_sub(1000)
+        .and_then(|index| NAMES.get(usize::from(index)))
+        .copied()
+        .unwrap_or("")
 }
 
 /// An open or opening connection. Dropping it closes the connection.
@@ -332,11 +338,7 @@ impl Connection {
 
             handshake(request, &preferences).await
         };
-        let timeout = request
-            .settings
-            .timeout_ms
-            .unwrap_or(preferences.timeout_ms);
-        let timeout = (timeout != 0).then(|| Duration::from_millis(timeout));
+        let timeout = preferences.effective_timeout(request.settings.timeout_ms);
         let connecting = pin!(with_timeout(timeout, None, connecting));
 
         // Closing stops a handshake that would otherwise never end.
@@ -429,8 +431,7 @@ impl Connection {
                 reason: "".into(),
             })));
 
-            smol::future::or(async { close.await.map(|()| true) }, async {
-                smol::Timer::after(CLOSE_TIMEOUT).await;
+            race_timeout(CLOSE_TIMEOUT, async { close.await.map(|()| true) }, || {
                 Ok(false)
             })
             .await
@@ -439,11 +440,8 @@ impl Connection {
         let result = match future::select(reader, writer).await {
             Either::Left((read, _)) => read.map(|frame| closed(frame, false)),
             Either::Right((Ok(true), reader)) => {
-                let acknowledged = smol::future::or(async { Some(reader.await) }, async {
-                    smol::Timer::after(CLOSE_TIMEOUT).await;
-                    None
-                })
-                .await;
+                let acknowledged =
+                    race_timeout(CLOSE_TIMEOUT, async { Some(reader.await) }, || None).await;
 
                 // The connection is closing anyway, so a server that drops it
                 // without acknowledging is not an error.
@@ -517,11 +515,7 @@ async fn handshake(
     .map_err(ExecutionError::Auth)?;
 
     // Fragments are never sent. Parameters from the editor follow the URL's own.
-    url.set_fragment(None);
-    let query: Vec<_> = Field::enabled(&request.query).collect();
-    if !query.is_empty() {
-        url.query_pairs_mut().extend_pairs(query);
-    }
+    crate::request_url::append_query(&mut url, Field::enabled(&request.query));
 
     let mut headers = websocket_handshake_headers(url.as_str(), &request.headers, &Auth::None);
     for (name, value) in &mut headers {
@@ -529,8 +523,7 @@ async fn handshake(
             *value = generate_key();
         }
     }
-    let own_authorization = Field::enabled(&request.headers)
-        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let own_authorization = Field::has_ignore_ascii_case(&request.headers, "authorization");
     headers.extend(
         Field::enabled(&request.headers).map(|(name, value)| (name.to_owned(), value.to_owned())),
     );
@@ -549,43 +542,13 @@ async fn handshake(
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
 
-    // Connect as HTTP requests do. Plain connections check no certificates,
-    // unless their proxy is reached over TLS.
-    let tls_proxy = preferences.proxy.uses_tls(&url);
-    let client_certificate = (scheme == "https")
-        .then(|| {
-            crate::certificates::client_certificate(
-                &preferences.client_certificates,
-                url.host_str()?,
-                url.port_or_known_default()?,
-            )
-        })
-        .flatten();
-
-    if let Some(certificate) = client_certificate
-        && tls_proxy
-    {
-        return Err(ExecutionError::Certificate(format!(
-            "the client certificate for {} is not sent through a proxy reached over HTTPS, which would also be offered it. Use an HTTP proxy, or bypass the proxy for this host",
-            certificate.host
-        )));
-    }
-
     let verify = request
         .settings
         .verify_certificates
         .unwrap_or(preferences.ssl_certificate_verification);
-    let tls = Tls {
-        verify,
-        server_name: None,
-        ca_certificates: preferences
-            .ca_certificates
-            .as_deref()
-            .filter(|_| scheme == "https" || tls_proxy),
-        client_certificate,
-    }
-    .config(&[b"http/1.1"])
-    .map_err(ExecutionError::Certificate)?;
+    let tls = Tls::for_http_url(preferences, &url, verify)?
+        .config(&[b"http/1.1"])
+        .map_err(ExecutionError::Certificate)?;
 
     // WebSockets upgrade HTTP/1.1 connections. Browsers do not follow
     // redirects for them, so a redirect is reported as a rejection.
@@ -601,11 +564,14 @@ async fn handshake(
             builder = builder.header(name.as_str(), value.as_str());
         }
 
-        builder.send()
+        async move {
+            builder
+                .send()
+                .await
+                .map_err(|error| ExecutionError::Transport(error.into()))
+        }
     };
-    let mut response = send(&headers)
-        .await
-        .map_err(|error| ExecutionError::Transport(error.into()))?;
+    let mut response = send(&headers).await?;
 
     // Digest answers the server's challenge with a second handshake.
     if let Auth::Digest(credentials) = &request.auth
@@ -625,9 +591,7 @@ async fn handshake(
         // The answer replaces credentials written in the URL.
         headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
         headers.push(("Authorization".into(), answer));
-        response = send(&headers)
-            .await
-            .map_err(|error| ExecutionError::Transport(error.into()))?;
+        response = send(&headers).await?;
     }
     let status = response.status();
 
@@ -649,12 +613,7 @@ async fn handshake(
         .await
         .map_err(|error| ExecutionError::Transport(error.into()))?;
 
-    let limit = match preferences.max_response_size_mb {
-        0 => None,
-        megabytes => {
-            Some(usize::try_from(megabytes.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
-        }
-    };
+    let limit = crate::preferences::mib_to_usize(preferences.max_response_size_mb);
     let config = WebSocketConfig::default()
         .max_message_size(limit)
         .max_frame_size(limit);

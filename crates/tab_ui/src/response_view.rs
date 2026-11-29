@@ -3,8 +3,6 @@ mod cite;
 mod content;
 mod events;
 mod failure;
-mod headers;
-mod hex;
 mod html;
 mod image;
 mod metadata;
@@ -22,8 +20,7 @@ mod tests;
 
 pub(crate) use body::{ResponseBodyEditor, register_xml};
 pub use content::ResponseContent;
-pub(crate) use content::exceeds_editor_limit;
-pub(crate) use hex::hex_dump;
+pub(crate) use content::{exceeds_editor_limit, hex_dump};
 pub use metadata::status_color;
 pub(crate) use request::sent_url;
 pub(crate) use scripts::{ShowScriptLine, badge, log_line, script_results};

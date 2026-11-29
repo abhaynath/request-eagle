@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 
 use gpui_kit::component::{
-    button::*,
+    button::Toggle,
     input::{Input, InputEvent, InputState},
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+
+use crate::ui;
 
 struct VariableRow {
     name: Entity<InputState>,
@@ -35,47 +37,26 @@ pub(crate) struct VariableTable {
 impl EventEmitter<VariablesChanged> for VariableTable {}
 
 impl VariableTable {
+    /// When `secrets` is `Some`, rows can be marked secret and names in the set
+    /// start masked.
     pub(crate) fn new(
         prefix: &'static str,
         name_column: &'static str,
         variables: &[(String, String)],
+        secrets: Option<&HashSet<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut table = Self {
             prefix,
             name_column,
-            secret_toggle: false,
+            secret_toggle: secrets.is_some(),
             rows: Vec::new(),
         };
 
         for (name, value) in variables {
-            table.append_row(name, value, false, window, cx);
-        }
-        table.append_row("", "", false, window, cx);
-
-        table
-    }
-
-    /// A table whose rows can be marked secret. `secrets` are the names of
-    /// the variables that start secret.
-    pub(crate) fn with_secrets(
-        prefix: &'static str,
-        name_column: &'static str,
-        variables: &[(String, String)],
-        secrets: &HashSet<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut table = Self {
-            prefix,
-            name_column,
-            secret_toggle: true,
-            rows: Vec::new(),
-        };
-
-        for (name, value) in variables {
-            table.append_row(name, value, secrets.contains(name), window, cx);
+            let secret = secrets.is_some_and(|secrets| secrets.contains(name));
+            table.append_row(name, value, secret, window, cx);
         }
         table.append_row("", "", false, window, cx);
 
@@ -176,33 +157,9 @@ impl Render for VariableTable {
         let (prefix, name_column) = (self.prefix, self.name_column);
         let secret_toggle = self.secret_toggle;
 
-        v_flex()
+        ui::kv_frame(cx)
             .debug_selector(move || format!("{prefix}-table"))
-            .w_full()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius_tokens().lg)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .h_8()
-                    .bg(cx.theme().table_head)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(cx.theme().muted_foreground)
-                    .children(["Variable", "Value"].map(|label| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .px_2()
-                            .when(label == "Variable", |cell| cell.border_r_1())
-                            .border_color(cx.theme().border)
-                            .flex()
-                            .items_center()
-                            .child(label)
-                    })),
-            )
+            .child(ui::kv_header(false, &["Variable", "Value"], cx))
             .children(self.rows.iter().enumerate().map(|(index, row)| {
                 let populated = !row.is_empty(cx);
                 let secret = row.secret;
@@ -210,13 +167,8 @@ impl Render for VariableTable {
                 let secret_keyboard_focus = window.last_input_was_keyboard()
                     && row.secret_focus.contains_focused(window, cx);
 
-                h_flex()
-                    .id(("variable", row.name.entity_id()))
+                ui::kv_row(("variable", row.name.entity_id()), cx)
                     .group("variable-row")
-                    .h_8()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .hover(|row| row.bg(cx.theme().table_hover))
                     .children(
                         [
                             ("name", name_column, &row.name),
@@ -305,22 +257,15 @@ impl Render for VariableTable {
                                     )
                                 })
                                 .when(column == "value" && populated, |cell| {
-                                    cell.child(
-                                        h_flex().absolute().right_1().top_0().h_full().child(
-                                            Button::new("remove-variable")
-                                                .debug_selector(move || {
-                                                    format!("{prefix}-remove-{index}")
-                                                })
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Close)
-                                                .accessibility_label("Remove variable")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.rows.remove(index);
-                                                    this.emit_change(cx);
-                                                })),
-                                        ),
-                                    )
+                                    cell.child(ui::kv_remove_button(
+                                        "remove-variable",
+                                        format!("{prefix}-remove-{index}"),
+                                        "Remove variable",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.rows.remove(index);
+                                            this.emit_change(cx);
+                                        }),
+                                    ))
                                 })
                         }),
                     )

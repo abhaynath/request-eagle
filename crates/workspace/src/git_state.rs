@@ -34,25 +34,47 @@ pub(crate) enum GitAction {
 }
 
 impl GitAction {
-    pub(crate) fn progress(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
-            GitAction::Init => "Starting a repository…",
-            GitAction::Commit => "Committing…",
-            GitAction::Pull => "Pulling…",
-            GitAction::Push => "Pushing…",
-            GitAction::Sync => "Syncing…",
-            GitAction::Publish => "Publishing…",
+            Self::Init => "init",
+            Self::Commit => "commit",
+            Self::Pull => "pull",
+            Self::Push => "push",
+            Self::Sync => "sync",
+            Self::Publish => "publish",
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn progress(self) -> &'static str {
         match self {
-            GitAction::Init => "init",
-            GitAction::Commit => "commit",
-            GitAction::Pull => "pull",
-            GitAction::Push => "push",
-            GitAction::Sync => "sync",
-            GitAction::Publish => "publish",
+            Self::Init => "Starting a repository…",
+            Self::Commit => "Committing…",
+            Self::Pull => "Pulling…",
+            Self::Push => "Pushing…",
+            Self::Sync => "Syncing…",
+            Self::Publish => "Publishing…",
+        }
+    }
+
+    pub(crate) fn error_title(self) -> &'static str {
+        match self {
+            Self::Init => "Couldn't start a repository",
+            Self::Commit => "Couldn't commit",
+            Self::Pull => "Couldn't pull",
+            Self::Push => "Couldn't push",
+            Self::Sync => "Couldn't sync",
+            Self::Publish => "Couldn't publish",
+        }
+    }
+
+    pub(crate) fn success_message(self) -> &'static str {
+        match self {
+            Self::Init => "Git tracks your collections now.",
+            Self::Commit => "Committed the collections' changes.",
+            Self::Pull => "Pulled the latest changes.",
+            Self::Push => "Pushed your commits.",
+            Self::Sync => "Your collections are in sync.",
+            Self::Publish => "Published your collections.",
         }
     }
 }
@@ -96,19 +118,16 @@ impl GitRepository {
             .find(|collection| change.starts_with(&collection.real_path))
     }
 
-    /// The collection that holds a changed file, by its name.
-    fn collection_name(&self, change: &Path) -> Option<String> {
-        self.collection_of(change)
-            .map(|collection| directory_name(&collection.path))
-    }
-
     /// Names the commit after the collections it changes.
     fn commit_message(&self) -> String {
         let names: BTreeSet<_> = self
             .status()
             .into_iter()
             .flat_map(|status| &status.changes)
-            .filter_map(|change| self.collection_name(&change.path))
+            .filter_map(|change| {
+                self.collection_of(&change.path)
+                    .map(|collection| directory_name(&collection.path))
+            })
             .collect();
         let names: Vec<_> = names.into_iter().collect();
 
@@ -466,6 +485,28 @@ impl GitState {
         changes
     }
 
+    fn start_action<R: Send + 'static>(
+        &mut self,
+        action: GitAction,
+        work: impl FnOnce() -> R + Send + 'static,
+        on_done: impl FnOnce(&mut Self, R) -> Vec<String> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        // A status read now could catch a pull halfway.
+        self.running = Some(action);
+        self.generation += 1;
+        cx.notify();
+
+        self.action = Some(cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { work() }).await;
+
+            let _ = this.update(cx, |this, cx| {
+                let errors = on_done(this, result);
+                this.finish(action, errors, cx);
+            });
+        }));
+    }
+
     /// Start a repository in the collections directory, so that Git tracks
     /// every collection kept there.
     pub(crate) fn init(&mut self, cx: &mut Context<Self>) {
@@ -482,29 +523,20 @@ impl GitState {
             return;
         }
 
-        self.running = Some(GitAction::Init);
-        self.generation += 1;
-        cx.notify();
+        self.start_action(
+            GitAction::Init,
+            move || {
+                let repository = Repository::init(&directory)?;
+                let ignored = directory.join(".gitignore");
+                if !ignored.exists() {
+                    std::fs::write(ignored, IGNORED_FILES)?;
+                }
 
-        self.action = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let repository = Repository::init(&directory)?;
-                    let ignored = directory.join(".gitignore");
-                    if !ignored.exists() {
-                        std::fs::write(ignored, IGNORED_FILES)?;
-                    }
-
-                    Ok::<_, GitError>(repository)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                let errors = result.err().map(|error| error.to_string());
-                this.finish(GitAction::Init, errors.into_iter().collect(), cx);
-            });
-        }));
+                Ok::<_, GitError>(repository)
+            },
+            |_, res| res.err().map(|e| e.to_string()).into_iter().collect(),
+            cx,
+        );
     }
 
     /// Run an action in the repository at `root`, or in every repository it
@@ -520,6 +552,10 @@ impl GitState {
         input: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if action == GitAction::Init {
+            self.init(cx);
+            return;
+        }
         if self.running.is_some() {
             return;
         }
@@ -572,46 +608,37 @@ impl GitState {
             return;
         }
 
-        // A status read now could catch a pull halfway.
-        self.running = Some(action);
-        self.generation += 1;
-        cx.notify();
-
         let several = jobs.len() > 1;
-        self.action = Some(cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move {
-                    jobs.into_iter()
-                        .map(|job| {
-                            let result = job.perform(action, input.as_deref());
-                            (job.repository, result)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
+        self.start_action(
+            action,
+            move || {
+                jobs.into_iter()
+                    .map(|job| {
+                        let result = job.perform(action, input.as_deref());
+                        (job.repository, result)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |this, results| {
                 for (repository, result) in results {
-                    let error = match result {
+                    match result {
                         Ok(()) => {
                             if matches!(action, GitAction::Commit | GitAction::Publish) {
                                 this.committed.push(repository);
                             }
-                            continue;
                         }
-                        Err(error) => error,
-                    };
-                    errors.push(if several {
-                        format!("{}: {error}", repository.name())
-                    } else {
-                        error.to_string()
-                    });
+                        Err(error) => errors.push(if several {
+                            format!("{}: {error}", repository.name())
+                        } else {
+                            error.to_string()
+                        }),
+                    }
                 }
 
-                this.finish(action, errors, cx);
-            });
-        }));
+                errors
+            },
+            cx,
+        );
     }
 
     fn finish(&mut self, action: GitAction, errors: Vec<String>, cx: &mut Context<Self>) {
@@ -648,7 +675,7 @@ impl Job {
         let repository = &self.repository;
 
         match action {
-            GitAction::Init => Ok(()),
+            GitAction::Init => unreachable!("Init runs in GitState::init"),
             GitAction::Commit => repository.commit(&self.scope, &self.message).map(drop),
             GitAction::Pull => repository.pull(),
             GitAction::Push => repository.push(),

@@ -1,10 +1,10 @@
-use gpui_kit::component::{button::*, input::Editor, *};
+use gpui_kit::component::{button::*, *};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::definition::DefinitionState;
 use super::draft::GrpcDraft;
 use super::invocation::Call;
-use crate::variable_input::with_variables;
+use crate::ui;
 
 impl GrpcDraft {
     /// The JSON message editor. Below it, streaming requests get Send and
@@ -15,8 +15,6 @@ impl GrpcDraft {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let message = self.message_state(window, cx);
-        let vim = self.message_vim.clone().unwrap();
-        let mouse_vim = vim.clone();
         let has_example = matches!(&self.definition, DefinitionState::Loaded { definition, .. }
             if definition.method(self.request.method.trim()).is_some());
         let (call, send_error) = match &self.call {
@@ -35,37 +33,7 @@ impl GrpcDraft {
             .size_full()
             .min_h_0()
             .gap_2()
-            .child(
-                div()
-                    .debug_selector(|| "grpc-message".into())
-                    .track_focus(&vim.focus_handle(cx))
-                    .capture_any_mouse_down(move |_, _, cx| {
-                        mouse_vim.update(cx, |vim, _| vim.mouse_down());
-                    })
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        with_variables(
-                            self.message_completion.as_ref().unwrap(),
-                            Editor::new(&message)
-                                .context_menu(crate::cite::editable_field_menu)
-                                .h_full()
-                                .appearance(false)
-                                .bordered(false)
-                                .bg(cx
-                                    .theme()
-                                    .highlight_theme
-                                    .style
-                                    .editor_background
-                                    .unwrap_or_else(|| cx.theme().input_background()))
-                                .text_sm()
-                                .aria_label("JSON message"),
-                        )
-                        .h_full(),
-                    )
-                    .child(crate::vim::cursor(&vim)),
-            )
+            .child(message.render("grpc-message", "JSON message", cx))
             .child(
                 h_flex()
                     .flex_none()
@@ -94,7 +62,7 @@ impl GrpcDraft {
                                 cx.listener(|this, _, window, cx| this.format_message(window, cx)),
                             ),
                     )
-                    .children(self.message_vim.clone())
+                    .child(message.vim)
                     .child(div().flex_1())
                     .when_some(send_error, |row, error| {
                         row.child(
@@ -136,14 +104,8 @@ impl GrpcDraft {
     }
 
     fn format_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(message) = self.message.clone() else {
-            return;
-        };
-        let formatted = serde_json::from_str::<serde_json::Value>(&self.request.message)
-            .and_then(|value| serde_json::to_string_pretty(&value));
-
-        if let Ok(text) = formatted {
-            message.update(cx, |message, cx| message.replace_all(text, window, cx));
+        if let Some(message) = &self.message {
+            ui::format_json_editor(message.editor.clone(), window, cx, |_, _| {}).detach();
         }
     }
 }

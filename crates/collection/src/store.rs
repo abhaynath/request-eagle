@@ -165,10 +165,8 @@ impl Collections {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<PathBuf, CollectionEditError> {
-        let path = self.registry.create_collection()?;
-        self.created(&path, cx);
-
-        Ok(path)
+        let result = self.registry.create_collection();
+        self.created(result, cx)
     }
 
     /// Create a collection with exactly this name and save a request in it,
@@ -184,16 +182,14 @@ impl Collections {
         let collection = self.registry.create_named_collection(collection_name)?;
         // Files picked before the collection was known are stored relative to it.
         let request = request.relative_to(&collection);
-        let path = self
+        let result = self
             .registry
             .create_request_with(&collection, request_name, request)
             .inspect_err(|_| {
                 let _ = self.registry.delete(&collection);
-            })?;
+            });
         // One event for both, so the sidebar selects the saved request.
-        self.created(&path, cx);
-
-        Ok(path)
+        self.created(result, cx)
     }
 
     pub fn free_collection_name(&self) -> String {
@@ -209,10 +205,8 @@ impl Collections {
         parent: &Path,
         cx: &mut Context<Self>,
     ) -> Result<PathBuf, CollectionEditError> {
-        let path = self.registry.create_folder(parent)?;
-        self.created(&path, cx);
-
-        Ok(path)
+        let result = self.registry.create_folder(parent);
+        self.created(result, cx)
     }
 
     /// Save a new empty HTTP request in a collection or folder.
@@ -221,10 +215,8 @@ impl Collections {
         parent: &Path,
         cx: &mut Context<Self>,
     ) -> Result<PathBuf, CollectionEditError> {
-        let path = self.registry.create_request(parent)?;
-        self.created(&path, cx);
-
-        Ok(path)
+        let result = self.registry.create_request(parent);
+        self.created(result, cx)
     }
 
     pub fn create_request_with(
@@ -234,10 +226,8 @@ impl Collections {
         request: Request,
         cx: &mut Context<Self>,
     ) -> Result<PathBuf, CollectionEditError> {
-        let path = self.registry.create_request_with(parent, name, request)?;
-        self.created(&path, cx);
-
-        Ok(path)
+        let result = self.registry.create_request_with(parent, name, request);
+        self.created(result, cx)
     }
 
     /// Add collections written elsewhere, such as by an import.
@@ -262,10 +252,8 @@ impl Collections {
         folder: LinkedFolder,
         cx: &mut Context<Self>,
     ) -> Result<PathBuf, CollectionEditError> {
-        let path = self.registry.link(folder)?;
-        self.created(&path, cx);
-
-        Ok(path)
+        let result = self.registry.link(folder);
+        self.created(result, cx)
     }
 
     /// Stop showing a linked collection, leaving its folder as it is.
@@ -274,11 +262,8 @@ impl Collections {
         path: &Path,
         cx: &mut Context<Self>,
     ) -> Result<(), CollectionEditError> {
-        self.registry.unlink(path)?;
-        self.changed(cx);
-        cx.emit(CollectionsEvent::Deleted(path.to_path_buf()));
-
-        Ok(())
+        let result = self.registry.unlink(path);
+        self.deleted(path, result, cx)
     }
 
     /// Read every collection from disk again, such as after Git changed
@@ -312,8 +297,7 @@ impl Collections {
                 }
 
                 this.registry.take_reloaded(reloaded);
-                this.changed(cx);
-                cx.emit(CollectionsEvent::Reloaded);
+                this.emit(CollectionsEvent::Reloaded, cx);
             });
         }));
     }
@@ -346,7 +330,7 @@ impl Collections {
         }
 
         self.registry.update_request(path, expected_id, request)?;
-        self.request_saved(path, cx);
+        self.emit(CollectionsEvent::RequestSaved(path.to_path_buf()), cx);
 
         Ok(())
     }
@@ -362,7 +346,7 @@ impl Collections {
     ) -> Result<(), CollectionEditError> {
         self.registry
             .overwrite_request(path, expected_id, request)?;
-        self.request_saved(path, cx);
+        self.emit(CollectionsEvent::RequestSaved(path.to_path_buf()), cx);
 
         Ok(())
     }
@@ -418,12 +402,8 @@ impl Collections {
         } else {
             self.rename(path, name, cx)?
         };
-        if overwrite {
-            self.registry
-                .overwrite_collection(&path, variables, shared)?;
-        } else {
-            self.registry.update_collection(&path, variables, shared)?;
-        }
+        self.registry
+            .save_collection(&path, variables, shared, overwrite)?;
         self.changed(cx);
 
         Ok(path)
@@ -489,21 +469,34 @@ impl Collections {
         path: &Path,
         cx: &mut Context<Self>,
     ) -> Result<(), CollectionEditError> {
-        self.registry.delete(path)?;
-        self.changed(cx);
-        cx.emit(CollectionsEvent::Deleted(path.to_path_buf()));
+        let result = self.registry.delete(path);
+        self.deleted(path, result, cx)
+    }
 
+    fn emit(&mut self, event: CollectionsEvent, cx: &mut Context<Self>) {
+        self.changed(cx);
+        cx.emit(event);
+    }
+
+    fn created(
+        &mut self,
+        result: Result<PathBuf, CollectionEditError>,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, CollectionEditError> {
+        let path = result?;
+        self.emit(CollectionsEvent::Created(path.clone()), cx);
+        Ok(path)
+    }
+
+    fn deleted(
+        &mut self,
+        path: &Path,
+        result: Result<(), CollectionEditError>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), CollectionEditError> {
+        result?;
+        self.emit(CollectionsEvent::Deleted(path.to_path_buf()), cx);
         Ok(())
-    }
-
-    fn request_saved(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.changed(cx);
-        cx.emit(CollectionsEvent::RequestSaved(path.to_path_buf()));
-    }
-
-    fn created(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.changed(cx);
-        cx.emit(CollectionsEvent::Created(path.to_path_buf()));
     }
 
     /// Report a collection, folder or request that moved from `previous` to
@@ -534,12 +527,7 @@ impl Collections {
         for (location, _) in requests {
             let relative = location.path.strip_prefix(path).unwrap_or(Path::new(""));
             cx.emit(CollectionsEvent::RequestRelocated {
-                // Joining an empty path would add a trailing separator.
-                previous_path: if relative.as_os_str().is_empty() {
-                    previous.to_path_buf()
-                } else {
-                    previous.join(relative)
-                },
+                previous_path: crate::location::join_relative(previous, relative),
                 location,
             });
         }

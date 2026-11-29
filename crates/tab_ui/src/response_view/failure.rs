@@ -52,6 +52,17 @@ impl ResponseView {
                 ),
             );
 
+        let (toggle_icon, toggle_label) = if details_open {
+            (IconName::ChevronDown, "Hide details")
+        } else {
+            (IconName::ChevronRight, "Show details")
+        };
+        let (copy_icon, copy_label) = if details_copied {
+            (IconName::Check, "Copied")
+        } else {
+            (IconName::Copy, "Copy details")
+        };
+
         let content = summary.details.as_ref().map(|details| {
             EmptyContent::new()
                 .max_w(rems(36.))
@@ -66,16 +77,8 @@ impl ResponseView {
                                 .debug_selector(|| "response-error-toggle".into())
                                 .ghost()
                                 .small()
-                                .icon(if details_open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .label(if details_open {
-                                    "Hide details"
-                                } else {
-                                    "Show details"
-                                })
+                                .icon(toggle_icon)
+                                .label(toggle_label)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_error_details(cx);
                                 })),
@@ -85,16 +88,8 @@ impl ResponseView {
                                 .debug_selector(|| "response-error-copy".into())
                                 .ghost()
                                 .small()
-                                .icon(if details_copied {
-                                    IconName::Check
-                                } else {
-                                    IconName::Copy
-                                })
-                                .label(if details_copied {
-                                    "Copied"
-                                } else {
-                                    "Copy details"
-                                })
+                                .icon(copy_icon)
+                                .label(copy_label)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.copy_error_details(cx);
                                 })),

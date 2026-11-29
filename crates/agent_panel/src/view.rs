@@ -14,16 +14,14 @@ use gpui_kit::component::{
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use request_eagle_theme::protocol_icon;
 use tab_ui::{AddToAgent, SendRequest};
 
 use crate::actions::{ChangeModel, NewThread, OpenAgentSettings, ToggleAgentPanel};
-use crate::mention::MentionKind;
 use crate::mention_menu::MenuKey;
 use crate::option_menu::{OptionChoice, OptionMenu};
 use crate::panel::AgentPanel;
 use crate::thread::Reference;
-use agent::{AGENTS, Agent};
+use agent::AGENTS;
 
 /// How many of the agent's settings the message box offers: its model,
 /// reasoning level and mode.
@@ -31,11 +29,7 @@ const SHOWN_OPTIONS: usize = 3;
 
 impl AgentPanel {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let installed: Vec<&'static Agent> = self
-            .installed
-            .as_ref()
-            .map(|(installed, _)| installed.clone())
-            .unwrap_or_default();
+        let installed = self.installed_agents().to_vec();
         let current = self.agent;
         let panel = cx.entity().downgrade();
 
@@ -48,18 +42,12 @@ impl AgentPanel {
             .border_b_1()
             .border_color(cx.theme().sidebar_border)
             .child(
-                Button::new("agent-picker")
-                    .debug_selector(|| "agent-picker".into())
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::default().path(current.icon))
+                header_button("agent-picker", Icon::default().path(current.icon), "Agent")
                     .label(current.name)
                     .dropdown_caret(true)
                     .disabled(!installed.iter().any(|agent| *agent != current))
-                    .accessibility_label("Agent")
                     .dropdown_menu(move |menu, _, _| {
-                        installed.iter().fold(menu, |menu, agent| {
-                            let agent: &'static Agent = agent;
+                        installed.iter().fold(menu, |menu, &agent| {
                             let panel = panel.clone();
                             menu.item(
                                 PopupMenuItem::new(agent.name)
@@ -76,35 +64,20 @@ impl AgentPanel {
             )
             .child(div().flex_1())
             .child(
-                Button::new("agent-settings")
-                    .debug_selector(|| "agent-settings".into())
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Settings2)
-                    .accessibility_label("Agent settings")
+                header_button("agent-settings", IconName::Settings2, "Agent settings")
                     .tooltip("Agent Settings")
                     .on_click(|_, window, cx| {
                         window.dispatch_action(OpenAgentSettings.boxed_clone(), cx)
                     }),
             )
             .child(
-                Button::new("agent-new-thread")
-                    .debug_selector(|| "agent-new-thread".into())
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Plus)
-                    .accessibility_label("New thread")
+                header_button("agent-new-thread", IconName::Plus, "New thread")
                     .tooltip_with_action("New Thread", &NewThread, Some("AgentComposer"))
                     .disabled(self.thread.is_empty() && self.failure.is_none())
                     .on_click(cx.listener(|this, _, window, cx| this.new_thread(window, cx))),
             )
             .child(
-                Button::new("agent-close")
-                    .debug_selector(|| "agent-close".into())
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .accessibility_label("Close the agent panel")
+                header_button("agent-close", IconName::Close, "Close the agent panel")
                     .tooltip_with_action("Close", &ToggleAgentPanel, None)
                     .on_click(|_, window, cx| {
                         window.dispatch_action(ToggleAgentPanel.boxed_clone(), cx)
@@ -118,13 +91,7 @@ impl AgentPanel {
         let theme = cx.theme();
         let shortcut = Kbd::binding_for_action(&AddToAgent, Some("Workspace"), window);
 
-        v_flex()
-            .debug_selector(|| "agent-intro".into())
-            .flex_1()
-            .min_h_0()
-            .justify_center()
-            .px_6()
-            .gap_3()
+        empty_state("agent-intro")
             .child(
                 Icon::default()
                     .path("icons/sparkles.svg")
@@ -153,16 +120,12 @@ impl AgentPanel {
                     )
                     .when_some(shortcut, |this, shortcut| this.child(shortcut)),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Type @ to mention a saved request, flow or collection."),
-            )
-            .child(
-                div().text_sm().text_color(theme.muted_foreground).child(
+            .children(
+                [
+                    "Type @ to mention a saved request, flow or collection.",
                     "The agent can read your code, and run and edit saved requests and flows.",
-                ),
+                ]
+                .map(|line| div().text_sm().text_color(theme.muted_foreground).child(line)),
             )
             .child(
                 div()
@@ -170,11 +133,7 @@ impl AgentPanel {
                     .text_color(theme.muted_foreground)
                     .child(format!(
                         "Works in {}",
-                        home_relative(
-                            self.session
-                                .as_ref()
-                                .map_or(&self.directory, |session| &session.directory)
-                        )
+                        home_relative(self.session.as_ref().map_or(&self.directory, |s| &s.directory))
                     )),
             )
             .when(
@@ -219,13 +178,7 @@ impl AgentPanel {
                     .any(|agent| !preferences.agents.provider(agent.id).enabled)
             });
 
-        v_flex()
-            .debug_selector(|| "agent-none-installed".into())
-            .flex_1()
-            .min_h_0()
-            .justify_center()
-            .px_6()
-            .gap_3()
+        empty_state("agent-none-installed")
             .child(
                 div()
                     .text_base()
@@ -233,13 +186,14 @@ impl AgentPanel {
                     .child("Install a coding agent"),
             )
             .child(div().text_sm().text_color(theme.muted_foreground).child(
-                if turned_off {
-                    "The panel runs the agent you already use, with its own sign-in and models. \
-                     Install one, or turn one on in the agent settings."
-                } else {
-                    "The panel runs the agent you already use, with its own sign-in and models. \
-                     Install one, then check again."
-                },
+                format!(
+                    "The panel runs the agent you already use, with its own sign-in and models. {}",
+                    if turned_off {
+                        "Install one, or turn one on in the agent settings."
+                    } else {
+                        "Install one, then check again."
+                    }
+                ),
             ))
             .children(AGENTS.iter().map(|agent| {
                 let url = agent.install_url;
@@ -349,11 +303,8 @@ impl AgentPanel {
             self.placeholder = Some(self.agent);
         }
 
-        let starting = self.starting.is_some()
-            || self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.ready.is_none());
+        let starting =
+            self.starting.is_some() || (self.session.is_some() && self.ready().is_none());
         let send = if self.running {
             InputGroupButton::new("agent-stop")
                 .icon(Icon::default().path("icons/square.svg"))
@@ -366,12 +317,8 @@ impl AgentPanel {
                 .icon(IconName::ArrowUp)
                 .accessibility_label("Send")
                 .tooltip("Send")
+                .disabled(!self.can_send(cx))
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-        };
-        let send = if self.running || self.can_send(cx) {
-            send
-        } else {
-            send.disabled(true)
         };
 
         let open = cx.listener(|this, event: &InlineTokenClickEvent, _, cx| {
@@ -451,12 +398,9 @@ impl AgentPanel {
     /// The agent's model, reasoning level and mode, as menus, in that order
     /// for every agent.
     fn option_menus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let provider = self.provider(cx);
-        let Some(ready) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.ready.as_ref())
-        else {
+        let models = self.provider(cx).models;
+        let strip_provider = self.agent.provider_in_model_names;
+        let Some(ready) = self.session.as_ref().and_then(|s| s.ready.as_ref()) else {
             self.option_menus.clear();
             return Vec::new();
         };
@@ -465,10 +409,10 @@ impl AgentPanel {
             .options
             .iter()
             .filter_map(|option| {
-                let order = match option.category {
-                    Some(SessionConfigOptionCategory::Model) => 0,
-                    Some(SessionConfigOptionCategory::ThoughtLevel) => 1,
-                    Some(SessionConfigOptionCategory::Mode) => 2,
+                let order = match option.category.as_ref()? {
+                    SessionConfigOptionCategory::Model => 0,
+                    SessionConfigOptionCategory::ThoughtLevel => 1,
+                    SessionConfigOptionCategory::Mode => 2,
                     _ => return None,
                 };
                 let SessionConfigKind::Select(select) = &option.kind else {
@@ -480,38 +424,34 @@ impl AgentPanel {
         options.sort_by_key(|(order, ..)| *order);
         options.truncate(SHOWN_OPTIONS);
 
-        let shown: Vec<_> = options
+        self.option_menus
+            .retain(|id, _| options.iter().any(|(_, o, _)| o.id.0.as_ref() == id));
+
+        options
             .into_iter()
-            .map(|(_, option, current)| {
-                let model = option.category == Some(SessionConfigOptionCategory::Model);
+            .map(|(order, option, current)| {
+                let model = order == 0;
                 // A default that leaves the model or reasoning level to the
                 // agent does not say what runs, so the menus offer only exact
                 // ones.
                 let mut choices: Vec<OptionChoice> = agent::choices(option)
                     .into_iter()
-                    .filter(|choice| {
-                        *choice.value.0 == *current
-                            || !agent::is_unspecified(option, &choice.value.0)
+                    .filter(|c| {
+                        *c.value.0 == *current || !agent::is_unspecified(option, &c.value.0)
                     })
-                    .map(|choice| {
-                        let value = choice.value.0.to_string();
-                        if !model {
-                            return OptionChoice {
-                                value,
-                                name: choice.name.clone().into(),
-                                short_name: None,
-                            };
-                        }
-
-                        let name = agent::model_name(&value, &choice.name);
+                    .map(|c| {
+                        let value = c.value.0.to_string();
+                        let name = if model {
+                            agent::model_name(&value, &c.name)
+                        } else {
+                            c.name.clone()
+                        };
                         // The button leaves out the provider OpenCode names
                         // the model with, which the menu still shows.
-                        let short_name = self
-                            .agent
-                            .provider_in_model_names
+                        let short_name = (model && strip_provider)
                             .then(|| agent::without_provider(&name))
-                            .filter(|short_name| *short_name != name)
-                            .map(|short_name| SharedString::from(short_name.to_owned()));
+                            .filter(|&short| short != name)
+                            .map(|short| SharedString::from(short.to_owned()));
                         OptionChoice {
                             value,
                             name: name.into(),
@@ -519,49 +459,26 @@ impl AgentPanel {
                         }
                     })
                     .collect();
+
                 // The button names the current choice even when the settings
                 // hide it from the menu.
-                let label: SharedString = choices
-                    .iter()
-                    .find(|choice| choice.value == current)
-                    .map_or_else(
-                        || current.clone().into(),
-                        |choice| choice.short_name.clone().unwrap_or(choice.name.clone()),
-                    );
+                let label = choices.iter().find(|c| c.value == current).map_or_else(
+                    || SharedString::from(current.clone()),
+                    |c| c.short_name.as_ref().unwrap_or(&c.name).clone(),
+                );
                 // The model menu lists the models in the order the settings
                 // give them, without those hidden there.
                 if model {
-                    let models = &provider.models;
-                    choices.retain(|choice| {
-                        !models
-                            .iter()
-                            .any(|model| model.id == choice.value && model.hidden)
-                    });
-                    choices.sort_by_key(|choice| {
+                    choices.retain(|c| !models.iter().any(|m| m.id == c.value && m.hidden));
+                    choices.sort_by_key(|c| {
                         models
                             .iter()
-                            .position(|model| model.id == choice.value)
+                            .position(|m| m.id == c.value)
                             .unwrap_or(usize::MAX)
                     });
                 }
 
-                (
-                    option.id.0.to_string(),
-                    option.name.clone(),
-                    model,
-                    choices,
-                    current,
-                    label,
-                )
-            })
-            .collect();
-
-        self.option_menus
-            .retain(|id, _| shown.iter().any(|(shown, ..)| shown == id));
-
-        shown
-            .into_iter()
-            .map(|(id, name, model, choices, current, label)| {
+                let id = option.id.0.to_string();
                 let menu = self
                     .option_menus
                     .entry(id.clone())
@@ -585,7 +502,7 @@ impl AgentPanel {
                         Select::new(&state)
                             .xsmall()
                             .appearance(false)
-                            .accessibility_label(name)
+                            .accessibility_label(option.name.clone())
                             .placeholder(label)
                             // Wide enough for a model with its provider, and
                             // short enough to stay clear of the panel's top.
@@ -599,6 +516,25 @@ impl AgentPanel {
     }
 }
 
+fn header_button(id: &'static str, icon: impl Into<Icon>, label: &'static str) -> Button {
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .ghost()
+        .xsmall()
+        .icon(icon)
+        .accessibility_label(label)
+}
+
+fn empty_state(selector: &'static str) -> Div {
+    v_flex()
+        .debug_selector(move || selector.into())
+        .flex_1()
+        .min_h_0()
+        .justify_center()
+        .px_6()
+        .gap_3()
+}
+
 /// The icon of each cite and mention, by the ID of its token.
 pub(crate) fn reference_icons(references: &[(String, Reference)], cx: &App) -> Vec<(String, Icon)> {
     references
@@ -606,19 +542,8 @@ pub(crate) fn reference_icons(references: &[(String, Reference)], cx: &App) -> V
         .map(|(id, reference)| {
             let icon = match reference {
                 Reference::Cite(_) => Icon::default().path("icons/text-quote.svg"),
-                Reference::Mention(mention) => match &mention.kind {
-                    MentionKind::Request { method, .. } => match *method {
-                        "gRPC" | "WS" => protocol_icon(method, cx),
-                        _ => protocol_icon("HTTP", cx),
-                    },
-                    // In the color the sidebar shows flows in.
-                    MentionKind::Flow => Icon::default()
-                        .path("icons/workflow.svg")
-                        .text_color(cx.theme().chart_4),
-                    MentionKind::Collection => Icon::default().path("icons/package.svg"),
-                },
+                Reference::Mention(mention) => mention.kind.icon(cx),
             };
-
             (id.clone(), icon)
         })
         .collect()
@@ -629,17 +554,14 @@ pub(crate) fn reference_icons(references: &[(String, Reference)], cx: &App) -> V
 pub(crate) fn reference_token(token: &InlineTokenContext, icons: &[(String, Icon)]) -> InputToken {
     let icon = icons
         .iter()
-        .find(|(id, _)| id == token.token().id().as_ref())
-        .map_or_else(
-            || Icon::default().path("icons/text-quote.svg"),
-            |(_, icon)| icon.clone(),
-        );
+        .find_map(|(id, icon)| (id == token.token().id().as_ref()).then(|| icon.clone()))
+        .unwrap_or_else(|| Icon::default().path("icons/text-quote.svg"));
 
     InputToken::new(token).icon(icon)
 }
 
 /// A folder as people read it, from their home folder.
-pub(crate) fn home_relative(path: &std::path::Path) -> String {
+fn home_relative(path: &std::path::Path) -> String {
     match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok().map(ToOwned::to_owned))
     {
         Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
@@ -650,15 +572,11 @@ pub(crate) fn home_relative(path: &std::path::Path) -> String {
 
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let none_installed = self
-            .installed
-            .as_ref()
-            .is_some_and(|(installed, _)| installed.is_empty());
-        let looking = self.installed.is_none();
+        let none_installed = self.installed.is_some() && self.installed_agents().is_empty();
 
         let body = if none_installed {
             self.no_agents(cx)
-        } else if looking {
+        } else if self.installed.is_none() {
             v_flex()
                 .flex_1()
                 .items_center()
@@ -689,7 +607,6 @@ impl Render for AgentPanel {
                 )
                 .into_any_element()
         };
-        let failure = self.failure_banner(cx);
 
         v_flex()
             .debug_selector(|| "agent-panel".into())
@@ -714,7 +631,7 @@ impl Render for AgentPanel {
             .border_color(cx.theme().sidebar_border)
             .child(self.header(cx))
             .child(body)
-            .children(failure)
+            .children(self.failure_banner(cx))
             .when(!none_installed, |this| {
                 this.child(self.composer(window, cx))
             })

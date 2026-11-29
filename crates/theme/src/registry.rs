@@ -49,16 +49,3 @@ pub fn themes(cx: &App) -> &[Rc<ThemeConfig>] {
 pub(crate) fn config(name: &str, cx: &App) -> Option<Rc<ThemeConfig>> {
     themes(cx).iter().find(|theme| theme.name == name).cloned()
 }
-
-pub fn apply(name: &str, cx: &mut App) -> bool {
-    let Some(config) = config(name, cx) else {
-        return false;
-    };
-
-    Theme::global_mut(cx).apply_config(&config);
-    Theme::sync_base(cx);
-
-    cx.refresh_windows();
-
-    true
-}

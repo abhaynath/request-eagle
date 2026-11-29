@@ -41,9 +41,8 @@ impl Binding {
         Ok(Self {
             keystrokes: keystrokes
                 .split_whitespace()
-                .map(|stroke| Keystroke::parse_with_os(stroke, os))
-                .map(|stroke| stroke.map(|stroke| stroke.unparse(os)))
-                .collect::<Result<Vec<_>, _>>()?
+                .map(|stroke| Ok(Keystroke::parse_with_os(stroke, os)?.unparse(os)))
+                .collect::<Result<Vec<_>, InvalidKeystrokeError>>()?
                 .join(" "),
             context: context.map(str::to_owned),
         })

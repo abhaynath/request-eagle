@@ -351,7 +351,7 @@ fn startup_disables_a_conflicting_override_and_can_reset_an_unassigned_command()
     );
     app.read(|cx| {
         assert!(
-            storage::load(&path, cx.platform_info().os)
+            service::read_overrides(&path, cx.platform_info().os)
                 .unwrap()
                 .is_empty()
         );

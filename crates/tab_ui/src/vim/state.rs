@@ -1,13 +1,14 @@
+use std::ops::Range;
+
 use gpui_kit::component::{
     ActiveTheme as _,
     input::{EditorState, Escape, InputEvent, Redo, Rope, RopeExt, Undo},
 };
 use gpui_kit::{prelude::*, *};
 use ropey::extra::esoterica::ropes_are_instances;
-use std::ops::Range;
 
+use super::column::Column;
 use super::motions::{first_nonblank, line, lines, motion, newline, next, normal_cursor, previous};
-use super::{column::Column, insertion::Insertion};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -30,6 +31,31 @@ impl Mode {
             } => "VISUAL",
             Self::Visual { linewise: true, .. } => "VISUAL LINE",
         }
+    }
+}
+
+/// Repeat a counted insertion only while the edit remains a single insertion
+/// at the original position and the caret is at its end.
+struct Insertion {
+    original: Rope,
+    start: usize,
+    count: usize,
+    separator: &'static str,
+}
+
+impl Insertion {
+    fn finish(self, text: &Rope, cursor: usize) -> Option<String> {
+        let added = text.len().checked_sub(self.original.len())?;
+
+        if cursor != self.start + added
+            || text.slice(..self.start) != self.original.slice(..self.start)
+            || text.slice(cursor..) != self.original.slice(self.start..)
+        {
+            return None;
+        }
+
+        let inserted = text.slice(self.start..cursor).to_string();
+        Some(format!("{}{inserted}", self.separator).repeat(self.count - 1))
     }
 }
 
@@ -77,11 +103,9 @@ impl Vim {
 
             if this.enabled != enabled {
                 this.enabled = enabled;
-                this.insertion = None;
                 this.search = None;
                 this.set_mode(Mode::Normal, cx);
-                this.reset_pending();
-                this.desired_column = None;
+                this.reset_transient();
 
                 if enabled {
                     this.normal(this.editor.read(cx).cursor(), cx);
@@ -90,27 +114,22 @@ impl Vim {
                 cx.notify();
             }
         });
-        let changes = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
-            // Clicking back into the editor abandons the pending search motion.
-            // Closing/accepting the panel clears it before focus returns.
-            if matches!(event, InputEvent::Focus)
-                && this.search.is_some()
-                && editor.read(cx).search_session().open
-            {
-                this.search = None;
-                this.set_mode(Mode::Normal, cx);
-            }
-
-            if matches!(event, InputEvent::Blur) {
-                this.insertion = None;
-                this.reset_pending();
-                this.desired_column = None;
-            }
-
-            if matches!(event, InputEvent::Change) {
-                this.document_changed(cx);
-            }
-        });
+        let changes = cx.subscribe(
+            &editor,
+            |this, editor, event: &InputEvent, cx| match event {
+                // Clicking back into the editor abandons the pending search motion.
+                // Closing/accepting the panel clears it before focus returns.
+                InputEvent::Focus
+                    if this.search.is_some() && editor.read(cx).search_session().open =>
+                {
+                    this.search = None;
+                    this.set_mode(Mode::Normal, cx);
+                }
+                InputEvent::Blur => this.reset_transient(),
+                InputEvent::Change => this.document_changed(cx),
+                _ => {}
+            },
+        );
         let selection_changes = cx.observe(&editor, |this, editor, cx| {
             // set_value suppresses Change, and may leave the caret unchanged.
             // Unmodified rope clones compare by identity in O(1), without
@@ -134,46 +153,46 @@ impl Vim {
             }
 
             let selection = editor.read(cx).selected_range();
+            if selection == this.selection {
+                return;
+            }
 
-            if selection != this.selection {
-                this.selection = selection.clone();
-                this.reset_pending();
-                this.desired_column = None;
+            this.selection = selection.clone();
+            this.clear_pending();
 
-                if this.enabled && this.mode != Mode::Insert {
-                    if selection.is_empty() {
-                        this.set_mode(Mode::Normal, cx);
-                        let cursor = normal_cursor(editor.read(cx).text(), selection.start);
+            if !this.enabled || this.mode == Mode::Insert {
+                return;
+            }
 
-                        if cursor != selection.start {
-                            this.normal(cursor, cx);
-                        }
-                    } else {
-                        let editor = editor.read(cx);
-                        let text = editor.text();
-                        let start = previous(text, next(text, selection.start));
-                        let end = previous(text, selection.end);
-                        let range = start..next(text, end);
-                        // Native selections are exclusive; Vim stores an
-                        // inclusive cursor, preserving the dragged active end.
-                        let (anchor, cursor) = if editor.cursor() == selection.start {
-                            (end, start)
-                        } else {
-                            (start, end)
-                        };
-                        this.set_mode(
-                            Mode::Visual {
-                                anchor,
-                                cursor,
-                                linewise: false,
-                            },
-                            cx,
-                        );
-
-                        if range != selection {
-                            this.select(range, cx);
-                        }
-                    }
+            if selection.is_empty() {
+                this.set_mode(Mode::Normal, cx);
+                let cursor = normal_cursor(editor.read(cx).text(), selection.start);
+                if cursor != selection.start {
+                    this.normal(cursor, cx);
+                }
+            } else {
+                let editor = editor.read(cx);
+                let text = editor.text();
+                let start = previous(text, next(text, selection.start));
+                let end = previous(text, selection.end);
+                let range = start..next(text, end);
+                // Native selections are exclusive; Vim stores an
+                // inclusive cursor, preserving the dragged active end.
+                let (anchor, cursor) = if editor.cursor() == selection.start {
+                    (end, start)
+                } else {
+                    (start, end)
+                };
+                this.set_mode(
+                    Mode::Visual {
+                        anchor,
+                        cursor,
+                        linewise: false,
+                    },
+                    cx,
+                );
+                if range != selection {
+                    this.select(range, cx);
                 }
             }
         });
@@ -209,20 +228,21 @@ impl Vim {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.enabled {
-            if self.editor.focus_handle(cx).is_focused(window) {
-                self.keystroke(event, window, cx);
-            } else if self.search.is_some() && self.focus.contains_focused(window, cx) {
-                self.search_keystroke(&event.keystroke, window, cx);
-            }
+        if !self.enabled {
+            return;
+        }
+
+        if self.editor.focus_handle(cx).is_focused(window) {
+            self.keystroke(event, window, cx);
+        } else if self.search.is_some() && self.focus.contains_focused(window, cx) {
+            self.search_keystroke(&event.keystroke, window, cx);
         }
     }
 
     fn document_changed(&mut self, cx: &mut Context<Self>) {
         self.observed_text = self.editor.read(cx).text().clone();
         self.search = None;
-        self.reset_pending();
-        self.desired_column = None;
+        self.clear_pending();
 
         let cursor = match self.mode {
             // Native undo restores the edited range; Vim resumes at its start.
@@ -268,11 +288,19 @@ impl Vim {
         self.go = false;
     }
 
+    fn clear_pending(&mut self) {
+        self.reset_pending();
+        self.desired_column = None;
+    }
+
+    fn reset_transient(&mut self) {
+        self.clear_pending();
+        self.insertion = None;
+    }
+
     pub(crate) fn mouse_down(&mut self) {
         if self.enabled {
-            self.reset_pending();
-            self.desired_column = None;
-            self.insertion = None;
+            self.reset_transient();
         }
     }
 
@@ -322,8 +350,7 @@ impl Vim {
 
     fn insert(&mut self, cursor: usize, cx: &mut Context<Self>) {
         self.set_mode(Mode::Insert, cx);
-        self.reset_pending();
-        self.desired_column = None;
+        self.clear_pending();
         self.select(cursor..cursor, cx);
     }
 
@@ -363,19 +390,8 @@ impl Vim {
         cx: &mut Context<Self>,
     ) {
         self.desired_column = None;
-        let text = self.editor.read(cx).text();
-        let mut copied = text.slice(range.clone()).to_string();
-
-        if linewise && !copied.ends_with('\n') {
-            copied.push_str(newline(text, range.start));
-        }
-
-        if !copied.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-                copied,
-                serde_json::json!({ "request_eagle_vim_linewise": linewise }),
-            ));
-        }
+        let text = self.editor.read(cx).text().clone();
+        copy_register(&text, range.clone(), linewise, cx);
 
         let mut cursor = if operator == 'y' && linewise && self.mode == Mode::Normal {
             self.editor.read(cx).cursor()
@@ -384,14 +400,12 @@ impl Vim {
         };
 
         if operator != 'y' {
-            let text = self.editor.read(cx).text();
-
             // Keep an empty line for cc; dd of the final line also removes its
             // preceding newline so it does not leave an extra blank line.
             let ends_in_newline =
                 range.end > range.start && text.char_at(range.end - 1) == Some('\n');
             let replacement = if linewise && operator == 'c' && ends_in_newline {
-                newline(text, range.end - 1)
+                newline(&text, range.end - 1)
             } else {
                 ""
             };
@@ -402,18 +416,15 @@ impl Vim {
                 && range.end == text.len()
                 && range.start > 0
             {
-                range.start = previous(text, range.start);
-
+                range.start = previous(&text, range.start);
                 cursor = range.start;
             }
 
             self.replace(range, replacement, window, cx);
 
             if linewise && operator == 'd' {
-                cursor = first_nonblank(
-                    self.editor.read(cx).text(),
-                    cursor.min(self.editor.read(cx).text().len()),
-                );
+                let text = self.editor.read(cx).text();
+                cursor = first_nonblank(text, cursor.min(text.len()));
             }
         }
 
@@ -441,13 +452,12 @@ impl Vim {
         // linewise. An explicit characterwise register keeps its trailing blank.
         let linewise = register.unwrap_or_else(|| value.ends_with('\n'));
         let editor = self.editor.read(cx);
-        let text = editor.text();
+        let text = editor.text().clone();
         let cursor = editor.cursor();
 
         if register.is_some() {
             value = value.replace("\r\n", "\n");
-
-            if newline(text, cursor) == "\r\n" {
+            if newline(&text, cursor) == "\r\n" {
                 value = value.replace('\n', "\r\n");
             }
         }
@@ -461,14 +471,14 @@ impl Vim {
         if visual.is_none() {
             position = if linewise {
                 if before {
-                    line(text, cursor).start
+                    line(&text, cursor).start
                 } else {
-                    lines(text, cursor, cursor).end
+                    lines(&text, cursor, cursor).end
                 }
             } else if before {
                 cursor
             } else {
-                next(text, cursor).min(line(text, cursor).end)
+                next(&text, cursor).min(line(&text, cursor).end)
             };
 
             if linewise && text.len() == 0 {
@@ -478,7 +488,7 @@ impl Vim {
                 && position == text.len()
                 && text.offset_to_point(cursor).row + 1 == text.lines_len()
             {
-                let separator = newline(text, cursor);
+                let separator = newline(&text, cursor);
                 separator_len = separator.len();
                 value = format!("{separator}{}", without_newline(&value));
             }
@@ -489,7 +499,7 @@ impl Vim {
 
         if linewise_selection {
             if !linewise {
-                value.push_str(newline(text, start));
+                value.push_str(newline(&text, start));
             }
 
             if matches!(self.mode, Mode::Visual { anchor, cursor, .. }
@@ -498,29 +508,21 @@ impl Vim {
                 value.truncate(without_newline(&value).len());
             }
         } else if visual.is_some() && linewise {
-            let separator = newline(text, start);
+            let separator = newline(&text, start);
             separator_len = separator.len();
             value.insert_str(0, separator);
         }
 
         if visual.is_some() && !before {
-            let mut replaced = text.slice(range.clone()).to_string();
-
-            if linewise_selection && !replaced.ends_with('\n') {
-                replaced.push_str(newline(text, range.start));
-            }
-
-            cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-                replaced,
-                serde_json::json!({ "request_eagle_vim_linewise": linewise_selection }),
-            ));
+            copy_register(&text, range.clone(), linewise_selection, cx);
         }
 
         self.replace(range, &value, window, cx);
+        let text = self.editor.read(cx).text();
         let cursor = if linewise || linewise_selection {
-            first_nonblank(self.editor.read(cx).text(), start + separator_len)
+            first_nonblank(text, start + separator_len)
         } else {
-            previous(self.editor.read(cx).text(), start + value.len())
+            previous(text, start + value.len())
         };
         self.normal(cursor, cx);
     }
@@ -533,21 +535,17 @@ impl Vim {
         let search = self.search.take()?;
         let editor = self.editor.read(cx);
         let matches = editor.search_session().matcher.matched_ranges();
-        let target = if cancel || matches.is_empty() {
-            search.cursor
-        } else {
-            let index =
-                (matches.partition_point(|range| range.start <= search.cursor) + search.count - 1)
-                    % matches.len();
-            matches[index].start
-        };
-        let target = normal_cursor(editor.text(), target);
+        let found = (!cancel)
+            .then(|| next_match(&matches, search.cursor, search.count, true))
+            .flatten();
+        let target = normal_cursor(editor.text(), found.unwrap_or(search.cursor));
+
         self.set_mode(search.mode, cx);
         self.desired_column = None;
 
         if let Some(operator) = search.operator {
             self.normal(search.cursor, cx);
-            return (!cancel && !matches.is_empty()).then_some((operator, search.cursor, target));
+            return found.map(|_| (operator, search.cursor, target));
         }
 
         self.move_cursor(target, cx);
@@ -603,7 +601,7 @@ impl Vim {
             return;
         }
 
-        let cancel = stroke.key == "escape" || (stroke.modifiers.control && stroke.key == "[");
+        let cancel = is_escape(stroke);
 
         if cancel || (stroke.key == "enter" && stroke.modifiers == Modifiers::default()) {
             let operation = self.finish_search(cancel, cx);
@@ -624,7 +622,7 @@ impl Vim {
     fn keystroke(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
-        let escape = stroke.key == "escape" || (modifiers.control && stroke.key == "[");
+        let escape = is_escape(stroke);
 
         if self.mode != Mode::Insert || escape {
             let mut input = window
@@ -638,18 +636,12 @@ impl Vim {
 
             // Application bindings take precedence even when remapped to a
             // plain key or a chord. Native editor edits remain modal.
-            if bindings.first().is_some_and(|binding| {
-                let action = binding.action().name();
-                !action.starts_with("input::") || matches!(action, "input::Copy" | "input::Search")
-            }) || (pending
-                && keymap
-                    .possible_next_bindings_for_input(&input, &event.context_stack)
-                    .iter()
-                    .any(|binding| {
-                        let action = binding.action().name();
-                        !action.starts_with("input::")
-                            || matches!(action, "input::Copy" | "input::Search")
-                    }))
+            if bindings.first().is_some_and(is_app_binding)
+                || (pending
+                    && keymap
+                        .possible_next_bindings_for_input(&input, &event.context_stack)
+                        .iter()
+                        .any(is_app_binding))
             {
                 self.reset_pending();
                 return;
@@ -807,14 +799,7 @@ impl Vim {
         if let Some((operator, _)) = operator
             && key == operator.to_string()
         {
-            let row = (text.offset_to_point(cursor).row + count - 1).min(text.lines_len() - 1);
-            self.operate(
-                operator,
-                lines(&text, cursor, text.line_start_offset(row)),
-                true,
-                window,
-                cx,
-            );
+            self.operate(operator, line_span(&text, cursor, count), true, window, cx);
             return;
         }
 
@@ -945,38 +930,22 @@ impl Vim {
             "d" | "c" | "y" => self.operator = Some((key.chars().next().unwrap(), count)),
             "x" | "s" => {
                 let end = motion(&text, cursor, "l", count, false).unwrap().offset;
-                self.operate(
-                    if key == "s" { 'c' } else { 'd' },
-                    cursor..end,
-                    false,
-                    window,
-                    cx,
-                );
+                let op = if key == "s" { 'c' } else { 'd' };
+                self.operate(op, cursor..end, false, window, cx);
             }
             "X" => {
                 let start = motion(&text, cursor, "h", count, false).unwrap().offset;
                 self.operate('d', start..cursor, false, window, cx);
             }
             "D" | "C" => {
-                let row = (text.offset_to_point(cursor).row + count - 1).min(text.lines_len() - 1);
+                let row = row_after(&text, cursor, count);
                 let end = line(&text, text.line_start_offset(row)).end;
-                self.operate(
-                    if key == "C" { 'c' } else { 'd' },
-                    cursor..end,
-                    false,
-                    window,
-                    cx,
-                );
+                let op = if key == "C" { 'c' } else { 'd' };
+                self.operate(op, cursor..end, false, window, cx);
             }
             "Y" | "S" => {
-                let row = (text.offset_to_point(cursor).row + count - 1).min(text.lines_len() - 1);
-                self.operate(
-                    if key == "S" { 'c' } else { 'y' },
-                    lines(&text, cursor, text.line_start_offset(row)),
-                    true,
-                    window,
-                    cx,
-                );
+                let op = if key == "S" { 'c' } else { 'y' };
+                self.operate(op, line_span(&text, cursor, count), true, window, cx);
             }
             "p" | "P" => self.paste(key == "P", count, window, cx),
             "u" => {
@@ -1002,16 +971,8 @@ impl Vim {
                     .matcher
                     .matched_ranges();
 
-                if !matches.is_empty() {
-                    let index = if key == "n" {
-                        (matches.partition_point(|range| range.start <= cursor) + count - 1)
-                            % matches.len()
-                    } else {
-                        (matches.partition_point(|range| range.start < cursor) + matches.len()
-                            - count % matches.len())
-                            % matches.len()
-                    };
-                    let target = normal_cursor(&text, matches[index].start);
+                if let Some(found) = next_match(&matches, cursor, count, key == "n") {
+                    let target = normal_cursor(&text, found);
 
                     if let Some((operator, _)) = operator {
                         self.operate_search(operator, cursor, target, window, cx);
@@ -1035,14 +996,67 @@ impl Vim {
             } else {
                 ""
             };
-            self.insertion = Some(Insertion::new(
-                editor.text().clone(),
-                editor.cursor(),
+            self.insertion = Some(Insertion {
+                original: editor.text().clone(),
+                start: editor.cursor(),
                 count,
                 separator,
-            ));
+            });
         }
     }
+}
+
+fn is_escape(stroke: &Keystroke) -> bool {
+    stroke.key == "escape" || (stroke.modifiers.control && stroke.key == "[")
+}
+
+fn is_app_binding(binding: &KeyBinding) -> bool {
+    let action = binding.action().name();
+    !action.starts_with("input::") || matches!(action, "input::Copy" | "input::Search")
+}
+
+fn copy_register(text: &Rope, range: Range<usize>, linewise: bool, cx: &mut App) {
+    let mut copied = text.slice(range.clone()).to_string();
+
+    if linewise && !copied.ends_with('\n') {
+        copied.push_str(newline(text, range.start));
+    }
+
+    if !copied.is_empty() {
+        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
+            copied,
+            serde_json::json!({ "request_eagle_vim_linewise": linewise }),
+        ));
+    }
+}
+
+fn row_after(text: &Rope, cursor: usize, count: usize) -> usize {
+    (text.offset_to_point(cursor).row + count - 1).min(text.lines_len() - 1)
+}
+
+fn line_span(text: &Rope, cursor: usize, count: usize) -> Range<usize> {
+    let row = row_after(text, cursor, count);
+    lines(text, cursor, text.line_start_offset(row))
+}
+
+fn next_match(
+    matches: &[Range<usize>],
+    cursor: usize,
+    count: usize,
+    forward: bool,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+
+    let len = matches.len();
+    let index = if forward {
+        (matches.partition_point(|range| range.start <= cursor) + count - 1) % len
+    } else {
+        (matches.partition_point(|range| range.start < cursor) + len - count % len) % len
+    };
+
+    Some(matches[index].start)
 }
 
 fn without_newline(text: &str) -> &str {

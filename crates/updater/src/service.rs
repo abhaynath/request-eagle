@@ -42,14 +42,14 @@ pub enum UpdateStatus {
 }
 
 pub struct Updater {
-    pub(super) current_version: &'static str,
+    current_version: &'static str,
     /// The track the latest check looked at.
     track: UpdateTrack,
     /// Counts checks, so the answer to a superseded one is dropped.
     checks: u64,
-    pub(super) status: UpdateStatus,
+    status: UpdateStatus,
     #[cfg(target_os = "macos")]
-    pub(super) prepared_update: Option<install::PreparedUpdate>,
+    prepared_update: Option<install::PreparedUpdate>,
 }
 
 impl Updater {
@@ -275,16 +275,15 @@ async fn check_for_update(
             .body(AsyncBody::empty())
             .map_err(|error| format!("Could not check for updates: {error}"))?;
 
-            let releases: Option<Vec<Release>> =
-                get_json(http_client.send(request), "release list").await?;
-
-            match releases
+            let Some(url) = get_json::<Vec<Release>>(http_client.send(request), "release list")
+                .await?
                 .as_deref()
                 .and_then(|releases| newest_manifest_url(releases, manifest))
-            {
-                Some(url) => url.to_owned(),
-                None => return Ok(None),
-            }
+                .map(str::to_owned)
+            else {
+                return Ok(None);
+            };
+            url
         }
     };
 
@@ -325,6 +324,10 @@ async fn get_json<T: DeserializeOwned>(
         return Err("GitHub is limiting update checks from this network. Try again later.".into());
     }
 
+    if !status.is_success() {
+        return Err(github_error(&mut response, name).await);
+    }
+
     let mut body = Vec::new();
     response
         .body_mut()
@@ -332,19 +335,24 @@ async fn get_json<T: DeserializeOwned>(
         .await
         .map_err(|error| format!("Could not read the {name}: {error}"))?;
 
-    if !status.is_success() {
-        let detail = String::from_utf8_lossy(&body).trim().to_string();
-
-        return Err(if detail.is_empty() {
-            format!("GitHub returned {status} for the {name}.")
-        } else {
-            detail
-        });
-    }
-
     serde_json::from_slice(&body)
         .map(Some)
         .map_err(|error| format!("The {name} is invalid: {error}"))
+}
+
+pub(super) async fn github_error(response: &mut Response<AsyncBody>, name: &str) -> String {
+    let status = response.status();
+    let mut body = Vec::new();
+    if let Err(error) = response.body_mut().read_to_end(&mut body).await {
+        return format!("Could not read GitHub's error response: {error}");
+    }
+
+    let detail = String::from_utf8_lossy(&body).trim().to_string();
+    if detail.is_empty() {
+        format!("GitHub returned {status} for the {name}.")
+    } else {
+        detail
+    }
 }
 
 #[cfg(test)]

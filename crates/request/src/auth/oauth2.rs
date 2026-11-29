@@ -21,11 +21,11 @@ use url::{Host, Url};
 
 use super::credentials::basic;
 use super::crypto::{random_token, sha256};
-use super::{OAuth2Auth, OAuth2ClientAuthentication, OAuth2Grant};
+use super::{Auth, OAuth2Auth, OAuth2ClientAuthentication, OAuth2Grant};
 use crate::{
     Body, ExecutionError, Field, HttpRequest, Method, RequestExecutor, RequestVariables,
     StatusCode,
-    executor::{send, with_timeout},
+    executor::{race_timeout, send, with_timeout},
 };
 
 /// How long to wait for the browser to return after signing in.
@@ -89,6 +89,7 @@ fn resolve_token_request(
 ) -> Result<OAuth2Auth, String> {
     let mut auth = auth.clone();
     auth.access_token.clear();
+    auth.header_prefix.clear();
     if auth.grant_type != OAuth2Grant::AuthorizationCode {
         auth.auth_url.clear();
         auth.callback_url.clear();
@@ -98,20 +99,13 @@ fn resolve_token_request(
         auth.password.clear();
     }
 
-    for text in [
-        &mut auth.auth_url,
-        &mut auth.token_url,
-        &mut auth.callback_url,
-        &mut auth.client_id,
-        &mut auth.client_secret,
-        &mut auth.scope,
-        &mut auth.username,
-        &mut auth.password,
-    ] {
-        *text = variables.resolve_text(text)?;
-    }
+    let mut wrapped = Auth::OAuth2(Box::new(auth));
+    wrapped.resolve_with(|text| variables.resolve_text(text))?;
+    let Auth::OAuth2(auth) = wrapped else {
+        unreachable!()
+    };
 
-    Ok(auth)
+    Ok(*auth)
 }
 
 fn authorization_code(
@@ -151,10 +145,11 @@ fn authorization_code(
     }
 
     let token = async move {
-        let code = smol::future::or(receive_code(&listeners, callback.path(), &state), async {
-            smol::Timer::after(SIGN_IN_TIMEOUT).await;
-            Err("Timed out waiting for the browser to return after signing in".to_owned())
-        })
+        let code = race_timeout(
+            SIGN_IN_TIMEOUT,
+            receive_code(&listeners, callback.path(), &state),
+            || Err("Timed out waiting for the browser to return after signing in".to_owned()),
+        )
         .await?;
         drop(listeners);
 
@@ -400,10 +395,11 @@ async fn read_target(stream: &mut TcpStream) -> Option<String> {
     let mut buffer = [0; 1024];
 
     while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-        let read = smol::future::or(async { stream.read(&mut buffer).await.ok() }, async {
-            smol::Timer::after(Duration::from_secs(10)).await;
-            None
-        })
+        let read = race_timeout(
+            Duration::from_secs(10),
+            async { stream.read(&mut buffer).await.ok() },
+            || None,
+        )
         .await?;
         if read == 0 || head.len() > 16 * 1024 {
             return None;

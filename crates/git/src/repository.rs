@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::command::{GitError, run};
-use crate::status::{Change, Interrupted, Status, parse};
+use crate::status::{Interrupted, Status, parse};
 
 /// Paths go to Git on its standard input, separated by NUL.
 const FROM_INPUT: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
@@ -41,27 +41,20 @@ impl Repository {
     /// Git settings.
     pub fn init(path: &Path) -> Result<Self, GitError> {
         fs::create_dir_all(path)?;
-        let chosen = run(
-            path,
-            &[
-                OsStr::new("config"),
-                OsStr::new("--get"),
-                OsStr::new("init.defaultBranch"),
-            ],
-            None,
-            TIMEOUT,
-            true,
-        )
-        .is_ok();
-        let mut args = vec![OsStr::new("init")];
-        if !chosen {
-            args.push(OsStr::new("--initial-branch=main"));
-        }
-        run(path, &args, None, TIMEOUT, true)?;
-
-        Ok(Self {
+        let repository = Self {
             root: real_path(path),
-        })
+        };
+        let chosen = repository
+            .git(["config", "--get", "init.defaultBranch"])
+            .is_ok();
+        let args: &[&str] = if chosen {
+            &["init"]
+        } else {
+            &["init", "--initial-branch=main"]
+        };
+        repository.git(args)?;
+
+        Ok(repository)
     }
 
     /// The folder of the working tree.
@@ -81,24 +74,22 @@ impl Repository {
     /// The branch, how it compares with its upstream, and the changes not
     /// committed in the folders and files of `scope`.
     pub fn status(&self, scope: &[PathBuf]) -> Result<Status, GitError> {
-        let mut args = vec![
-            OsStr::new("status"),
-            OsStr::new("--porcelain=v2"),
-            OsStr::new("--branch"),
-            OsStr::new("-z"),
-            // Each new file, rather than only the new folder that holds it.
-            OsStr::new("--untracked-files=all"),
-            OsStr::new("--"),
-        ];
         let paths = self.relative(scope);
-        args.extend(paths.iter().map(|path| path.as_os_str()));
+        let args = [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            // Each new file, rather than only the new folder that holds it.
+            "--untracked-files=all",
+            "--",
+        ]
+        .into_iter()
+        .map(OsStr::new)
+        .chain(paths.iter().map(|path| path.as_os_str()));
 
-        let mut status = parse(&self.git(&args, None, TIMEOUT)?, &self.root);
-        status.remotes = self
-            .git(&[OsStr::new("remote")], None, TIMEOUT)?
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        let mut status = parse(&self.git(args)?, &self.root);
+        status.remotes = self.git(["remote"])?.lines().map(str::to_owned).collect();
         status.interrupted = self.interrupted()?;
         status.conflicted |= self.has_conflicts()?;
 
@@ -117,18 +108,18 @@ impl Repository {
         // New files must be known to Git before a commit can take them. A
         // staged deletion or rename is in neither the working tree nor what
         // is staged anymore, so adding it would fail.
-        let unstaged: Vec<_> = changes
-            .iter()
-            .filter(|change| change.unstaged)
-            .map(|change| Change {
-                original: None,
-                ..change.clone()
-            })
-            .collect();
+        let unstaged = self.pathspecs(
+            changes
+                .iter()
+                .filter(|change| change.unstaged)
+                .map(|change| change.path.as_path()),
+        );
         if !unstaged.is_empty() {
-            let mut add = vec![OsStr::new("add"), OsStr::new("--all")];
-            add.extend(FROM_INPUT.map(OsStr::new));
-            self.git(&add, Some(&self.pathspecs(&unstaged)), TIMEOUT)?;
+            self.git_with(
+                ["add", "--all"].into_iter().chain(FROM_INPUT),
+                Some(&unstaged),
+                TIMEOUT,
+            )?;
         }
 
         // Adding can leave nothing to commit, as for a file added and then
@@ -140,14 +131,19 @@ impl Repository {
 
         // Given paths, a commit takes only those and leaves what else is
         // staged for later.
-        let mut commit = vec![
-            OsStr::new("commit"),
-            OsStr::new("--message"),
-            OsStr::new(message),
-            OsStr::new("--only"),
-        ];
-        commit.extend(FROM_INPUT.map(OsStr::new));
-        self.git(&commit, Some(&self.pathspecs(&changes)), LONG_TIMEOUT)?;
+        let paths = self.pathspecs(
+            changes
+                .iter()
+                .flat_map(|change| std::iter::once(&change.path).chain(&change.original))
+                .map(PathBuf::as_path),
+        );
+        self.git_with(
+            ["commit", "--message", message, "--only"]
+                .into_iter()
+                .chain(FROM_INPUT),
+            Some(&paths),
+            LONG_TIMEOUT,
+        )?;
 
         Ok(true)
     }
@@ -160,23 +156,14 @@ impl Repository {
             return Err(GitError::NoUpstream);
         }
 
-        let mut args = vec![OsStr::new("pull"), OsStr::new("--autostash")];
-        let chosen = self
-            .git(
-                &[
-                    OsStr::new("config"),
-                    OsStr::new("--get"),
-                    OsStr::new("pull.rebase"),
-                ],
-                None,
-                TIMEOUT,
-            )
-            .is_ok();
-        if !chosen {
-            args.push(OsStr::new("--rebase"));
-        }
+        let chosen = self.git(["config", "--get", "pull.rebase"]).is_ok();
+        let args: &[&str] = if chosen {
+            &["pull", "--autostash"]
+        } else {
+            &["pull", "--autostash", "--rebase"]
+        };
 
-        match self.git(&args, None, LONG_TIMEOUT) {
+        match self.git_with(args, None, LONG_TIMEOUT) {
             // Putting local changes back can conflict too, and Git still
             // reports success then.
             Ok(_) if self.has_conflicts()? => Err(GitError::Conflicts),
@@ -191,25 +178,18 @@ impl Repository {
     /// remote named `origin`, or the only other, and tracks it from then on.
     pub fn push(&self) -> Result<(), GitError> {
         if self.upstream()?.is_some() {
-            return self
-                .git(&[OsStr::new("push")], None, LONG_TIMEOUT)
-                .map(drop);
+            return self.git_with(["push"], None, LONG_TIMEOUT).map(drop);
         }
 
-        let remotes = self.git(&[OsStr::new("remote")], None, TIMEOUT)?;
+        let remotes = self.git(["remote"])?;
         let remote = remotes
             .lines()
             .find(|remote| *remote == "origin")
             .or_else(|| remotes.lines().next())
             .ok_or(GitError::NoRemote)?;
 
-        self.git(
-            &[
-                OsStr::new("push"),
-                OsStr::new("--set-upstream"),
-                OsStr::new(remote),
-                OsStr::new("HEAD"),
-            ],
+        self.git_with(
+            ["push", "--set-upstream", remote, "HEAD"],
             None,
             LONG_TIMEOUT,
         )
@@ -219,52 +199,24 @@ impl Repository {
     /// Learns about the upstream's new commits without taking them. It runs
     /// unasked, so nothing asks for a password meanwhile.
     pub fn fetch(&self) -> Result<(), GitError> {
-        run(
-            &self.root,
-            &[OsStr::new("fetch"), OsStr::new("--quiet")],
-            None,
-            TIMEOUT,
-            false,
-        )
-        .map(drop)
+        run(&self.root, ["fetch", "--quiet"], None, TIMEOUT, false).map(drop)
     }
 
     pub fn add_remote(&self, name: &str, url: &str) -> Result<(), GitError> {
-        self.git(
-            &[
-                OsStr::new("remote"),
-                OsStr::new("add"),
-                OsStr::new(name),
-                OsStr::new(url),
-            ],
-            None,
-            TIMEOUT,
-        )
-        .map(drop)
+        self.git(["remote", "add", name, url]).map(drop)
     }
 
     pub fn remove_remote(&self, name: &str) -> Result<(), GitError> {
-        self.git(
-            &[OsStr::new("remote"), OsStr::new("remove"), OsStr::new(name)],
-            None,
-            TIMEOUT,
-        )
-        .map(drop)
+        self.git(["remote", "remove", name]).map(drop)
     }
 
     fn upstream(&self) -> Result<Option<String>, GitError> {
-        let upstream = self.git(
-            &[
-                OsStr::new("rev-parse"),
-                OsStr::new("--abbrev-ref"),
-                OsStr::new("--symbolic-full-name"),
-                OsStr::new("@{upstream}"),
-            ],
-            None,
-            TIMEOUT,
-        );
-
-        match upstream {
+        match self.git([
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ]) {
             Ok(upstream) => Ok(Some(upstream.trim().to_owned())),
             Err(GitError::Failed(_)) => Ok(None),
             Err(error) => Err(error),
@@ -273,34 +225,23 @@ impl Repository {
 
     /// Whether files are left with conflicting changes in them.
     fn has_conflicts(&self) -> Result<bool, GitError> {
-        let conflicted = self.git(
-            &[
-                OsStr::new("diff"),
-                OsStr::new("--name-only"),
-                OsStr::new("--diff-filter=U"),
-            ],
-            None,
-            TIMEOUT,
-        )?;
-
-        Ok(!conflicted.trim().is_empty())
+        Ok(!self
+            .git(["diff", "--name-only", "--diff-filter=U"])?
+            .trim()
+            .is_empty())
     }
 
     /// A merge or rebase that stopped and waits to be finished.
     fn interrupted(&self) -> Result<Option<Interrupted>, GitError> {
-        let paths = self.git(
-            &[
-                OsStr::new("rev-parse"),
-                OsStr::new("--git-path"),
-                OsStr::new("MERGE_HEAD"),
-                OsStr::new("--git-path"),
-                OsStr::new("rebase-merge"),
-                OsStr::new("--git-path"),
-                OsStr::new("rebase-apply"),
-            ],
-            None,
-            TIMEOUT,
-        )?;
+        let paths = self.git([
+            "rev-parse",
+            "--git-path",
+            "MERGE_HEAD",
+            "--git-path",
+            "rebase-merge",
+            "--git-path",
+            "rebase-apply",
+        ])?;
         let exists: Vec<bool> = paths
             .lines()
             .map(|path| self.root.join(path).exists())
@@ -334,23 +275,25 @@ impl Repository {
 
     /// The changed paths, and those renamed files had, for Git's standard
     /// input, as there can be more than a command line holds.
-    fn pathspecs(&self, changes: &[Change]) -> Vec<u8> {
-        let mut paths = Vec::new();
-        for change in changes {
-            for path in std::iter::once(&change.path).chain(&change.original) {
-                if let Ok(path) = path.strip_prefix(&self.root) {
-                    paths.extend_from_slice(path.as_os_str().as_encoded_bytes());
-                    paths.push(0);
-                }
+    fn pathspecs<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> Vec<u8> {
+        let mut input = Vec::new();
+        for path in paths {
+            if let Ok(path) = path.strip_prefix(&self.root) {
+                input.extend_from_slice(path.as_os_str().as_encoded_bytes());
+                input.push(0);
             }
         }
 
-        paths
+        input
     }
 
-    fn git(
+    fn git(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<String, GitError> {
+        self.git_with(args, None, TIMEOUT)
+    }
+
+    fn git_with(
         &self,
-        args: &[&OsStr],
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         input: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<String, GitError> {

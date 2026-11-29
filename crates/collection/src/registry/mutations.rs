@@ -10,9 +10,16 @@ use thiserror::Error;
 use crate::collection::{is_reserved, load_file, save_file};
 use crate::{
     Collection, CollectionLoadError, CollectionRegistry, CollectionSaveError, Entry, FileEntry,
-    SharedSettings,
+    SharedSettings, order,
 };
 use request::Request;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovePlacement {
+    Before,
+    After,
+    Inside,
+}
 
 impl CollectionRegistry {
     /// Saves a request without replacing its identity or externally edited
@@ -45,12 +52,7 @@ impl CollectionRegistry {
         path: &Path,
         expected_id: &str,
     ) -> Result<(), CollectionEditError> {
-        let file = self.file_mut(path, expected_id)?;
-        let latest = load_file(path)?;
-        if latest.id != expected_id {
-            return Err(CollectionEditError::RequestReplaced);
-        }
-
+        let (file, latest) = self.latest_file(path, expected_id)?;
         take_latest(file, latest);
 
         Ok(())
@@ -63,17 +65,8 @@ impl CollectionRegistry {
         expected_id: &str,
         name: &str,
     ) -> Result<(), CollectionEditError> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().any(char::is_control) {
-            return Err(CollectionEditError::InvalidName);
-        }
-
-        let file = self.file_mut(path, expected_id)?;
-        let latest = load_file(path)?;
-        if latest.id != expected_id {
-            return Err(CollectionEditError::RequestReplaced);
-        }
-
+        let name = validate_item_name(name)?;
+        let (file, latest) = self.latest_file(path, expected_id)?;
         rename_file(file, latest, name)
     }
 
@@ -87,11 +80,7 @@ impl CollectionRegistry {
         request: Request,
         overwrite: bool,
     ) -> Result<(), CollectionEditError> {
-        let file = self.file_mut(path, expected_id)?;
-        let mut updated = load_file(path)?;
-        if updated.id != expected_id {
-            return Err(CollectionEditError::RequestReplaced);
-        }
+        let (file, mut updated) = self.latest_file(path, expected_id)?;
         if !overwrite && request_changed(file, &updated) {
             return Err(CollectionEditError::ChangedOnDisk);
         }
@@ -104,12 +93,13 @@ impl CollectionRegistry {
         Ok(())
     }
 
-    /// The request at `path`, as long as it is still the expected one.
-    fn file_mut(
+    /// The request at `path` and the latest content read from its file, as long
+    /// as both still belong to `expected_id`.
+    fn latest_file(
         &mut self,
         path: &Path,
         expected_id: &str,
-    ) -> Result<&mut FileEntry, CollectionEditError> {
+    ) -> Result<(&mut FileEntry, FileEntry), CollectionEditError> {
         let file = self
             .collections
             .iter_mut()
@@ -125,7 +115,12 @@ impl CollectionRegistry {
             return Err(CollectionEditError::RequestReplaced);
         }
 
-        Ok(file)
+        let latest = load_file(path)?;
+        if latest.id != expected_id {
+            return Err(CollectionEditError::RequestReplaced);
+        }
+
+        Ok((file, latest))
     }
 
     /// Saves the collection's variables to `environment.toml` and its scripts
@@ -138,8 +133,7 @@ impl CollectionRegistry {
         variables: HashMap<String, String>,
         shared: SharedSettings,
     ) -> Result<(), CollectionEditError> {
-        self.collection_mut(path)?
-            .save_settings(variables, shared, false)
+        self.save_collection(path, variables, shared, false)
     }
 
     /// Fails when `update_collection` would, because a file it writes
@@ -167,8 +161,18 @@ impl CollectionRegistry {
         variables: HashMap<String, String>,
         shared: SharedSettings,
     ) -> Result<(), CollectionEditError> {
+        self.save_collection(path, variables, shared, true)
+    }
+
+    pub(crate) fn save_collection(
+        &mut self,
+        path: &Path,
+        variables: HashMap<String, String>,
+        shared: SharedSettings,
+        overwrite: bool,
+    ) -> Result<(), CollectionEditError> {
         self.collection_mut(path)?
-            .save_settings(variables, shared, true)
+            .save_settings(variables, shared, overwrite)
     }
 
     /// Reads a collection's variables, scripts and authorization again,
@@ -186,10 +190,7 @@ impl CollectionRegistry {
 
     /// Request names live in TOML; collection and folder names live on disk.
     pub fn rename(&mut self, path: &Path, name: &str) -> Result<PathBuf, CollectionEditError> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().any(char::is_control) {
-            return Err(CollectionEditError::InvalidName);
-        }
+        let name = validate_item_name(name)?;
 
         if let Some(index) = self
             .collections
@@ -205,7 +206,7 @@ impl CollectionRegistry {
                 })
             {
                 // Put the folder back where the list of links says it is.
-                crate::order::rename_directory(&destination, path)?;
+                order::rename_directory(&destination, path)?;
                 return Err(error.into());
             }
 
@@ -244,6 +245,80 @@ impl CollectionRegistry {
         Err(CollectionEditError::NotFound)
     }
 
+    pub fn move_entry(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        placement: MovePlacement,
+    ) -> Result<PathBuf, CollectionEditError> {
+        if source == target {
+            return Err(CollectionEditError::InvalidMove);
+        }
+        let reserved = self.reserved_paths();
+        let source_parent = source.parent().ok_or(CollectionEditError::NotFound)?;
+        let source_index = self
+            .entries_mut(source_parent)
+            .ok_or(CollectionEditError::NotFound)?
+            .iter()
+            .position(|entry| entry.path() == source)
+            .ok_or(CollectionEditError::NotFound)?;
+        let parent = if placement == MovePlacement::Inside {
+            target
+        } else {
+            target.parent().ok_or(CollectionEditError::NotFound)?
+        };
+        if parent.starts_with(source) {
+            return Err(CollectionEditError::InvalidMove);
+        }
+
+        let entries = self
+            .entries_mut(parent)
+            .ok_or(CollectionEditError::NotFound)?;
+        let mut paths: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.path() != source)
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
+        let index = match placement {
+            MovePlacement::Inside => paths.len(),
+            MovePlacement::Before | MovePlacement::After => {
+                paths
+                    .iter()
+                    .position(|path| path == target)
+                    .ok_or(CollectionEditError::NotFound)?
+                    + usize::from(placement == MovePlacement::After)
+            }
+        };
+        let destination = parent.join(source.file_name().ok_or(CollectionEditError::NotFound)?);
+        if is_reserved(&reserved, &destination) {
+            return Err(CollectionEditError::ReservedName);
+        }
+        if destination != source {
+            match fs::symlink_metadata(&destination) {
+                Ok(_) => return Err(CollectionEditError::AlreadyExists),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        fs::symlink_metadata(source)?;
+        paths.insert(index, destination.clone());
+        order::with_saved_order(parent, &paths, || {
+            if destination != source {
+                fs::rename(source, &destination)?;
+            }
+            Ok(())
+        })?;
+
+        let mut entry = self
+            .entries_mut(source_parent)
+            .unwrap()
+            .remove(source_index);
+        rebase_entries(std::slice::from_mut(&mut entry), source, &destination);
+        self.entries_mut(parent).unwrap().insert(index, entry);
+
+        Ok(destination)
+    }
+
     /// Deletes a collection, folder or request with everything in it. A
     /// linked collection's folder is never deleted; it is unlinked instead.
     pub fn delete(&mut self, path: &Path) -> Result<(), CollectionEditError> {
@@ -258,20 +333,19 @@ impl CollectionRegistry {
         {
             fs::remove_dir_all(path)?;
             self.collections.remove(index);
-            self.skipped
-                .retain(|skipped| !skipped.path.starts_with(path));
-            return Ok(());
+        } else if !self
+            .collections
+            .iter_mut()
+            .try_fold(false, |found, collection| {
+                Ok::<_, io::Error>(found || delete_entry(&mut collection.entries, path)?)
+            })?
+        {
+            return Err(CollectionEditError::NotFound);
         }
 
-        for collection in &mut self.collections {
-            if delete_entry(&mut collection.entries, path)? {
-                self.skipped
-                    .retain(|skipped| !skipped.path.starts_with(path));
-                return Ok(());
-            }
-        }
-
-        Err(CollectionEditError::NotFound)
+        self.skipped
+            .retain(|skipped| !skipped.path.starts_with(path));
+        Ok(())
     }
 }
 
@@ -349,18 +423,23 @@ fn rename_directory(path: &Path, name: &str) -> Result<PathBuf, CollectionEditEr
         Err(error) => return Err(error.into()),
     }
 
-    crate::order::rename_directory(path, &destination)?;
+    order::rename_directory(path, &destination)?;
     Ok(destination)
+}
+
+pub(super) fn validate_item_name(name: &str) -> Result<&str, CollectionEditError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(CollectionEditError::InvalidName);
+    }
+
+    Ok(name)
 }
 
 /// Checks a trimmed collection or folder name before it becomes a directory.
 pub(super) fn check_directory_name(name: &str) -> Result<(), CollectionEditError> {
-    if name.is_empty()
-        || name.chars().any(char::is_control)
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', ':'])
-    {
+    let name = validate_item_name(name)?;
+    if name == "." || name == ".." || name.contains(['/', '\\', ':']) {
         return Err(CollectionEditError::InvalidName);
     }
     // Loading leaves hidden folders out.
@@ -374,9 +453,8 @@ pub(super) fn check_directory_name(name: &str) -> Result<(), CollectionEditError
 pub(super) fn find_entry<'a>(entries: &'a mut [Entry], path: &Path) -> Option<&'a mut Entry> {
     for entry in entries {
         match entry {
-            Entry::File(file) if file.path == path => return Some(entry),
-            Entry::Directory(folder) if folder.path == path => return Some(entry),
-            Entry::Directory(folder) => {
+            entry if entry.path() == path => return Some(entry),
+            Entry::Directory(folder) if path.starts_with(&folder.path) => {
                 if let Some(entry) = find_entry(&mut folder.entries, path) {
                     return Some(entry);
                 }
@@ -409,7 +487,7 @@ fn delete_entry(entries: &mut Vec<Entry>, path: &Path) -> Result<bool, io::Error
     Ok(false)
 }
 
-pub(super) fn rebase_entries(entries: &mut [Entry], old: &Path, new: &Path) {
+fn rebase_entries(entries: &mut [Entry], old: &Path, new: &Path) {
     for entry in entries {
         match entry {
             Entry::File(file) => rebase_path(&mut file.path, old, new),
@@ -423,11 +501,7 @@ pub(super) fn rebase_entries(entries: &mut [Entry], old: &Path, new: &Path) {
 
 fn rebase_path(path: &mut PathBuf, old: &Path, new: &Path) {
     if let Ok(relative) = path.strip_prefix(old) {
-        *path = if relative.as_os_str().is_empty() {
-            new.to_path_buf()
-        } else {
-            new.join(relative)
-        };
+        *path = crate::location::join_relative(new, relative);
     }
 }
 

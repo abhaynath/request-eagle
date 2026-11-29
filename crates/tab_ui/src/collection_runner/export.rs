@@ -1,10 +1,9 @@
-use std::path::PathBuf;
-
 use gpui_kit::*;
 use serde_json::{Value, json};
 
 use super::run::Outcome;
 use super::runner::{CollectionRunner, Run};
+use crate::ui;
 
 /// A run's results as JSON: its summary, then each request it sent with its
 /// outcome and tests.
@@ -28,7 +27,7 @@ fn report(name: &str, run: &Run) -> Value {
                 "name": request.name,
                 "folders": request.folders,
                 "method": result.method.as_str(),
-                "url": result.url.as_deref().unwrap_or(&request.request.path),
+                "url": result.url(request),
                 "status": status,
                 "time": time,
                 "skipped": skipped,
@@ -54,13 +53,6 @@ fn report(name: &str, run: &Run) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    let (passed, failed) = run.results.iter().flat_map(|result| result.tests()).fold(
-        (0, 0),
-        |(passed, failed), test| match test.error {
-            None => (passed + 1, failed),
-            Some(_) => (passed, failed + 1),
-        },
-    );
 
     json!({
         "name": name,
@@ -69,8 +61,8 @@ fn report(name: &str, run: &Run) -> Value {
         "startedAt": run.started_at.to_rfc3339(),
         "iterations": run.iterations,
         "duration": run.duration().as_millis(),
-        "totalPass": passed,
-        "totalFail": failed,
+        "totalPass": run.totals.passed,
+        "totalFail": run.totals.failed,
         "results": results,
     })
 }
@@ -83,34 +75,17 @@ impl CollectionRunner {
         };
 
         let report = report(&self.name, run);
-        let directory = std::env::home_dir()
-            .map(|home| home.join("Downloads"))
-            .filter(|downloads| downloads.is_dir())
-            .or_else(std::env::home_dir)
-            .unwrap_or_default();
-        let file_name = format!("{} run.json", self.name);
-        let path = cx.prompt_for_new_path(&directory, Some(&file_name));
-
-        cx.spawn_in(window, async move |this, cx| {
-            let saved: Result<PathBuf, SharedString> = match path.await {
-                Ok(Ok(Some(path))) => cx
-                    .background_spawn(async move {
-                        let json = serde_json::to_vec_pretty(&report)?;
-                        std::fs::write(&path, json)?;
-                        Ok::<_, std::io::Error>(path)
-                    })
-                    .await
-                    .map_err(|error| format!("Could not export the results: {error}").into()),
-                Ok(Err(error)) => Err(format!("Could not open the save dialog: {error}").into()),
-                // The dialog was cancelled.
-                _ => return,
-            };
-
-            let _ = this.update(cx, |this, cx| {
+        ui::save_file(
+            &format!("{} run.json", self.name),
+            "Could not export the results",
+            window,
+            cx,
+            move || serde_json::to_vec_pretty(&report).map_err(Into::into),
+            |this, saved, cx| {
                 this.exported = Some(saved);
                 cx.notify();
-            });
-        })
+            },
+        )
         .detach();
     }
 }

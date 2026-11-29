@@ -3,10 +3,7 @@ use std::{collections::VecDeque, fmt::Write as _};
 use aho_corasick::AhoCorasick;
 use gpui_kit::component::{
     button::*,
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     input::{EditorState, Input, InputEvent, InputState},
-    kbd::Kbd,
-    menu::{DropdownMenu, PopupMenuItem},
     resizable::{ResizableState, resizable_panel, v_resizable},
     scroll::Scrollbar,
     tooltip::Tooltip,
@@ -18,12 +15,11 @@ use request::{WebSocketEvent, WebSocketEventKind, WebSocketHandshake, WebSocketM
 use super::draft::{ConnectionState, WebSocketDraft};
 use crate::actions::SendRequest;
 use crate::response_view::{ResponseBodyEditor, VirtualBody, exceeds_editor_limit, hex_dump};
+use crate::ui;
 
 /// A stream can run for hours. Keep the newest messages within both limits.
 pub(super) const MAX_ENTRIES: usize = 50_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-
-const PREVIEW_CHARS: usize = 200;
 const ROW_HEIGHT: Rems = rems(2.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,15 +221,7 @@ impl MessageLog {
     }
 
     fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
-        let query = query.trim();
-        self.matcher = (!query.is_empty())
-            .then(|| {
-                AhoCorasick::builder()
-                    .ascii_case_insensitive(true)
-                    .build([query])
-                    .ok()
-            })
-            .flatten();
+        self.matcher = ui::case_insensitive_matcher(query);
         self.refresh_visible(cx);
     }
 
@@ -299,21 +287,23 @@ impl MessageLog {
             return;
         };
         let view: AnyView = match &entry.content {
-            Content::Text(text) => match pretty_json(text) {
-                Some(pretty) => {
-                    let editor = cx.new(|cx| {
-                        EditorState::new(window, cx)
-                            .language("json")
-                            .line_number(true)
-                            .soft_wrap(true)
-                            .searchable(true)
-                            .replaceable(false)
-                            .default_value(pretty)
-                    });
-                    cx.new(|_| ResponseBodyEditor(editor)).into()
+            Content::Text(text) => {
+                match ui::pretty_json(text).filter(|pretty| !exceeds_editor_limit(pretty)) {
+                    Some(pretty) => {
+                        let editor = cx.new(|cx| {
+                            EditorState::new(window, cx)
+                                .language("json")
+                                .line_number(true)
+                                .soft_wrap(true)
+                                .searchable(true)
+                                .replaceable(false)
+                                .default_value(pretty)
+                        });
+                        cx.new(|_| ResponseBodyEditor(editor)).into()
+                    }
+                    None => cx.new(|cx| VirtualBody::new(text.clone(), true, cx)).into(),
                 }
-                None => cx.new(|cx| VirtualBody::new(text.clone(), true, cx)).into(),
-            },
+            }
             Content::Binary(bytes) => cx
                 .new(|cx| VirtualBody::new(hex_dump(bytes).into(), false, cx))
                 .into(),
@@ -385,12 +375,14 @@ impl MessageLog {
 
         let (kind, content, size) = match event.kind {
             WebSocketEventKind::Sent(message) => {
-                let size = message_size(&message);
-                (EntryKind::Sent, message_content(message), Some(size))
+                let content = message_content(message);
+                let size = content.len();
+                (EntryKind::Sent, content, Some(size))
             }
             WebSocketEventKind::Received(message) => {
-                let size = message_size(&message);
-                (EntryKind::Received, message_content(message), Some(size))
+                let content = message_content(message);
+                let size = content.len();
+                (EntryKind::Received, content, Some(size))
             }
             WebSocketEventKind::Connected(handshake) => {
                 self.url = handshake.url.clone().into();
@@ -423,7 +415,7 @@ impl MessageLog {
                 let summary = details.lines().nth(1).unwrap_or_default();
                 format!("Disconnected from {} · {summary}", self.url).into()
             }
-            (_, Content::Text(text)) => preview(text),
+            (_, Content::Text(text)) => ui::preview(text).into(),
             (_, Content::Binary(_)) => "Binary message".into(),
         };
 
@@ -459,19 +451,16 @@ impl MessageLog {
             .min_h_8()
             .gap_2()
             .child(
-                h_flex()
-                    .debug_selector(|| "websocket-status".into())
-                    .flex_none()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded(cx.theme().radius_tokens().md)
-                    .bg(color.opacity(0.15))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color)
-                    .child(div().size_2().rounded(cx.theme().radius_full()).bg(color))
-                    .child(label),
+                ui::status_badge(
+                    h_flex()
+                        .gap_1()
+                        .child(div().size_2().rounded(cx.theme().radius_full()).bg(color))
+                        .child(label),
+                    color,
+                    cx,
+                )
+                .debug_selector(|| "websocket-status".into())
+                .flex_none(),
             )
             .when_some(endpoint, |row, endpoint| {
                 let tooltip = endpoint.clone();
@@ -549,29 +538,18 @@ impl MessageLog {
                         ),
                 )
             })
-            .child(
-                Button::new("websocket-filter")
-                    .debug_selector(|| "websocket-filter".into())
-                    .ghost()
-                    .small()
-                    .label(filter.label())
-                    .icon(IconName::ChevronDown)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for option in [Filter::All, Filter::Sent, Filter::Received] {
-                            let view = view.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(option.label())
-                                    .checked(option == filter)
-                                    .on_click(move |_, _, cx| {
-                                        let _ =
-                                            view.update(cx, |log, cx| log.set_filter(option, cx));
-                                    }),
-                            );
-                        }
-
-                        menu
-                    }),
-            )
+            .child(ui::choice_menu(
+                ui::dropdown_button("websocket-filter", filter.label())
+                    .debug_selector(|| "websocket-filter".into()),
+                Vec::from(
+                    [Filter::All, Filter::Sent, Filter::Received]
+                        .map(|option| (option, option.label().into())),
+                ),
+                Some(filter),
+                move |option, _, cx| {
+                    let _ = view.update(cx, |log, cx| log.set_filter(option, cx));
+                },
+            ))
             .child(
                 Button::new("clear-websocket-messages")
                     .debug_selector(|| "clear-websocket-messages".into())
@@ -590,6 +568,13 @@ impl MessageLog {
         // Where the arrow keys start: the selection, or else the newest row.
         let keyboard = keyboard_row == Some(row);
         let (icon, color) = kind_icon(entry.kind, cx);
+        let meta = |text: SharedString| {
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
 
         h_flex()
             .id(("websocket-message", id))
@@ -629,21 +614,9 @@ impl MessageLog {
                     .child(entry.preview.clone()),
             )
             .when_some(entry.size, |this, size| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(size_label(size)),
-                )
+                this.child(meta(ui::size_label(size).into()))
             })
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(entry.time.clone()),
-            )
+            .child(meta(entry.time.clone()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus, cx);
                 this.select(id, window, cx);
@@ -709,7 +682,7 @@ impl MessageLog {
                     )
                     .when_some(entry, |row, entry| {
                         row.child(entry.time.clone())
-                            .when_some(entry.size, |row, size| row.child(size_label(size)))
+                            .when_some(entry.size, |row, size| row.child(ui::size_label(size)))
                     })
                     .child(div().flex_1())
                     .child(
@@ -759,53 +732,41 @@ impl MessageLog {
     }
 
     fn empty_state(&self, window: &Window, cx: &App) -> AnyElement {
-        let media = EmptyMedia::new().with_variant(EmptyMediaVariant::Icon);
         let connection = self.connection(cx);
-        let header = if connection == ConnectionState::Connecting {
-            EmptyHeader::new()
-                .media(media.child(Icon::new(IconName::Loader).with_animation(
-                    "websocket-connecting",
-                    Animation::new(std::time::Duration::from_secs(1)).repeat(),
-                    |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-                )))
-                .title(EmptyTitle::new().child("Connecting…"))
+        let (media, title, description) = if connection == ConnectionState::Connecting {
+            (
+                ui::spinning_loader("websocket-connecting").into_any_element(),
+                "Connecting…",
+                None,
+            )
         } else if !self.entries.is_empty() {
-            EmptyHeader::new()
-                .media(media.child(Icon::new(IconName::Search)))
-                .title(EmptyTitle::new().child("No matching messages"))
+            (
+                Icon::new(IconName::Search).into_any_element(),
+                "No matching messages",
+                None,
+            )
         } else {
-            EmptyHeader::new()
-                .media(media.child(Icon::default().path("icons/arrow-up-down.svg")))
-                .title(
-                    EmptyTitle::new().child(if connection == ConnectionState::Connected {
-                        "Waiting for messages"
-                    } else {
-                        "Connect to send and receive messages"
-                    }),
-                )
-                .when_some(
-                    Kbd::binding_for_action(&SendRequest, Some("Workspace"), window)
-                        .filter(|_| connection == ConnectionState::Disconnected),
-                    |header, kbd| {
-                        header.description(
-                            EmptyDescription::new().child(
-                                h_flex()
-                                    .justify_center()
-                                    .gap_1()
-                                    .child("Press")
-                                    .child(kbd)
-                                    .child("to connect"),
-                            ),
-                        )
-                    },
-                )
+            let title = if connection == ConnectionState::Connected {
+                "Waiting for messages"
+            } else {
+                "Connect to send and receive messages"
+            };
+            let description = (connection == ConnectionState::Disconnected)
+                .then(|| ui::shortcut_description(&SendRequest, "to connect", window))
+                .flatten();
+
+            (
+                Icon::default()
+                    .path("icons/arrow-up-down.svg")
+                    .into_any_element(),
+                title,
+                description,
+            )
         };
 
-        div()
+        ui::empty_state(media, title, description)
             .debug_selector(|| "websocket-empty".into())
-            .flex()
             .size_full()
-            .child(Empty::new().header(header))
             .into_any_element()
     }
 }
@@ -853,13 +814,6 @@ fn kind_icon(kind: EntryKind, cx: &App) -> (IconName, Hsla) {
     }
 }
 
-fn message_size(message: &WebSocketMessage) -> usize {
-    match message {
-        WebSocketMessage::Text(text) => text.len(),
-        WebSocketMessage::Binary(bytes) => bytes.len(),
-    }
-}
-
 fn message_content(message: WebSocketMessage) -> Content {
     match message {
         WebSocketMessage::Text(text) => Content::Text(text.into()),
@@ -867,38 +821,6 @@ fn message_content(message: WebSocketMessage) -> Content {
     }
 }
 
-/// The start of the text on one line.
-fn preview(text: &str) -> SharedString {
-    let mut preview = String::new();
-
-    for (index, character) in text.trim().chars().enumerate() {
-        if index == PREVIEW_CHARS {
-            preview.push('…');
-            break;
-        }
-
-        preview.push(if character.is_whitespace() {
-            ' '
-        } else {
-            character
-        });
-    }
-
-    preview.into()
-}
-
-fn pretty_json(text: &str) -> Option<String> {
-    if exceeds_editor_limit(text) || !text.trim_start().starts_with(['{', '[']) {
-        return None;
-    }
-
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-        .filter(|pretty| !exceeds_editor_limit(pretty))
-}
-
-/// Offsets, hexadecimal bytes and printable ASCII, 16 bytes per line.
 fn handshake_details(handshake: &WebSocketHandshake) -> String {
     let mut details = format!("GET {}\n\nRequest headers\n", handshake.url);
 
@@ -921,12 +843,4 @@ fn handshake_details(handshake: &WebSocketHandshake) -> String {
     }
 
     details
-}
-
-fn size_label(bytes: usize) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} B"),
-        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.),
-        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
-    }
 }

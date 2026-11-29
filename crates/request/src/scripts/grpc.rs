@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{
     ScriptPhase, ScriptReport,
-    engine::{ScriptOutput, run},
+    engine::{ScriptContext, ScriptOutput, run},
     runtime::Cancellation,
     variables::Variables,
 };
@@ -86,38 +86,25 @@ impl CallScripts {
             return Ok(None);
         }
 
-        let input = self.input(request, "before_invoke");
+        let input = self.input(request, ScriptPhase::BeforeInvoke);
         let source = self.scripts.before_invoke.clone();
-        let (output, mut report) = self
+        let (output, report) = self
             .execute::<CallChanges>(ScriptPhase::BeforeInvoke, source, input)
             .await;
 
-        if let Some(message) = report.error.clone() {
+        let Some(ScriptOutput {
+            request: call,
+            variables: values,
+            skip_reason,
+            ..
+        }) = output
+        else {
+            let message = report.error.clone().expect("failed script error");
             return Err(GrpcFailure {
                 error: GrpcError::Script { message },
                 scripts: vec![report],
             });
-        }
-
-        let ScriptOutput {
-            request: call,
-            variables: values,
-            changes,
-            skip_reason,
-            ..
-        } = output.expect("successful script output");
-
-        if let Some(session) = &self.session
-            && let Err(message) = session.apply(&changes)
-        {
-            report.error = Some(message.into());
-            return Err(GrpcFailure {
-                error: GrpcError::Script {
-                    message: message.into(),
-                },
-                scripts: vec![report],
-            });
-        }
+        };
 
         if let Some(reason) = skip_reason {
             return Err(GrpcFailure {
@@ -187,7 +174,7 @@ impl CallScripts {
                     elapsed,
                 } => {
                     if after_response {
-                        let mut input = self.input(&request, "after_response");
+                        let mut input = self.input(&request, ScriptPhase::AfterResponse);
                         input["sent"] = sent.to_json();
                         input["response"] = json!({
                             "code": status.code,
@@ -214,7 +201,7 @@ impl CallScripts {
 
             if let Some(message) = message {
                 count += 1;
-                let mut input = self.input(&request, "on_message");
+                let mut input = self.input(&request, ScriptPhase::OnMessage);
                 input["received"] = message_json(&message);
                 let mut report = self.after_invoke(ScriptPhase::OnMessage, input).await;
                 report.message = Some(count);
@@ -233,18 +220,10 @@ impl CallScripts {
         } else {
             self.scripts.after_response.clone()
         };
-        let (output, mut report) = self.execute::<IgnoredAny>(phase, source, input).await;
+        let (output, report) = self.execute::<IgnoredAny>(phase, source, input).await;
 
-        if report.error.is_none()
-            && let Some(output) = output
-        {
-            if let Some(session) = &self.session
-                && let Err(message) = session.apply(&output.changes)
-            {
-                report.error = Some(message.into());
-            } else {
-                self.variables = output.variables;
-            }
+        if let Some(output) = output {
+            self.variables = output.variables;
         }
 
         report
@@ -258,14 +237,28 @@ impl CallScripts {
     ) -> (Option<ScriptOutput<R>>, ScriptReport) {
         let executor = self.executor.clone();
         let cancelled = self.cancellation.0.clone();
+        let session = self.session.clone();
 
-        smol::unblock(move || run(&source, phase, input, &mut None, None, cancelled, &executor))
-            .await
+        smol::unblock(move || {
+            run(
+                &source,
+                phase,
+                input,
+                &mut None,
+                None,
+                ScriptContext {
+                    executor: &executor,
+                    session: session.as_ref(),
+                    cancelled,
+                },
+            )
+        })
+        .await
     }
 
-    fn input(&self, request: &GrpcRequest, phase: &str) -> Value {
+    fn input(&self, request: &GrpcRequest, phase: ScriptPhase) -> Value {
         json!({
-            "phase": phase,
+            "phase": phase.as_str(),
             "url": request.url,
             "methodPath": request.method,
             "metadata": Field::enabled(&request.metadata).collect::<Vec<_>>(),

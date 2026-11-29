@@ -214,14 +214,7 @@ fn check_schema(
                         }
                     }
                 }
-                "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                    if let Some(children) = child.as_array() {
-                        for child in children {
-                            check_schema(child, root, active, remaining, depth - 1, budget)?;
-                        }
-                    }
-                }
-                "items" if child.is_array() => {
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if child.is_array() => {
                     for child in child.as_array().unwrap() {
                         check_schema(child, root, active, remaining, depth - 1, budget)?;
                     }
@@ -295,7 +288,7 @@ pub(super) fn validate(data: &str, schema: &str) -> Result<String, String> {
         .map_err(|error| {
             format!(
                 "Invalid JSON Schema: {}",
-                error.to_string().chars().take(2048).collect::<String>()
+                crate::scripts::engine::truncate(&error.to_string(), 2048)
             )
         })?;
 
@@ -307,7 +300,7 @@ pub(super) fn validate(data: &str, schema: &str) -> Result<String, String> {
             json!({
                 "instancePath": error.instance_path().as_str(),
                 "schemaPath": error.schema_path().as_str(),
-                "message": error.to_string().chars().take(1024).collect::<String>(),
+                "message": crate::scripts::engine::truncate(&error.to_string(), 1024),
             })
         })
         .collect::<Vec<_>>();

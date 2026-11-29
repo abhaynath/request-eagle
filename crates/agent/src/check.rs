@@ -1,7 +1,7 @@
 //! A check of an agent, as the settings show it: its version, whether it is
 //! ready to run, and the models it offers.
 
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use futures::{
     FutureExt as _, StreamExt as _,
@@ -53,15 +53,12 @@ pub fn check(
                 (launch, version)
             })
             .await;
-        let Some(launch) = launch else {
-            return Check {
-                version,
-                status: Status::NotInstalled,
-                models: Vec::new(),
-            };
+
+        let (status, models) = match launch {
+            Some(launch) => start(launch, cx).await,
+            None => (Status::NotInstalled, Vec::new()),
         };
 
-        let (status, models) = start(launch, cx).await;
         Check {
             version,
             status,
@@ -76,8 +73,7 @@ async fn start(launch: crate::Launch, cx: &mut AsyncApp) -> (Status, Vec<ModelPr
     futures::pin_mut!(timeout);
 
     loop {
-        let next = select(events.next(), &mut timeout).await;
-        let event = match next {
+        let event = match select(events.next(), &mut timeout).await {
             Either::Left((Some(event), _)) => event,
             Either::Left((None, _)) => {
                 return (Status::Failed("The agent stopped.".into()), Vec::new());
@@ -107,27 +103,13 @@ async fn start(launch: crate::Launch, cx: &mut AsyncApp) -> (Status, Vec<ModelPr
 /// What the agent's program says its version is.
 fn installed_version(agent: &Agent, path: &std::ffi::OsStr) -> Option<String> {
     let program = find_program(agent.program, path)?;
-    let mut child = std::process::Command::new(program)
-        .arg("--version")
-        .env("PATH", path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let output = shell_path::run_stdout(
+        std::process::Command::new(program)
+            .arg("--version")
+            .env("PATH", path),
+        VERSION_TIMEOUT,
+    )?;
 
-    let started = std::time::Instant::now();
-    while child.try_wait().ok()?.is_none() {
-        if started.elapsed() > VERSION_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    let mut output = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut output).ok()?;
     parse_version(&output)
 }
 

@@ -43,14 +43,9 @@ impl GlobalEnvironments {
         let mut names = Vec::new();
         for entry in entries {
             let path = entry?.path();
-
-            if path.extension().and_then(|extension| extension.to_str()) != Some(EXTENSION)
-                || !path.is_file()
-            {
-                continue;
-            }
-
-            if let Some(name) = path.file_stem().and_then(|name| name.to_str())
+            if path.extension().is_some_and(|ext| ext == EXTENSION)
+                && path.is_file()
+                && let Some(name) = path.file_stem().and_then(|name| name.to_str())
                 && valid_name(name)
             {
                 names.push(name.to_owned());
@@ -69,18 +64,14 @@ impl GlobalEnvironments {
 
         fs::create_dir_all(&self.directory)?;
 
-        for number in 1.. {
+        for number in 1usize.. {
             let name = if number == 1 {
                 base.to_owned()
             } else {
                 format!("{base} {number}")
             };
 
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(self.path(&name))
-            {
+            match fs::File::create_new(self.path(&name)) {
                 Ok(_) => return Ok(name),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
@@ -151,9 +142,8 @@ impl GlobalEnvironments {
 
     pub fn delete(&self, name: &str) -> Result<(), GlobalEnvironmentError> {
         match fs::remove_file(self.path(name)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
         }
     }
 }

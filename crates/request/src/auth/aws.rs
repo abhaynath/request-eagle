@@ -4,10 +4,10 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use percent_encoding::percent_decode_str;
-use ring::hmac::HMAC_SHA256;
+use url::Position;
 
 use super::credentials::{Credential, Outgoing};
-use super::crypto::{encode, hex, hmac, sha256};
+use super::crypto::{canonical_query, encode, hex, hmac_sha256, sha256};
 use super::{AuthLocation, AwsSignatureAuth};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -58,10 +58,7 @@ pub(super) fn sign(
     let s3 = service == "s3";
 
     let url = request.url;
-    let host = match url.port() {
-        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
-        None => url.host_str().unwrap_or_default().to_owned(),
-    };
+    let host = url[Position::BeforeHost..Position::AfterPort].to_owned();
     let mut query: Vec<(String, String)> = url
         .query_pairs()
         .map(|(name, value)| (name.into_owned(), value.into_owned()))
@@ -141,16 +138,7 @@ pub(super) fn sign(
         })
         .collect();
 
-    let mut query: Vec<(String, String)> = query
-        .iter()
-        .map(|(name, value)| (encode(name), encode(value)))
-        .collect();
-    query.sort();
-    let canonical_query = query
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_query = canonical_query(query);
 
     let canonical_request = format!(
         "{}\n{}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload}",
@@ -166,9 +154,9 @@ pub(super) fn sign(
         .into_iter()
         .fold(
             format!("AWS4{}", auth.secret_key.trim()).into_bytes(),
-            |key, part| hmac(HMAC_SHA256, &key, part.as_bytes()),
+            |key, part| hmac_sha256(&key, part.as_bytes()),
         );
-    let signature = hex(&hmac(HMAC_SHA256, &key, string_to_sign.as_bytes()));
+    let signature = hex(&hmac_sha256(&key, string_to_sign.as_bytes()));
 
     added.push(match auth.add_to {
         AuthLocation::Header => Credential::Header(

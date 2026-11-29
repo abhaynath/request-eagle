@@ -1,15 +1,12 @@
 use std::path::Path;
 
-use crate::{
-    variable_input::{VariableInput, VariableTarget, with_variables},
-    variables::VariableScope,
-};
+use super::controls::VariableField;
+use crate::{ui, variable_input::with_variables, variables::VariableScope};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     button::*,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu, PopupMenuItem},
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -19,10 +16,9 @@ struct FieldRow {
     enabled: bool,
     /// Whether the value is the path of a file to send.
     file: bool,
-    key: Entity<InputState>,
-    value: Entity<InputState>,
+    key: VariableField,
+    value: VariableField,
     description: Entity<InputState>,
-    completions: [Entity<VariableInput>; 2],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -118,7 +114,7 @@ impl RequestFields {
         for (row, part) in fields.rows.iter_mut().zip(parts) {
             row.file = part.file;
             if part.file {
-                row.value.update(cx, |value, cx| {
+                row.value.input.update(cx, |value, cx| {
                     value.set_placeholder("Choose a file", window, cx)
                 });
             }
@@ -134,8 +130,8 @@ impl RequestFields {
             .iter()
             .filter(|row| self.is_named(row, cx))
             .map(|row| Field {
-                key: row.key.read(cx).value().to_string(),
-                value: row.value.read(cx).value().to_string(),
+                key: row.key.input.read(cx).value().to_string(),
+                value: row.value.input.read(cx).value().to_string(),
                 enabled: row.enabled,
                 description: row.description.read(cx).value().to_string(),
             })
@@ -148,8 +144,8 @@ impl RequestFields {
             .iter()
             .filter(|row| self.is_sent(row, cx))
             .map(|row| FormPart {
-                name: row.key.read(cx).value().to_string(),
-                value: row.value.read(cx).value().to_string(),
+                name: row.key.input.read(cx).value().to_string(),
+                value: row.value.input.read(cx).value().to_string(),
                 file: row.file,
             })
             .collect()
@@ -164,10 +160,11 @@ impl RequestFields {
         cx: &mut Context<Self>,
     ) {
         for row in self.rows.iter().filter(|row| row.file) {
-            let value = row.value.read(cx).value();
+            let value = row.value.input.read(cx).value();
             if let Ok(relative) = Path::new(value.as_ref()).strip_prefix(collection) {
                 let relative = relative.to_string_lossy().into_owned();
                 row.value
+                    .input
                     .update(cx, |input, cx| input.set_value(relative, window, cx));
             }
         }
@@ -183,7 +180,7 @@ impl RequestFields {
         }
 
         row.file = file;
-        row.value.update(cx, |value, cx| {
+        row.value.input.update(cx, |value, cx| {
             value.set_placeholder(if file { "Choose a file" } else { "Value" }, window, cx);
             value.set_value("", window, cx);
         });
@@ -198,10 +195,10 @@ impl RequestFields {
     /// Whether a row has a name. With `keyless_rows`, any row with a key or a
     /// value has, as the URL's query keeps them.
     fn is_named(&self, row: &FieldRow, cx: &App) -> bool {
-        let key = row.key.read(cx).value();
+        let key = row.key.input.read(cx).value();
 
         if self.keyless_rows {
-            !key.is_empty() || !row.value.read(cx).value().is_empty()
+            !key.is_empty() || !row.value.input.read(cx).value().is_empty()
         } else {
             !key.trim().is_empty()
         }
@@ -262,7 +259,7 @@ impl RequestFields {
                 continue;
             };
 
-            for (input, text) in [(&row.key, key), (&row.value, value)] {
+            for (input, text) in [(&row.key.input, key), (&row.value.input, value)] {
                 if input.read(cx).value() != text.as_str() {
                     input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
                 }
@@ -285,45 +282,26 @@ impl RequestFields {
     }
 
     fn new_row(&mut self, field: &Field, window: &mut Window, cx: &mut Context<Self>) -> FieldRow {
-        let key = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Key")
-                .default_value(field.key.clone())
-        });
-        let value = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Value")
-                .default_value(field.value.clone())
-        });
+        let key = VariableField::new("Key", field.key.clone(), self.scope.clone(), window, cx);
+        let value =
+            VariableField::new("Value", field.value.clone(), self.scope.clone(), window, cx);
         let description = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Description")
                 .default_value(field.description.clone())
         });
-        let completions = [&key, &value].map(|input| {
-            cx.new(|cx| {
-                VariableInput::new(
-                    VariableTarget::Input(input.clone()),
-                    self.scope.clone(),
-                    window,
-                    cx,
-                )
-            })
-        });
         let mut subscriptions: Vec<_> = [&key, &value]
             .into_iter()
-            .map(|input| {
-                cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        if this.rows.last().is_some_and(|row| {
-                            !row.key.read(cx).value().is_empty()
-                                || !row.value.read(cx).value().is_empty()
-                        }) {
-                            this.append_row(&Field::new("", ""), window, cx);
-                        }
-
-                        this.emit_change(cx);
+            .map(|field| {
+                field.on_change_in(window, cx, |this, _, window, cx| {
+                    if this.rows.last().is_some_and(|row| {
+                        !row.key.input.read(cx).value().is_empty()
+                            || !row.value.input.read(cx).value().is_empty()
+                    }) {
+                        this.append_row(&Field::new("", ""), window, cx);
                     }
+
+                    this.emit_change(cx);
                 })
             })
             .collect();
@@ -341,7 +319,6 @@ impl RequestFields {
             key,
             value,
             description,
-            completions,
             _subscriptions: subscriptions,
         }
     }
@@ -357,36 +334,11 @@ impl Render for RequestFields {
         let id = self.id;
         let view = cx.entity().downgrade();
 
-        v_flex()
+        ui::kv_frame(cx)
             .id(id)
             .debug_selector(move || format!("{id}-table"))
             .track_focus(&self.focus)
-            .w_full()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius_tokens().lg)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .h_8()
-                    .bg(cx.theme().table_head)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(cx.theme().muted_foreground)
-                    .child(div().w_9().flex_none())
-                    .children(["Key", "Value", "Description"].map(|label| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .px_2()
-                            .when(label != "Description", |cell| cell.border_r_1())
-                            .border_color(cx.theme().border)
-                            .flex()
-                            .items_center()
-                            .child(label)
-                    })),
-            )
+            .child(ui::kv_header(true, &["Key", "Value", "Description"], cx))
             .children(
                 self.generated_headers
                     .iter()
@@ -419,11 +371,7 @@ impl Render for RequestFields {
                                     }
                                 },
                             ))
-                            .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
-                                if event.pressed_button == Some(MouseButton::Left) {
-                                    cx.notify();
-                                }
-                            }))
+                            .on_mouse_move(ui::repaint_on_drag(cx))
                             .child(
                                 div()
                                     .w_9()
@@ -492,18 +440,13 @@ impl Render for RequestFields {
                     }),
             )
             .children(self.rows.iter().enumerate().map(|(index, row)| {
-                let populated =
-                    !row.key.read(cx).value().is_empty() || !row.value.read(cx).value().is_empty();
+                let populated = !row.key.input.read(cx).value().is_empty()
+                    || !row.value.input.read(cx).value().is_empty();
                 let file = row.file;
                 let view = view.clone();
 
-                h_flex()
-                    .id(("request-field", row.key.entity_id()))
+                ui::kv_row(("request-field", row.key.input.entity_id()), cx)
                     .group("request-field-row")
-                    .h_8()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .hover(|row| row.bg(cx.theme().table_hover))
                     .child(div().w_9().flex_none().flex().justify_center().when(
                         populated,
                         |this| {
@@ -521,11 +464,16 @@ impl Render for RequestFields {
                     ))
                     .children(
                         [
-                            ("key", &row.key),
-                            ("value", &row.value),
-                            ("description", &row.description),
+                            ("key", &row.key.input, Some(&row.key.completion)),
+                            ("value", &row.value.input, Some(&row.value.completion)),
+                            ("description", &row.description, None),
                         ]
-                        .map(|(column, input)| {
+                        .map(|(column, input, completion)| {
+                            let field = Input::new(input)
+                                .small()
+                                .appearance(false)
+                                .aria_label(format!("{id} {column} {}", index + 1));
+
                             h_flex()
                                 .relative()
                                 .debug_selector(move || format!("{id}-{column}-{index}"))
@@ -541,62 +489,38 @@ impl Render for RequestFields {
                                         .when(column == "description" && populated, |input| {
                                             input.pr_7()
                                         })
-                                        .child({
-                                            let input = Input::new(input)
-                                                .small()
-                                                .appearance(false)
-                                                .aria_label(format!("{id} {column} {}", index + 1));
-                                            match column {
-                                                "key" => with_variables(&row.completions[0], input)
-                                                    .into_any_element(),
-                                                "value" => {
-                                                    with_variables(&row.completions[1], input)
-                                                        .into_any_element()
-                                                }
-                                                _ => input.into_any_element(),
+                                        .child(match completion {
+                                            Some(completion) => {
+                                                with_variables(completion, field).into_any_element()
                                             }
+                                            None => field.into_any_element(),
                                         }),
                                 )
                                 // Whether the part sends text or a file.
                                 .when(column == "key" && self.file_rows, |cell| {
                                     let view = view.clone();
-                                    cell.child(
-                                        Button::new("part-type")
-                                            .debug_selector(move || format!("{id}-type-{index}"))
-                                            .ghost()
-                                            .small()
-                                            .mr_1()
-                                            .label(if file { "File" } else { "Text" })
-                                            .icon(IconName::ChevronDown)
-                                            .accessibility_label(format!(
-                                                "{id} row {} sends {}",
-                                                index + 1,
-                                                if file { "a file" } else { "text" }
-                                            ))
-                                            .dropdown_menu(move |menu, _, _| {
-                                                [("Text", false), ("File", true)].into_iter().fold(
-                                                    menu,
-                                                    |menu, (label, option)| {
-                                                        let view = view.clone();
-                                                        menu.item(
-                                                            PopupMenuItem::new(label)
-                                                                .checked(option == file)
-                                                                .on_click(move |_, window, cx| {
-                                                                    let _ = view.update(
-                                                                        cx,
-                                                                        |view, cx| {
-                                                                            view.set_file(
-                                                                                index, option,
-                                                                                window, cx,
-                                                                            )
-                                                                        },
-                                                                    );
-                                                                }),
-                                                        )
-                                                    },
-                                                )
-                                            }),
+                                    let button = ui::dropdown_button(
+                                        "part-type",
+                                        if file { "File" } else { "Text" },
                                     )
+                                    .debug_selector(move || format!("{id}-type-{index}"))
+                                    .mr_1()
+                                    .accessibility_label(format!(
+                                        "{id} row {} sends {}",
+                                        index + 1,
+                                        if file { "a file" } else { "text" }
+                                    ));
+
+                                    cell.child(ui::choice_menu(
+                                        button,
+                                        vec![(false, "Text".into()), (true, "File".into())],
+                                        Some(file),
+                                        move |option, window, cx| {
+                                            let _ = view.update(cx, |view, cx| {
+                                                view.set_file(index, option, window, cx)
+                                            });
+                                        },
+                                    ))
                                 })
                                 .when(column == "value" && file, |cell| {
                                     let input = input.clone();
@@ -617,22 +541,15 @@ impl Render for RequestFields {
                                     )
                                 })
                                 .when(column == "description" && populated, |cell| {
-                                    cell.child(
-                                        h_flex().absolute().right_1().top_0().h_full().child(
-                                            Button::new("remove-row")
-                                                .debug_selector(move || {
-                                                    format!("{id}-remove-{index}")
-                                                })
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Close)
-                                                .accessibility_label("Remove row")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.rows.remove(index);
-                                                    this.emit_change(cx);
-                                                })),
-                                        ),
-                                    )
+                                    cell.child(ui::kv_remove_button(
+                                        "remove-row",
+                                        format!("{id}-remove-{index}"),
+                                        "Remove row",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.rows.remove(index);
+                                            this.emit_change(cx);
+                                        }),
+                                    ))
                                 })
                         }),
                     )

@@ -1,21 +1,17 @@
-use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use aho_corasick::AhoCorasick;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    button::*,
-    empty::{Empty, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu, PopupMenuItem},
     *,
 };
-use gpui_kit::{prelude::FluentBuilder as _, *};
+use gpui_kit::*;
 use request::ServerSentEvent;
 
 use super::VirtualBody;
-
-const PREVIEW_CHARS: usize = 200;
+use crate::timeline::{ExpandableTimeline, TimelineDetail, TimelineRow, detail_box, timeline_row};
+use crate::ui;
 
 /// Larger event data shows in a scrolling viewer that lays out only the
 /// visible lines, instead of as text in the row.
@@ -60,20 +56,15 @@ enum Detail {
 /// filter by event type.
 pub(crate) struct EventLog {
     pub(super) state: StreamState,
-    /// In arrival order.
-    entries: Vec<Entry>,
+    timeline: ExpandableTimeline<Entry, Detail>,
     /// Event types in the order they first arrived.
     types: Vec<SharedString>,
     /// How many entries are events, rather than the row that ends the stream.
     events: usize,
-    /// Indices of the entries that pass the filter and search, oldest first.
-    shown: Vec<usize>,
-    expanded: HashMap<usize, Detail>,
     /// The event type shown, or every type.
     filter: Option<SharedString>,
     matcher: Option<AhoCorasick>,
     search: Entity<InputState>,
-    list: ListState,
     _search_subscription: Subscription,
 }
 
@@ -82,31 +73,19 @@ impl EventLog {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search events"));
         let subscription = cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                let query = search.read(cx).value();
-                let query = query.trim();
-                this.matcher = (!query.is_empty())
-                    .then(|| {
-                        AhoCorasick::builder()
-                            .ascii_case_insensitive(true)
-                            .build([query])
-                            .ok()
-                    })
-                    .flatten();
+                this.matcher = ui::case_insensitive_matcher(&search.read(cx).value());
                 this.refresh_list(cx);
             }
         });
 
         Self {
             state: StreamState::Open,
-            entries: Vec::new(),
+            timeline: ExpandableTimeline::new(),
             types: Vec::new(),
             events: 0,
-            shown: Vec::new(),
-            expanded: HashMap::new(),
             filter: None,
             matcher: None,
             search,
-            list: ListState::new(0, ListAlignment::Top, px(0.)),
             _search_subscription: subscription,
         }
     }
@@ -132,7 +111,7 @@ impl EventLog {
                 time: time_label(event.time),
                 event: event_type,
                 id: event.id.into(),
-                preview: preview(&event.data),
+                preview: ui::preview(&event.data).into(),
                 data: event.data.into(),
             });
         }
@@ -174,64 +153,24 @@ impl EventLog {
     }
 
     fn add(&mut self, entry: Entry) {
-        let index = self.entries.len();
-        self.entries.push(entry);
-
-        if self.shows(index) {
-            self.shown.push(index);
-
-            // The newest row is first. Keep it in view unless the list was
-            // scrolled down to read earlier events.
-            let top = self.list.logical_scroll_top();
-            let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
-            self.list.splice(0..0, 1);
-
-            if at_top {
-                self.list.scroll_to(ListOffset::default());
-            }
-        }
-    }
-
-    fn shows(&self, index: usize) -> bool {
-        let entry = &self.entries[index];
-
-        // The row that ends the stream, or reports its error, always shows.
-        entry.kind != EntryKind::Event
-            || self
-                .filter
-                .as_ref()
-                .is_none_or(|filter| *filter == entry.event)
-                && self.matcher.as_ref().is_none_or(|matcher| {
-                    matcher.is_match(entry.event.as_ref()) || matcher.is_match(entry.data.as_ref())
-                })
+        let (filter, matcher) = (self.filter.as_ref(), self.matcher.as_ref());
+        self.timeline
+            .push(entry, |_, entry| shows_entry(entry, filter, matcher));
     }
 
     fn refresh_list(&mut self, cx: &mut Context<Self>) {
-        self.shown = (0..self.entries.len())
-            .filter(|index| self.shows(*index))
-            .collect();
-        self.list.reset(self.shown.len());
+        let (filter, matcher) = (self.filter.as_ref(), self.matcher.as_ref());
+        self.timeline
+            .refresh(|_, entry| shows_entry(entry, filter, matcher));
         cx.notify();
     }
 
-    fn set_filter(&mut self, filter: Option<SharedString>, cx: &mut Context<Self>) {
-        self.filter = filter;
-        self.refresh_list(cx);
-    }
-
-    /// The entry at a position of the list, which shows the newest first.
-    fn entry_at(&self, position: usize) -> Option<usize> {
-        self.shown
-            .len()
-            .checked_sub(position + 1)
-            .map(|index| self.shown[index])
-    }
-
     fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.expanded.remove(&index).is_none() {
-            let data = &self.entries[index].data;
-            let text: SharedString = pretty_json(data).map_or_else(|| data.clone(), Into::into);
-            let detail = if text.len() > INLINE_DETAIL_BYTES {
+        self.timeline.toggle_with(index, |entry| {
+            let text: SharedString =
+                ui::pretty_json(&entry.data).map_or_else(|| entry.data.clone(), Into::into);
+
+            if text.len() > INLINE_DETAIL_BYTES {
                 Detail::Viewer(cx.new(|cx| {
                     let mut viewer = VirtualBody::new(text, true, cx);
                     // Tab reaches the viewer, so the keyboard can scroll the rest.
@@ -240,15 +179,8 @@ impl EventLog {
                 }))
             } else {
                 Detail::Inline(text)
-            };
-            self.expanded.insert(index, detail);
-        }
-
-        // Measure the row again at its new height.
-        if let Ok(found) = self.shown.binary_search(&index) {
-            let position = self.shown.len() - 1 - found;
-            self.list.splice(position..position + 1, 1);
-        }
+            }
+        });
 
         cx.notify();
     }
@@ -256,7 +188,14 @@ impl EventLog {
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity().downgrade();
         let filter = self.filter.clone();
-        let types = self.types.clone();
+        let options = [None]
+            .into_iter()
+            .chain(self.types.iter().cloned().map(Some))
+            .map(|option| {
+                let label = option.clone().unwrap_or_else(|| "All events".into());
+                (option, label)
+            })
+            .collect();
         let events = self.events;
 
         h_flex()
@@ -275,38 +214,21 @@ impl EventLog {
                             .aria_label("Search events"),
                     ),
             )
-            .child(
-                Button::new("response-events-filter")
-                    .debug_selector(|| "response-events-filter".into())
-                    .ghost()
-                    .small()
-                    .label(
-                        filter
-                            .clone()
-                            .unwrap_or_else(|| SharedString::from("All events")),
-                    )
-                    .icon(IconName::ChevronDown)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        let options = [None].into_iter().chain(types.iter().cloned().map(Some));
-
-                        for option in options {
-                            let view = view.clone();
-                            let checked = option == filter;
-                            let label = option
-                                .clone()
-                                .unwrap_or_else(|| SharedString::from("All events"));
-
-                            menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                                move |_, _, cx| {
-                                    let option = option.clone();
-                                    let _ = view.update(cx, |log, cx| log.set_filter(option, cx));
-                                },
-                            ));
-                        }
-
-                        menu
-                    }),
-            )
+            .child(ui::choice_menu(
+                ui::dropdown_button(
+                    "response-events-filter",
+                    filter.clone().unwrap_or_else(|| "All events".into()),
+                )
+                .debug_selector(|| "response-events-filter".into()),
+                options,
+                Some(filter),
+                move |option, _, cx| {
+                    let _ = view.update(cx, |log, cx| {
+                        log.filter = option;
+                        log.refresh_list(cx);
+                    });
+                },
+            ))
             .child(div().flex_1())
             .child(
                 div()
@@ -323,19 +245,19 @@ impl EventLog {
     fn list(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
 
-        list(self.list.clone(), move |position, _, cx| {
+        list(self.timeline.list.clone(), move |position, _, cx| {
             // Rows are built as they scroll into view.
-            let Some(view) = view.upgrade() else {
+            let Some(entity) = view.upgrade() else {
                 return div().into_any_element();
             };
-            let log = view.read(cx);
-            let Some(index) = log.entry_at(position) else {
+            let log = entity.read(cx);
+            let Some(index) = log.timeline.entry_at(position) else {
                 return div().into_any_element();
             };
-            let entry = &log.entries[index];
-            let detail = log.expanded.get(&index).cloned();
+            let entry = &log.timeline.entries[index];
+            let detail = log.timeline.expanded.get(&index).cloned();
             let is_event = entry.kind == EntryKind::Event;
-            let (icon, color) = match entry.kind {
+            let (icon, icon_color) = match entry.kind {
                 EntryKind::Event => (Icon::new(IconName::ArrowDown), cx.theme().info),
                 EntryKind::Ended => (
                     Icon::new(IconName::CircleCheck),
@@ -346,161 +268,95 @@ impl EventLog {
                     cx.theme().danger,
                 ),
             };
-            let toggle = view.downgrade();
-
-            v_flex()
-                .id(("response-event", index))
-                .debug_selector(move || format!("response-event-{position}"))
-                .w_full()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    h_flex()
-                        .id(("response-event-summary", index))
-                        .h_9()
-                        .px_2()
-                        .gap_3()
+            let badge = is_event.then(|| {
+                div()
+                    .debug_selector(move || format!("response-event-type-{position}"))
+                    .flex_none()
+                    .max_w(rems(10.))
+                    .px_1()
+                    .rounded(cx.theme().radius_tokens().sm)
+                    .bg(cx.theme().muted)
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(entry.event.clone())
+                    .into_any_element()
+            });
+            let expanded = detail.is_some();
+            let detail = detail.map(|detail| {
+                let payload = match detail {
+                    Detail::Inline(text) => detail_box(
+                        ("response-event-detail", index),
+                        format!("response-event-detail-{position}"),
+                        text,
+                        cx,
+                    )
+                    .overflow_hidden(),
+                    Detail::Viewer(viewer) => div()
+                        .debug_selector(move || format!("response-event-detail-{position}"))
+                        .flex_1()
+                        .min_w_0()
+                        .h(rems(20.))
                         .rounded(cx.theme().radius_tokens().md)
-                        .border_1()
-                        .border_color(transparent_black())
-                        .when(is_event, |row| {
-                            // Enter or Space expands a focused row, as a click does.
-                            row.tab_index(0)
-                                .cursor_pointer()
-                                .hover(|row| row.bg(cx.theme().muted))
-                                .focus_visible(|row| row.border_color(cx.theme().ring))
-                                .on_click(move |_, _, cx| {
-                                    let _ = toggle.update(cx, |log, cx| log.toggle(index, cx));
-                                })
-                        })
-                        .child(icon.size_4().flex_none().text_color(color))
-                        .when(is_event, |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(move || {
-                                        format!("response-event-type-{position}")
-                                    })
-                                    .flex_none()
-                                    .max_w(rems(10.))
-                                    .px_1()
-                                    .rounded(cx.theme().radius_tokens().sm)
-                                    .bg(cx.theme().muted)
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(entry.event.clone()),
-                            )
-                        })
+                        .overflow_hidden()
+                        .child(viewer),
+                };
+                let body = if entry.id.is_empty() {
+                    payload.into_any_element()
+                } else {
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
                         .child(
                             div()
-                                .debug_selector(move || format!("response-event-data-{position}"))
-                                .flex_1()
-                                .min_w_0()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .when(is_event, |text| {
-                                    text.font_family(cx.theme().mono_font_family.clone())
-                                        .text_xs()
-                                })
-                                .when(entry.kind == EntryKind::Error, |text| {
-                                    text.text_color(cx.theme().danger)
-                                })
-                                .child(entry.preview.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
+                                .debug_selector(move || format!("response-event-id-{position}"))
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(entry.time.clone()),
+                                .cursor_text()
+                                .child(SelectableText::new(
+                                    ("response-event-id", index),
+                                    format!("ID: {}", entry.id),
+                                )),
                         )
-                        .child(div().flex_none().size_4().when(is_event, |slot| {
-                            slot.child(
-                                Icon::new(if detail.is_some() {
-                                    IconName::ChevronUp
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .size_4()
-                                .text_color(cx.theme().muted_foreground),
-                            )
-                        })),
-                )
-                .when_some(detail, |row, detail| {
-                    let copied = entry.data.clone();
+                        .child(h_flex().child(payload))
+                        .into_any_element()
+                };
 
-                    row.child(
-                        h_flex()
-                            .items_start()
-                            .px_2()
-                            .pb_2()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .when(!entry.id.is_empty(), |details| {
-                                        details.child(
-                                            div()
-                                                .debug_selector(move || {
-                                                    format!("response-event-id-{position}")
-                                                })
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .cursor_text()
-                                                .child(SelectableText::new(
-                                                    ("response-event-id", index),
-                                                    format!("ID: {}", entry.id),
-                                                )),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .debug_selector(move || {
-                                                format!("response-event-detail-{position}")
-                                            })
-                                            .rounded(cx.theme().radius_tokens().md)
-                                            .overflow_hidden()
-                                            .map(|container| match detail {
-                                                Detail::Inline(text) => container
-                                                    .p_2()
-                                                    .bg(cx.theme().muted)
-                                                    .font_family(
-                                                        cx.theme().mono_font_family.clone(),
-                                                    )
-                                                    .text_xs()
-                                                    .cursor_text()
-                                                    .child(
-                                                        SelectableText::new(
-                                                            ("response-event-detail", index),
-                                                            text,
-                                                        )
-                                                        .document_order(1),
-                                                    ),
-                                                Detail::Viewer(viewer) => {
-                                                    container.h(rems(20.)).child(viewer)
-                                                }
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                Button::new(("response-event-copy", index))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Copy)
-                                    .accessibility_label("Copy event data")
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copied.to_string(),
-                                        ));
-                                    }),
-                            ),
-                    )
-                })
-                .into_any_element()
+                TimelineDetail {
+                    body,
+                    copy_id: ("response-event-copy", index),
+                    copy_label: "Copy event data",
+                    copy_text: entry.data.clone(),
+                }
+            });
+            let toggle = view.clone();
+
+            timeline_row(
+                TimelineRow {
+                    index,
+                    position,
+                    row_prefix: "response-event",
+                    summary_id: "response-event-summary",
+                    summary_selector: format!("response-event-data-{position}"),
+                    icon,
+                    icon_color,
+                    badge,
+                    summary: entry.preview.clone(),
+                    mono: is_event,
+                    error: entry.kind == EntryKind::Error,
+                    time: entry.time.clone(),
+                    expandable: is_event,
+                    expanded,
+                },
+                move |_, _, cx| {
+                    let _ = toggle.update(cx, |log, cx| log.toggle(index, cx));
+                },
+                detail,
+                cx,
+            )
         })
         .flex_1()
         .min_h_0()
@@ -508,27 +364,20 @@ impl EventLog {
     }
 
     fn empty_state(&self) -> AnyElement {
-        let media = EmptyMedia::new().with_variant(EmptyMediaVariant::Icon);
-        let header = if self.is_open() && self.entries.is_empty() {
-            EmptyHeader::new()
-                .media(media.child(Icon::new(IconName::Loader).with_animation(
-                    "response-events-waiting",
-                    Animation::new(Duration::from_secs(1)).repeat(),
-                    |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-                )))
-                .title(EmptyTitle::new().child("Waiting for events…"))
+        let (media, title) = if self.is_open() && self.timeline.entries.is_empty() {
+            (
+                ui::spinning_loader("response-events-waiting").into_any_element(),
+                "Waiting for events…",
+            )
         } else {
-            EmptyHeader::new()
-                .media(media.child(Icon::new(IconName::Search)))
-                .title(EmptyTitle::new().child("No matching events"))
+            (
+                Icon::new(IconName::Search).into_any_element(),
+                "No matching events",
+            )
         };
 
-        div()
+        ui::empty_state(media, title, None)
             .debug_selector(|| "response-events-empty".into())
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .child(Empty::new().header(header))
             .into_any_element()
     }
 }
@@ -542,12 +391,25 @@ impl Render for EventLog {
             .min_h_0()
             .gap_2()
             .child(self.toolbar(cx))
-            .child(if self.shown.is_empty() {
+            .child(if self.timeline.shown.is_empty() {
                 self.empty_state()
             } else {
                 self.list(cx)
             })
     }
+}
+
+fn shows_entry(
+    entry: &Entry,
+    filter: Option<&SharedString>,
+    matcher: Option<&AhoCorasick>,
+) -> bool {
+    // The row that ends the stream, or reports its error, always shows.
+    entry.kind != EntryKind::Event
+        || filter.is_none_or(|filter| *filter == entry.event)
+            && matcher.is_none_or(|matcher| {
+                matcher.is_match(entry.event.as_ref()) || matcher.is_match(entry.data.as_ref())
+            })
 }
 
 /// Local wall-clock time with milliseconds, since events often arrive close together.
@@ -556,34 +418,4 @@ fn time_label(time: SystemTime) -> SharedString {
         .format("%H:%M:%S%.3f")
         .to_string()
         .into()
-}
-
-/// The start of the data on one line.
-fn preview(data: &str) -> SharedString {
-    let mut preview = String::new();
-
-    for (index, character) in data.trim().chars().enumerate() {
-        if index == PREVIEW_CHARS {
-            preview.push('…');
-            break;
-        }
-
-        preview.push(if character.is_whitespace() {
-            ' '
-        } else {
-            character
-        });
-    }
-
-    preview.into()
-}
-
-fn pretty_json(text: &str) -> Option<String> {
-    if !text.trim_start().starts_with(['{', '[']) || super::exceeds_editor_limit(text) {
-        return None;
-    }
-
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|value| serde_json::to_string_pretty(&value).ok())
 }

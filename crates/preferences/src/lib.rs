@@ -1,8 +1,6 @@
 //! Application preferences and their shared persistence convention.
 //! Keybindings have a separate store owned by keybindings_service.
 
-mod agents;
-mod appearance;
 mod credentials;
 mod file;
 #[cfg(target_os = "linux")]
@@ -11,13 +9,13 @@ mod linux_credentials;
 mod macos_credentials;
 #[cfg(feature = "ui")]
 mod store;
-mod update_track;
 #[cfg(windows)]
 mod windows_credentials;
 
-pub use agents::{AgentPreferences, ModelPreference, ProviderPreferences};
-pub use appearance::{AppearanceMode, AppearancePreferences};
-pub use file::{Preferences, PreferencesFile};
+pub use file::{
+    AgentPreferences, AppearanceMode, AppearancePreferences, ModelPreference, Preferences,
+    PreferencesFile, ProviderPreferences, UpdateTrack,
+};
 pub use request::{
     CertificateFiles, ClientCertificate, HttpVersion, ProxyMode, ProxyPreferences, ProxyProtocol,
     RequestPreferences,
@@ -27,4 +25,3 @@ pub use store::{
     add_client_certificate, agent_environment, credential_error, init, load, load_error,
     remove_client_certificate, update, update_agent_environment, update_proxy,
 };
-pub use update_track::UpdateTrack;

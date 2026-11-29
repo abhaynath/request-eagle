@@ -21,9 +21,9 @@ struct Symbols {
     nan: String,
 }
 
-impl Symbols {
-    fn new(options: Option<&Object>) -> Result<Self> {
-        let mut symbols = Self {
+impl Default for Symbols {
+    fn default() -> Self {
+        Self {
             decimal: '.',
             grouping: ',',
             exponent: 'e',
@@ -35,11 +35,17 @@ impl Symbols {
             pattern: ';',
             infinity: "Infinity".to_owned(),
             nan: "NaN".to_owned(),
-        };
+        }
+    }
+}
 
+impl Symbols {
+    fn new(options: Option<&Object>) -> Result<Self> {
+        let mut symbols = Self::default();
         let Some(options) = options else {
             return Ok(symbols);
         };
+
         for (key, value) in options.entries() {
             let Value::String(text) = value else {
                 return Err(Error::new(
@@ -110,20 +116,17 @@ pub(crate) fn format_number(
 
     // Active characters make up the number; the rest are its prefix and suffix.
     let active = |ch: char| {
-        symbols.is_digit(ch)
-            || ch == symbols.digit
-            || ch == symbols.decimal
-            || ch == symbols.grouping
-            || ch == symbols.exponent
+        ch != symbols.exponent
+            && (symbols.is_digit(ch)
+                || ch == symbols.digit
+                || ch == symbols.decimal
+                || ch == symbols.grouping)
     };
     let chars: Vec<char> = picture.chars().collect();
-    let first = chars
-        .iter()
-        .position(|&ch| active(ch) && ch != symbols.exponent);
-    let last = chars
-        .iter()
-        .rposition(|&ch| active(ch) && ch != symbols.exponent);
-    let (Some(first), Some(last)) = (first, last) else {
+    let (Some(first), Some(last)) = (
+        chars.iter().position(|&ch| active(ch)),
+        chars.iter().rposition(|&ch| active(ch)),
+    ) else {
         return Err(Error::new(
             "D3085",
             "The picture of $formatNumber has no digits",
@@ -133,12 +136,10 @@ pub(crate) fn format_number(
     let suffix: String = chars[last + 1..].iter().collect();
     let body: String = chars[first..=last].iter().collect();
 
-    let percent = prefix.contains(&symbols.percent) || suffix.contains(&symbols.percent);
-    let per_mille = prefix.contains(&symbols.per_mille) || suffix.contains(&symbols.per_mille);
     let mut value = number.abs();
-    if percent {
+    if prefix.contains(&symbols.percent) || suffix.contains(&symbols.percent) {
         value *= 100.;
-    } else if per_mille {
+    } else if prefix.contains(&symbols.per_mille) || suffix.contains(&symbols.per_mille) {
         value *= 1000.;
     }
     if value.is_infinite() {
@@ -150,29 +151,24 @@ pub(crate) fn format_number(
 
     let (mantissa, exponent_part) = match body.split_once(symbols.exponent) {
         Some((mantissa, exponent))
-            if exponent.chars().all(|ch| symbols.is_digit(ch)) && !exponent.is_empty() =>
+            if !exponent.is_empty() && exponent.chars().all(|ch| symbols.is_digit(ch)) =>
         {
-            (mantissa.to_owned(), Some(exponent.chars().count()))
+            (mantissa, Some(exponent.chars().count()))
         }
-        _ => (body.clone(), None),
+        _ => (body.as_str(), None),
     };
-    let (integer_picture, fraction_picture) = match mantissa.split_once(symbols.decimal) {
-        Some((integer, fraction)) => (integer.to_owned(), fraction.to_owned()),
-        None => (mantissa.clone(), String::new()),
-    };
+    let (integer_picture, fraction_picture) = mantissa
+        .split_once(symbols.decimal)
+        .unwrap_or((mantissa, ""));
 
-    let mut minimum_integer = integer_picture
-        .chars()
-        .filter(|&ch| symbols.is_digit(ch))
-        .count();
-    let minimum_fraction = fraction_picture
-        .chars()
-        .filter(|&ch| symbols.is_digit(ch))
-        .count();
-    let maximum_fraction = fraction_picture
-        .chars()
-        .filter(|&ch| symbols.is_digit(ch) || ch == symbols.digit)
-        .count();
+    let count = |text: &str, optional: bool| {
+        text.chars()
+            .filter(|&ch| symbols.is_digit(ch) || (optional && ch == symbols.digit))
+            .count()
+    };
+    let mut minimum_integer = count(integer_picture, false);
+    let minimum_fraction = count(fraction_picture, false);
+    let maximum_fraction = count(fraction_picture, true);
     if minimum_integer == 0 && maximum_fraction == 0 {
         minimum_integer = 1;
     }
@@ -196,22 +192,20 @@ pub(crate) fn format_number(
     };
 
     let text = format!("{rounded:.maximum_fraction$}");
-    let (integer_digits, fraction_digits) = match text.split_once('.') {
-        Some((integer, fraction)) => (integer.to_owned(), fraction.to_owned()),
-        None => (text, String::new()),
-    };
+    let (integer_part, fraction_part) = text.split_once('.').unwrap_or((&text, ""));
+    let integer_digits = format!(
+        "{:0>minimum_integer$}",
+        integer_part.trim_start_matches('0')
+    );
+    let keep = fraction_part
+        .trim_end_matches('0')
+        .len()
+        .max(minimum_fraction)
+        .min(fraction_part.len());
+    let fraction_digits = &fraction_part[..keep];
 
-    let mut integer_digits = integer_digits.trim_start_matches('0').to_owned();
-    while integer_digits.chars().count() < minimum_integer {
-        integer_digits.insert(0, '0');
-    }
-    let mut fraction_digits = fraction_digits;
-    while fraction_digits.len() > minimum_fraction && fraction_digits.ends_with('0') {
-        fraction_digits.pop();
-    }
-
-    let integer = group(&integer_digits, &integer_picture, &symbols, true);
-    let fraction = group(&fraction_digits, &fraction_picture, &symbols, false);
+    let integer = group(&integer_digits, integer_picture, &symbols, true);
+    let fraction = group(fraction_digits, fraction_picture, &symbols, false);
     let digit = |ch: char| match ch.to_digit(10) {
         Some(value) => char::from_u32(symbols.zero as u32 + value).unwrap_or(ch),
         None => ch,
@@ -240,46 +234,38 @@ pub(crate) fn format_number(
 /// integer part, or from the left of the fraction. Evenly spaced
 /// separators repeat.
 fn group(digits: &str, picture: &str, symbols: &Symbols, integer: bool) -> String {
-    let marks: Vec<usize> = {
-        let chars: Vec<char> = picture.chars().collect();
-        let ordered: Vec<char> = if integer {
-            chars.iter().rev().copied().collect()
+    let order = |text: &str| -> Vec<char> {
+        if integer {
+            text.chars().rev().collect()
         } else {
-            chars
-        };
-        let mut count = 0;
-        let mut marks = Vec::new();
-        for ch in ordered {
-            if ch == symbols.grouping {
-                marks.push(count);
-            } else if symbols.is_digit(ch) || ch == symbols.digit {
-                count += 1;
-            }
+            text.chars().collect()
         }
-        marks
     };
+
+    let (mut count, mut marks) = (0, Vec::new());
+    for ch in order(picture) {
+        if ch == symbols.grouping {
+            marks.push(count);
+        } else if symbols.is_digit(ch) || ch == symbols.digit {
+            count += 1;
+        }
+    }
     if marks.is_empty() {
         return digits.to_owned();
     }
 
-    let regular = integer && marks.iter().all(|&mark| mark % marks[0] == 0) && marks[0] > 0;
-    let chars: Vec<char> = if integer {
-        digits.chars().rev().collect()
-    } else {
-        digits.chars().collect()
-    };
-    let mut output = Vec::new();
-    for (index, ch) in chars.iter().enumerate() {
-        let at = index;
+    let regular = integer && marks[0] > 0 && marks.iter().all(|&mark| mark % marks[0] == 0);
+    let mut output = Vec::with_capacity(digits.len() + marks.len());
+    for (index, ch) in order(digits).into_iter().enumerate() {
         let separate = if regular {
-            at > 0 && at % marks[0] == 0
+            index % marks[0] == 0
         } else {
-            marks.contains(&at) && at > 0
+            marks.contains(&index)
         };
-        if separate {
+        if index > 0 && separate {
             output.push(symbols.grouping);
         }
-        output.push(*ch);
+        output.push(ch);
     }
     if integer {
         output.reverse();
@@ -382,31 +368,30 @@ fn words(number: u64, previous: bool, ordinal: bool) -> String {
         }
         return text;
     }
-    if number < 1000 {
-        let mut text = format!(
-            "{}{} Hundred",
-            if previous { ", " } else { "" },
-            FEW[(number / 100) as usize]
-        );
-        let remainder = number % 100;
-        if remainder > 0 {
-            text.push_str(&words(remainder, true, ordinal));
-        } else if ordinal {
-            text.push_str("th");
-        }
-        return text;
-    }
 
-    let magnitude = (((number as f64).log10() / 3.).floor() as usize).min(MAGNITUDES.len());
-    let factor = 10u64.pow(magnitude as u32 * 3);
-    let mantissa = number / factor;
-    let remainder = number - mantissa * factor;
-    let mut text = format!(
-        "{}{} {}",
-        if previous { ", " } else { "" },
-        words(mantissa, false, false),
-        MAGNITUDES[magnitude - 1]
-    );
+    let (mut text, remainder) = if number < 1000 {
+        (
+            format!(
+                "{}{} Hundred",
+                if previous { ", " } else { "" },
+                FEW[(number / 100) as usize]
+            ),
+            number % 100,
+        )
+    } else {
+        let magnitude = (((number as f64).log10() / 3.).floor() as usize).min(MAGNITUDES.len());
+        let factor = 10u64.pow(magnitude as u32 * 3);
+        let mantissa = number / factor;
+        (
+            format!(
+                "{}{} {}",
+                if previous { ", " } else { "" },
+                words(mantissa, false, false),
+                MAGNITUDES[magnitude - 1]
+            ),
+            number - mantissa * factor,
+        )
+    };
     if remainder > 0 {
         text.push_str(&words(remainder, true, ordinal));
     } else if ordinal {
@@ -476,23 +461,29 @@ pub(crate) fn format_integer(number: i64, picture: &str) -> Result<String> {
     let sign = if number < 0 { "-" } else { "" };
 
     Ok(match primary {
-        "w" => format!(
-            "{}{}",
-            if number < 0 { "minus " } else { "" },
-            words(value, false, ordinal).to_lowercase()
-        ),
-        "W" => format!(
-            "{}{}",
-            if number < 0 { "MINUS " } else { "" },
-            words(value, false, ordinal).to_uppercase()
-        ),
-        "Ww" => format!(
-            "{}{}",
-            if number < 0 { "Minus " } else { "" },
-            words(value, false, ordinal)
-        ),
-        "I" => format!("{sign}{}", roman(value)),
-        "i" => format!("{sign}{}", roman(value).to_lowercase()),
+        "w" | "W" | "Ww" => {
+            let text = format!(
+                "{}{}",
+                if number < 0 { "Minus " } else { "" },
+                words(value, false, ordinal)
+            );
+            match primary {
+                "w" => text.to_lowercase(),
+                "W" => text.to_uppercase(),
+                _ => text,
+            }
+        }
+        "I" | "i" => {
+            let text = roman(value);
+            format!(
+                "{sign}{}",
+                if primary == "i" {
+                    text.to_lowercase()
+                } else {
+                    text
+                }
+            )
+        }
         "A" => format!("{sign}{}", letters(value, 'A')),
         "a" => format!("{sign}{}", letters(value, 'a')),
         primary => {
@@ -511,7 +502,7 @@ pub(crate) fn format_integer(number: i64, picture: &str) -> Result<String> {
                 .unwrap_or(',');
             let symbols = Symbols {
                 grouping: separator,
-                ..Symbols::new(None)?
+                ..Symbols::default()
             };
             let grouped = group(&digits, primary, &symbols, true);
             format!(
@@ -562,41 +553,46 @@ fn parse_roman(text: &str) -> Option<i64> {
         _ => None,
     };
     let values: Vec<i64> = text.chars().map(value).collect::<Option<_>>()?;
-    let mut total = 0;
-    for (index, current) in values.iter().enumerate() {
-        if values.get(index + 1).is_some_and(|next| next > current) {
-            total -= current;
-        } else {
-            total += current;
-        }
-    }
-    Some(total)
+    Some(
+        values
+            .iter()
+            .enumerate()
+            .map(|(index, &current)| {
+                if values.get(index + 1).is_some_and(|&next| next > current) {
+                    -current
+                } else {
+                    current
+                }
+            })
+            .sum(),
+    )
 }
 
 fn parse_words(text: &str) -> Option<i64> {
-    let mut total: i64 = 0;
-    let mut current: i64 = 0;
+    let lower = text.to_lowercase();
+    let (mut total, mut current) = (0i64, 0i64);
 
-    for word in text
-        .to_lowercase()
-        .split(|ch: char| ch.is_whitespace() || ch == ',' || ch == '-')
+    for word in lower
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '-'))
         .filter(|word| !word.is_empty() && *word != "and")
     {
         let cardinal = FEW
             .iter()
-            .position(|few| few.to_lowercase() == word)
+            .position(|few| few.eq_ignore_ascii_case(word))
             .or_else(|| {
                 ORDINALS
                     .iter()
-                    .position(|ordinal| ordinal.to_lowercase() == word)
+                    .position(|ordinal| ordinal.eq_ignore_ascii_case(word))
             })
             .map(|value| value as i64)
             .or_else(|| {
                 DECADES
                     .iter()
                     .position(|decade| {
-                        let decade = decade.to_lowercase();
-                        decade == word || format!("{}ieth", &decade[..decade.len() - 1]) == word
+                        decade.eq_ignore_ascii_case(word)
+                            || word.strip_suffix("ieth").is_some_and(|stem| {
+                                stem.eq_ignore_ascii_case(&decade[..decade.len() - 1])
+                            })
                     })
                     .map(|index| (index as i64 + 2) * 10)
             });
@@ -606,7 +602,10 @@ fn parse_words(text: &str) -> Option<i64> {
         } else if word == "hundred" || word == "hundredth" {
             current *= 100;
         } else if let Some(index) = MAGNITUDES.iter().position(|magnitude| {
-            magnitude.to_lowercase() == word || format!("{}th", magnitude.to_lowercase()) == word
+            magnitude.eq_ignore_ascii_case(word)
+                || word
+                    .strip_suffix("th")
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(magnitude))
         }) {
             total += current * 10i64.pow(3 * (index as u32 + 1));
             current = 0;
@@ -618,7 +617,7 @@ fn parse_words(text: &str) -> Option<i64> {
     }
 
     let total = total + current;
-    Some(if text.to_lowercase().starts_with("minus") {
+    Some(if lower.starts_with("minus") {
         -total
     } else {
         total

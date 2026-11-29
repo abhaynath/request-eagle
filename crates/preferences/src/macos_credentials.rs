@@ -8,11 +8,7 @@ use crate::credentials::{Secret, unavailable};
 // Preserve GPUI's internet-password attributes for existing desktop entries.
 #[allow(deprecated)]
 fn options(secret: Secret, id: &str) -> PasswordOptions {
-    let account = match secret {
-        Secret::ProxyCredentials => "proxy",
-        Secret::CertificatePassphrase => "certificate",
-        Secret::AgentEnvironment => "agent-environment",
-    };
+    let account = secret.account();
 
     PasswordOptions {
         query: unsafe {

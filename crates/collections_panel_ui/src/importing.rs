@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
 
 use collection::{Collection, directory_name};
 use environment::GlobalEnvironments;
@@ -34,9 +31,10 @@ impl CollectionPanel {
 
         window.open_dialog(cx, move |modal, window, _| {
             // Wide like a page, but never wider than the window allows.
+            let rem = window.rem_size();
             let width = rems(48.)
-                .to_pixels(window.rem_size())
-                .min(window.viewport_size().width - rems(4.).to_pixels(window.rem_size()));
+                .to_pixels(rem)
+                .min(window.viewport_size().width - rems(4.).to_pixels(rem));
             let confirmed = dialog.downgrade();
 
             modal
@@ -72,32 +70,21 @@ impl CollectionPanel {
 
         self.collections
             .update(cx, |store, cx| store.add_collections(collections, cx));
-        self.rename = None;
-        self.pending_delete = None;
-        self.error = None;
+        self.clear_transient_state();
         self.reveal(first, None, window, cx);
 
         let several = paths.len() > 1;
-        for path in &paths {
-            let Some(index) = self
-                .tree
-                .roots
-                .iter()
-                .copied()
-                .find(|&index| &self.tree.items[index].path == path)
-            else {
-                continue;
-            };
-
-            let start = if several { index } else { index + 1 };
-            let end = self.tree.items[index].end;
-            self.collapsed
-                .extend((start..end).filter(|&item| self.tree.items[item].is_branch()));
+        for &index in &self.tree.roots {
+            if paths.contains(&self.tree.items[index].path) {
+                let start = if several { index } else { index + 1 };
+                self.collapsed.extend(
+                    (start..self.tree.items[index].end)
+                        .filter(|&item| self.tree.items[item].is_branch()),
+                );
+            }
         }
 
-        let rows = Arc::new(self.tree.visible_rows(&self.collapsed, ""));
-        self.unfiltered_rows = Some(rows.clone());
-        self.apply_rows(rows, false, cx);
+        self.apply_unfiltered_rows(cx);
 
         if let Some(row) = self.selected_row() {
             self.scroll_handle.scroll_to_item(row, ScrollStrategy::Top);
@@ -133,8 +120,7 @@ struct Outcome {
 /// What an import that left something out brought in, shown until the dialog
 /// is dismissed.
 struct Summary {
-    collections: Vec<String>,
-    environments: Vec<String>,
+    heading: String,
     skipped: Vec<String>,
     failed: Vec<String>,
 }
@@ -297,7 +283,6 @@ impl ImportDialog {
                 let saved = read.and_then(|import| {
                     save(import, directory.as_deref(), &environments, &mut outcome)
                 });
-
                 if let Err(error) = saved {
                     outcome.failed.push(match name {
                         Some(name) if several => format!("{name}: {error}"),
@@ -311,7 +296,6 @@ impl ImportDialog {
 
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             let outcome = outcome.await;
-
             let _ = this.update_in(cx, |this, window, cx| this.finish(outcome, window, cx));
         }));
     }
@@ -352,18 +336,16 @@ impl ImportDialog {
             .iter()
             .map(|collection| directory_name(&collection.path))
             .collect();
-        panel.update(cx, |panel, cx| {
-            panel.add_imported_collections(collections, window, cx)
+        let focus = panel.update(cx, |panel, cx| {
+            panel.add_imported_collections(collections, window, cx);
+            if !environments.is_empty() {
+                cx.emit(CollectionPanelEvent::EnvironmentsImported);
+            }
+            panel.focus.clone()
         });
-        if !environments.is_empty() {
-            panel.update(cx, |_, cx| {
-                cx.emit(CollectionPanelEvent::EnvironmentsImported)
-            });
-        }
 
         if skipped.is_empty() && failed.is_empty() {
             window.close_dialog(cx);
-            let focus = panel.read(cx).focus.clone();
             window.focus(&focus, cx);
         } else {
             // Requests from several collections are named with their collection.
@@ -379,8 +361,7 @@ impl ImportDialog {
                 .collect();
 
             self.summary = Some(Summary {
-                collections: names,
-                environments,
+                heading: summary_heading(&names, &environments),
                 skipped,
                 failed,
             });
@@ -389,15 +370,21 @@ impl ImportDialog {
         cx.notify();
     }
 
-    fn render_summary(&self, summary: &Summary, cx: &mut Context<Self>) -> Div {
+    fn render_summary(&self, summary: &Summary, cx: &Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
-        let list = |id: &'static str, items: &[String]| {
-            v_flex()
-                .id(id)
-                .max_h(rems(10.))
-                .overflow_y_scroll()
-                .gap_1()
-                .children(items.iter().map(|item| div().child(item.clone())))
+        let section = |this: Div, heading: &str, id: &'static str, items: &[String]| {
+            if items.is_empty() {
+                return this;
+            }
+            this.child(div().text_color(muted).child(heading.to_owned()))
+                .child(
+                    v_flex()
+                        .id(id)
+                        .max_h(rems(10.))
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(items.iter().cloned().map(|item| div().child(item))),
+                )
         };
         let skipped = match summary.skipped.len() {
             1 => "1 request uses a protocol or HTTP method Request Eagle cannot send, so it was \
@@ -409,52 +396,42 @@ impl ImportDialog {
             ),
         };
 
-        v_flex()
+        let body = v_flex()
             .debug_selector(|| "import-summary".into())
             .gap_3()
             .text_sm()
-            .child(summary.heading())
-            .when(!summary.skipped.is_empty(), |this| {
-                this.child(div().text_color(muted).child(skipped))
-                    .child(list("import-skipped", &summary.skipped))
-            })
-            .when(!summary.failed.is_empty(), |this| {
-                this.child(div().text_color(muted).child("Could not import:"))
-                    .child(list("import-failed", &summary.failed))
-            })
-            .child(
-                h_flex().justify_end().child(
-                    Button::new("close-import")
-                        .debug_selector(|| "close-import".into())
-                        .primary()
-                        .label("Done")
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                ),
-            )
+            .child(summary.heading.clone());
+        let body = section(body, &skipped, "import-skipped", &summary.skipped);
+        let body = section(body, "Could not import:", "import-failed", &summary.failed);
+
+        body.child(
+            h_flex().justify_end().child(
+                Button::new("close-import")
+                    .debug_selector(|| "close-import".into())
+                    .primary()
+                    .label("Done")
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            ),
+        )
     }
 }
 
-impl Summary {
-    fn heading(&self) -> String {
-        if let [name] = &[&self.collections[..], &self.environments[..]].concat()[..] {
-            return format!("Imported “{name}”.");
-        }
+fn summary_heading(collections: &[String], environments: &[String]) -> String {
+    let count = |n: usize, noun: &str| match n {
+        1 => format!("1 {noun}"),
+        n => format!("{n} {noun}s"),
+    };
 
-        let count = |count: usize, noun: &str| match count {
-            1 => format!("1 {noun}"),
-            count => format!("{count} {noun}s"),
-        };
-
-        match (self.collections.len(), self.environments.len()) {
-            (0, 0) => "Nothing was imported.".to_owned(),
-            (collections, 0) => format!("Imported {}.", count(collections, "collection")),
-            (0, environments) => format!("Imported {}.", count(environments, "environment")),
-            (collections, environments) => format!(
-                "Imported {} and {}.",
-                count(collections, "collection"),
-                count(environments, "environment")
-            ),
-        }
+    match (collections, environments) {
+        ([name], []) | ([], [name]) => format!("Imported “{name}”."),
+        ([], []) => "Nothing was imported.".to_owned(),
+        (c, []) => format!("Imported {}.", count(c.len(), "collection")),
+        ([], e) => format!("Imported {}.", count(e.len(), "environment")),
+        (c, e) => format!(
+            "Imported {} and {}.",
+            count(c.len(), "collection"),
+            count(e.len(), "environment")
+        ),
     }
 }
 
@@ -485,21 +462,14 @@ fn save(
                 .map_err(|error| format!("Could not import the collection: {error}"))?;
 
             let name = directory_name(&collection.path);
-            outcome.skipped.extend(
-                import
-                    .skipped
-                    .into_iter()
-                    .map(|request| (name.clone(), request)),
-            );
+            outcome
+                .skipped
+                .extend(import.skipped.into_iter().map(|req| (name.clone(), req)));
             outcome.collections.push(collection);
         }
-        Import::Environment(environment) => {
+        Import::Environment(env) => {
             let name = environments
-                .import(
-                    &environment.name,
-                    environment.variables,
-                    environment.secrets,
-                )
+                .import(&env.name, env.variables, env.secrets)
                 .map_err(|error| format!("Could not import the environment: {error}"))?;
             outcome.environments.push(name);
         }
@@ -515,160 +485,149 @@ impl Render for ImportDialog {
         }
 
         let theme = cx.theme();
-
+        let muted = theme.muted_foreground;
         let paste_target = cx.entity().downgrade();
-
         // The field's own keys, as the keymap binds them on this platform.
-        let import_key = Kbd::binding_for_action(
-            &Enter {
+        let enter_key = |shift| {
+            let action = Enter {
                 secondary: false,
-                shift: false,
-            },
-            Some("Input"),
-            window,
-        );
-        let new_line_key = Kbd::binding_for_action(
-            &Enter {
-                secondary: false,
-                shift: true,
-            },
-            Some("Input"),
-            window,
-        );
+                shift,
+            };
+            Kbd::binding_for_action(&action, Some("Input"), window)
+        };
         let has_text = !self.text.read(cx).value().trim().is_empty();
+
+        let text_section = v_flex()
+            .gap_2()
+            .child(
+                div().debug_selector(|| "import-text".into()).child(
+                    Textarea::new(&self.text)
+                        .aria_label("cURL command or raw text to import")
+                        .disabled(self.importing)
+                        // The pasted text replaces the field and is imported at once.
+                        .on_paste(move |clipboard, window, cx| {
+                            let Some(source) = clipboard.text() else {
+                                return false;
+                            };
+
+                            paste_target
+                                .update(cx, |this, cx| this.import_text(source, window, cx))
+                                .is_ok()
+                        }),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .when_some(
+                        enter_key(false).zip(enter_key(true)),
+                        |this, (import, new_line)| {
+                            this.child(
+                                h_flex()
+                                    .debug_selector(|| "import-text-hint".into())
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(import)
+                                    .child("to import ·")
+                                    .child(new_line)
+                                    .child("for a new line"),
+                            )
+                        },
+                    )
+                    .child(
+                        Button::new("import-typed-text")
+                            .debug_selector(|| "import-typed-text".into())
+                            .ml_auto()
+                            .primary()
+                            .label("Import text")
+                            .disabled(self.importing || !has_text)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_typed_text(window, cx)
+                            })),
+                    ),
+            );
+
+        let (drop_icon, drop_heading) = if self.importing {
+            (
+                Spinner::new().large().color(muted).into_any_element(),
+                "Importing…",
+            )
+        } else {
+            (
+                Icon::default()
+                    .path("icons/import.svg")
+                    .size_6()
+                    .text_color(muted)
+                    .into_any_element(),
+                "Drop files or folders to import",
+            )
+        };
+        let choose_button = Button::new("choose-import-file")
+            .debug_selector(|| "choose-import-file".into())
+            .link()
+            // Colored like a link, it needs no underline.
+            .text_decoration_0()
+            .label("files or folders")
+            .disabled(self.importing)
+            .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx)));
+
+        let drop_zone = v_flex()
+            .id("import-drop-zone")
+            .h(rems(20.))
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .rounded(theme.radius_tokens().md)
+            .border_1()
+            .border_dashed()
+            .border_color(theme.border)
+            .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                style
+                    .border_color(cx.theme().ring)
+                    .bg(cx.theme().accent.opacity(0.5))
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.import(Source::Paths(paths.paths().to_vec()), window, cx);
+            }))
+            .child(
+                h_flex().gap_3().child(drop_icon).child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(drop_heading),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .text_color(muted)
+                                .child("Or select")
+                                .child(choose_button),
+                        ),
+                ),
+            )
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .debug_selector(|| "import-error".into())
+                        .max_w(rems(30.))
+                        .text_center()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(error),
+                )
+            });
 
         v_flex()
             .debug_selector(|| "import-dialog".into())
             .gap_3()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        div().debug_selector(|| "import-text".into()).child(
-                            Textarea::new(&self.text)
-                                .aria_label("cURL command or raw text to import")
-                                .disabled(self.importing)
-                                // The pasted text replaces the field and is imported at once.
-                                .on_paste(move |clipboard, window, cx| {
-                                    let Some(source) = clipboard.text() else {
-                                        return false;
-                                    };
-
-                                    paste_target
-                                        .update(cx, |this, cx| this.import_text(source, window, cx))
-                                        .is_ok()
-                                }),
-                        ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .when_some(import_key.zip(new_line_key), |this, (import, new_line)| {
-                                this.child(
-                                    h_flex()
-                                        .debug_selector(|| "import-text-hint".into())
-                                        .flex_wrap()
-                                        .gap_1()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(import)
-                                        .child("to import ·")
-                                        .child(new_line)
-                                        .child("for a new line"),
-                                )
-                            })
-                            .child(
-                                Button::new("import-typed-text")
-                                    .debug_selector(|| "import-typed-text".into())
-                                    .ml_auto()
-                                    .primary()
-                                    .label("Import text")
-                                    .disabled(self.importing || !has_text)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.import_typed_text(window, cx)
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("import-drop-zone")
-                    .h(rems(20.))
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .p_6()
-                    .rounded(theme.radius_tokens().md)
-                    .border_1()
-                    .border_dashed()
-                    .border_color(theme.border)
-                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                        style
-                            .border_color(cx.theme().ring)
-                            .bg(cx.theme().accent.opacity(0.5))
-                    })
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                        this.import(Source::Paths(paths.paths().to_vec()), window, cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(if self.importing {
-                                Spinner::new()
-                                    .large()
-                                    .color(theme.muted_foreground)
-                                    .into_any_element()
-                            } else {
-                                Icon::default()
-                                    .path("icons/import.svg")
-                                    .size_6()
-                                    .text_color(theme.muted_foreground)
-                                    .into_any_element()
-                            })
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
-                                        if self.importing {
-                                            "Importing…"
-                                        } else {
-                                            "Drop files or folders to import"
-                                        },
-                                    ))
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Or select")
-                                            .child(
-                                                Button::new("choose-import-file")
-                                                    .debug_selector(|| "choose-import-file".into())
-                                                    .link()
-                                                    // Colored like a link, it needs no underline.
-                                                    .text_decoration_0()
-                                                    .label("files or folders")
-                                                    .disabled(self.importing)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.choose_file(window, cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .when_some(self.error.clone(), |this, error| {
-                        this.child(
-                            div()
-                                .debug_selector(|| "import-error".into())
-                                .max_w(rems(30.))
-                                .text_center()
-                                .text_sm()
-                                .text_color(theme.danger)
-                                .child(error),
-                        )
-                    }),
-            )
+            .child(text_section)
+            .child(drop_zone)
             // The formats wrap onto separate lines in narrow windows.
             .child(
                 h_flex()
@@ -676,12 +635,14 @@ impl Render for ImportDialog {
                     .gap_x_6()
                     .gap_y_1()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("cURL commands")
-                    .child("Postman Collection v2.0 and v2.1")
-                    .child("Postman environments")
-                    .child("Postman workspace and collection folders, with gRPC requests")
-                    .child("OpenAPI 3 and Swagger 2.0, in JSON or YAML"),
+                    .text_color(muted)
+                    .children([
+                        "cURL commands",
+                        "Postman Collection v2.0 and v2.1",
+                        "Postman environments",
+                        "Postman workspace and collection folders, with gRPC requests",
+                        "OpenAPI 3 and Swagger 2.0, in JSON or YAML",
+                    ]),
             )
     }
 }

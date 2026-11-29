@@ -14,7 +14,7 @@ pub(crate) struct Node {
     /// Filters and indexes applied to each item a path step produces.
     pub stages: Vec<Node>,
     /// `{key: value}` after the node, which groups what it evaluates to.
-    pub group: Option<Group>,
+    pub group: Option<Vec<(Node, Node)>>,
     /// `[]` after the node keeps a single result in an array.
     pub keep_array: bool,
     /// An array constructor whose result a path keeps as one array.
@@ -26,11 +26,6 @@ pub(crate) struct Node {
     pub index: Option<String>,
     /// The step is part of a path that binds variables with `@` or `#`.
     pub tuple: bool,
-}
-
-#[derive(Debug)]
-pub(crate) struct Group {
-    pub pairs: Vec<(Node, Node)>,
 }
 
 #[derive(Debug)]
@@ -143,5 +138,21 @@ impl Node {
             && self.stages.is_empty()
             && self.group.is_none()
             && !self.keep_array
+    }
+
+    /// A path of a single bare name, such as `function` or `uppercase`.
+    pub fn single_name(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Path { steps, .. } => match steps.as_slice() {
+                [
+                    Node {
+                        kind: Kind::Name(name),
+                        ..
+                    },
+                ] => Some(name.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }

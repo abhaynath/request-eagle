@@ -30,6 +30,8 @@
             catch { return "[Unserializable value]"; }
         }
     };
+    const display = value => format(value).slice(0, 200);
+    const {sha256, hmacSha256, randomBytes, base64Encode, base64Decode, base64UrlEncode, base64UrlDecode, atob, btoa, validateSchema} = utilities;
     // `lookup` returns a variable's value, or undefined.
     const substitute = (text, lookup, strict = false, isUrl = false) => {
         const resolve = (match, key) => {
@@ -151,21 +153,10 @@
         collectionVariables: scope(1, 1),
         // The environment includes the collection's variables.
         environment: scope(2, 1),
-        crypto: {
-            sha256: utilities.sha256,
-            hmacSha256: utilities.hmacSha256,
-            randomBytes: utilities.randomBytes,
-        },
-        encoding: {
-            base64Encode: utilities.base64Encode,
-            base64Decode: utilities.base64Decode,
-            base64UrlEncode: utilities.base64UrlEncode,
-            base64UrlDecode: utilities.base64UrlDecode,
-        },
+        crypto: {sha256, hmacSha256, randomBytes},
+        encoding: {base64Encode, base64Decode, base64UrlEncode, base64UrlDecode},
         schema: {
-            validate(data, schema) {
-                return JSON.parse(utilities.validateSchema(stringify(data), stringify(schema)));
-            },
+            validate: (data, schema) => JSON.parse(validateSchema(stringify(data), stringify(schema))),
         },
         async sendRequest(config, callback) {
             if (skipReason !== null) throw skipSignal;
@@ -220,6 +211,12 @@
             } catch (error) { fail(error); }
         },
     };
+    const assertJsonSchema = (data, schema, prefix) => {
+        const validation = pm.schema.validate(data, schema);
+        if (!validation.valid) {
+            throw new Error(`${prefix}: ${validation.errors.map(error => `${error.instancePath || "/"}: ${error.message}`).join("; ")}`);
+        }
+    };
     function responseObject(response, readText) {
         let responseBody;
         const text = () => responseBody ??= readText();
@@ -247,10 +244,7 @@
                     else if (arguments.length > 1) expect(data).to.have.deep.nested.property(path, value);
                 },
                 jsonSchema(schema) {
-                    const validation = pm.schema.validate(result.json(), schema);
-                    if (!validation.valid) {
-                        throw new Error("JSON Schema validation failed: " + validation.errors.map(error => `${error.instancePath || "/"}: ${error.message}`).join("; "));
-                    }
+                    assertJsonSchema(result.json(), schema, "JSON Schema validation failed");
                 },
                 header(name, value) {
                     expect(result.headers.has(name)).to.be.true;
@@ -282,16 +276,15 @@
 
     // Postman's sandbox libraries. Each loads the first time it is required.
     const uuid = Object.assign(() => dynamic("$guid"), {v4: () => dynamic("$guid")});
-    const builtins = {atob: utilities.atob, btoa: utilities.btoa, uuid};
+    const builtins = {atob, btoa, uuid};
     const modules = new Map();
+    const integerArrays = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
     const getRandomValues = array => {
-        if (!(array instanceof Int8Array || array instanceof Uint8Array || array instanceof Uint8ClampedArray
-            || array instanceof Int16Array || array instanceof Uint16Array || array instanceof Int32Array
-            || array instanceof Uint32Array || array instanceof BigInt64Array || array instanceof BigUint64Array)) {
+        if (!integerArrays.some(Type => array instanceof Type)) {
             throw new TypeError("getRandomValues requires an integer typed array");
         }
         const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
-        const hex = utilities.randomBytes(bytes.length);
+        const hex = randomBytes(bytes.length);
         for (let index = 0; index < bytes.length; index++) bytes[index] = parseInt(hex.substr(index * 2, 2), 16);
         return array;
     };
@@ -336,24 +329,22 @@
     // The protocol adds pm.request, pm.response and pm.execution, and
     // reports the request changes to send.
     const warn = message => log("warn", message);
-    const exportRequest = protocol(input, pm, {entries, expect, readBody, responseObject, skip, setNextRequest, warn, cookies});
+    const exportRequest = protocol(input, pm, {entries, expect, readBody, responseObject, skip, setNextRequest, warn, cookies, display, assertJsonSchema});
     globalThis.pm = pm;
     globalThis.console = Object.fromEntries(["log", "info", "warn", "error", "debug"].map(level => [level, (...values) => log(level, values.map(format).join(" "))]));
     globalThis.require = require;
-    globalThis.atob = utilities.atob;
-    globalThis.btoa = utilities.btoa;
+    globalThis.atob = atob;
+    globalThis.btoa = btoa;
     // Postman's legacy API.
-    globalThis.postman = {
-        setNextRequest,
-        getEnvironmentVariable: key => pm.environment.get(key),
-        setEnvironmentVariable: (key, value) => pm.environment.set(key, value),
-        clearEnvironmentVariable: key => pm.environment.unset(key),
-        clearEnvironmentVariables: () => pm.environment.clear(),
-        getGlobalVariable: key => pm.globals.get(key),
-        setGlobalVariable: (key, value) => pm.globals.set(key, value),
-        clearGlobalVariable: key => pm.globals.unset(key),
-        clearGlobalVariables: () => pm.globals.clear(),
-    };
+    globalThis.postman = {setNextRequest};
+    for (const [name, target] of [["Environment", pm.environment], ["Global", pm.globals]]) {
+        Object.assign(globalThis.postman, {
+            [`get${name}Variable`]: key => target.get(key),
+            [`set${name}Variable`]: (key, value) => target.set(key, value),
+            [`clear${name}Variable`]: key => target.unset(key),
+            [`clear${name}Variables`]: () => target.clear(),
+        });
+    }
 
     return {
         isSkipped: () => skipReason !== null,

@@ -1,11 +1,7 @@
 (function (input, pm, tools) {
     "use strict";
-    const {entries, expect, skip} = tools;
+    const {entries, expect, skip, display, assertJsonSchema} = tools;
     const stringify = JSON.stringify;
-    const display = value => {
-        try { return (typeof value === "string" ? value : stringify(value)).slice(0, 200); }
-        catch { return String(value); }
-    };
     const passes = assertion => {
         try { assertion(); return true; }
         catch { return false; }
@@ -55,12 +51,7 @@
                             : expect(data, label).to.have.nested.property(path));
                     },
                     jsonSchema(schema) {
-                        everyMessage((data, label) => {
-                            const validation = pm.schema.validate(data, schema);
-                            if (!validation.valid) {
-                                throw new Error(`${label} does not match the JSON Schema: ` + validation.errors.map(error => `${error.instancePath || "/"}: ${error.message}`).join("; "));
-                            }
-                        });
+                        everyMessage((data, label) => assertJsonSchema(data, schema, `${label} does not match the JSON Schema`));
                     },
                 },
             },

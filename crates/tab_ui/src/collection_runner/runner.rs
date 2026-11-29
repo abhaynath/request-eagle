@@ -1,6 +1,7 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -9,26 +10,39 @@ use collection::{Collection, FileEntry, SharedSettings};
 use environment::{EnvironmentSession, EnvironmentSessions};
 use gpui_kit::component::input::InputState;
 use gpui_kit::*;
-use preferences::Preferences;
 use request::{
-    Auth, CookieJar, Execution, ExecutionFailure, ExecutionInfo, LocalVariables, Request,
-    RequestExecutor, RequestScripts, RequestVariables,
+    CookieJar, Execution, ExecutionFailure, ExecutionInfo, LocalVariables, Request,
+    RequestExecutor, RequestVariables,
 };
 
 use super::data_file::{self, DataRow};
+use super::results::ResultsState;
 use super::run::{
     Cursor, KEPT_BODY_LIMIT, Position, RunRequest, RunResult, Totals, chosen_request,
 };
 use crate::Environments;
 use crate::cookies::Cookies;
-use crate::response_view::ResponseView;
+use crate::request_settings;
+use crate::ui;
 use crate::variables::read_entries;
+
+/// Variable values by name.
+type Values = HashMap<String, String>;
 
 /// A request of the run sequence, which runs while it is selected.
 #[derive(Clone)]
 pub(super) struct SequenceItem {
     pub request: RunRequest,
     pub selected: bool,
+}
+
+impl SequenceItem {
+    fn selected(request: RunRequest) -> Self {
+        Self {
+            request,
+            selected: true,
+        }
+    }
 }
 
 /// A data file whose rows give each iteration its values.
@@ -68,34 +82,12 @@ impl Default for RunOptions {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RunnerPage {
-    Setup,
-    Results,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RunStatus {
     Running,
     Paused,
     Stopped,
     Complete,
-}
-
-/// What a run reads and changes as it sends its requests.
-struct RunContext {
-    executor: RequestExecutor,
-    session: EnvironmentSession,
-    collection_values: HashMap<String, String>,
-    environment_values: HashMap<String, String>,
-    environment_error: Option<String>,
-    scripts: Result<RequestScripts, String>,
-    /// What requests that inherit their authorization send.
-    auth: Auth,
-    /// The run's own jar, and the app's jar that keeps its cookies afterward.
-    cookies: Option<(CookieJar, CookieJar)>,
-    /// `pm.variables`, which last for the whole run, as in Postman.
-    locals: LocalVariables,
 }
 
 pub(super) struct Run {
@@ -114,7 +106,7 @@ pub(super) struct Run {
     pub iterations: usize,
     delay: Duration,
     data: Option<Arc<[DataRow]>>,
-    pub options: RunOptions,
+    options: RunOptions,
     /// The environment the run used, if any.
     pub environment: Option<SharedString>,
     pub started_at: chrono::DateTime<chrono::Local>,
@@ -123,7 +115,14 @@ pub(super) struct Run {
     resumed_at: Option<Instant>,
     /// Whether a request is being sent.
     sending: bool,
-    context: RunContext,
+    executor: RequestExecutor,
+    session: EnvironmentSession,
+    files: Result<(Values, Values), String>,
+    settings: Result<SharedSettings, String>,
+    /// The run's own jar, and the app's jar that keeps its cookies afterward.
+    cookies: Option<(CookieJar, CookieJar)>,
+    /// `pm.variables`, which last for the whole run, as in Postman.
+    locals: LocalVariables,
     task: Option<Task<()>>,
 }
 
@@ -169,10 +168,47 @@ impl Run {
             .unwrap_or_default()
     }
 
+    fn variables(&self, position: Position) -> RequestVariables {
+        let request = &self.requests[position.index];
+        let ((collection, environment), error) = match &self.files {
+            Ok((collection, environment)) => ((collection.clone(), environment.clone()), None),
+            Err(error) => (Default::default(), Some(error.clone())),
+        };
+        let (auth, scripts) = match &self.settings {
+            Ok(settings) => (settings.auth.clone(), Ok(settings.scripts.clone())),
+            Err(error) => (Default::default(), Err(error.clone())),
+        };
+
+        RequestVariables::with_environment_session(
+            collection,
+            environment,
+            error,
+            self.session.clone(),
+        )
+        .with_collection_auth(auth)
+        .with_collection_scripts(scripts)
+        .with_local_variables(self.locals.clone())
+        .with_iteration_data(self.data_row(position.iteration))
+        .with_info(ExecutionInfo {
+            request_name: request.name.to_string(),
+            request_id: request.id.to_string(),
+            iteration: position.iteration,
+            iteration_count: self.iterations,
+        })
+    }
+
     fn pause_clock(&mut self) {
         if let Some(resumed) = self.resumed_at.take() {
             self.elapsed += resumed.elapsed();
         }
+    }
+
+    fn flush_cookies(&mut self) -> bool {
+        let Some((jar, kept)) = self.cookies.take() else {
+            return false;
+        };
+        kept.extend(&jar);
+        true
     }
 }
 
@@ -184,7 +220,6 @@ pub struct CollectionRunner {
     pub(super) name: SharedString,
     /// The directory of the collection, whose variables and scripts apply.
     pub(super) collection: PathBuf,
-    pub(super) collection_name: SharedString,
     pub(super) sequence: Vec<SequenceItem>,
     pub(super) sequence_scroll: UniformListScrollHandle,
     /// The sequence as the collection orders it, which Reset restores.
@@ -193,11 +228,10 @@ pub struct CollectionRunner {
     pub(super) other_protocols: usize,
     pub(super) iterations: Option<Entity<InputState>>,
     pub(super) delay: Option<Entity<InputState>>,
-    pub(super) data: Option<DataFile>,
-    pub(super) data_error: Option<SharedString>,
+    /// The chosen data file, or why it could not be read.
+    pub(super) data: Option<Result<DataFile, SharedString>>,
     pub(super) options: RunOptions,
     pub(super) advanced: bool,
-    pub(super) page: RunnerPage,
     pub(super) run: Option<Run>,
     /// Reads the saved requests before a run starts.
     pub(super) preparing: Option<Task<()>>,
@@ -205,12 +239,7 @@ pub struct CollectionRunner {
     pub(super) start_error: Option<SharedString>,
     /// Where the run's results were exported, or why they could not be.
     pub(super) exported: Option<Result<PathBuf, SharedString>>,
-    pub(super) results: super::results::ResultsState,
-    pub(super) detail: Option<Entity<ResponseView>>,
-    pub(super) detail_task: Option<Task<()>>,
-    /// Whether a result without a kept response shows its console rather
-    /// than its tests.
-    pub(super) detail_console: bool,
+    pub(super) results: ResultsState,
     sessions: EnvironmentSessions,
     environments: Entity<Environments>,
     _subscriptions: Vec<Subscription>,
@@ -234,10 +263,7 @@ impl CollectionRunner {
             cx.observe(&environments, |_, _, cx| cx.notify()),
             // A run that ends with its tab still saves its cookies.
             cx.on_release(|this: &mut Self, cx| {
-                if let Some((jar, kept)) =
-                    this.run.as_mut().and_then(|run| run.context.cookies.take())
-                {
-                    kept.extend(&jar);
+                if this.run.as_mut().is_some_and(Run::flush_cookies) {
                     Cookies::changed(cx);
                 }
             }),
@@ -246,34 +272,21 @@ impl CollectionRunner {
         Self {
             path,
             name,
-            collection_name: file_name(&collection),
             collection,
-            sequence: original
-                .iter()
-                .cloned()
-                .map(|request| SequenceItem {
-                    request,
-                    selected: true,
-                })
-                .collect(),
+            sequence: selected_sequence(&original),
             sequence_scroll: UniformListScrollHandle::new(),
             original,
             other_protocols,
             iterations: None,
             delay: None,
             data: None,
-            data_error: None,
             options: RunOptions::default(),
             advanced: true,
-            page: RunnerPage::Setup,
             run: None,
             preparing: None,
             start_error: None,
             exported: None,
-            results: Default::default(),
-            detail: None,
-            detail_task: None,
-            detail_console: false,
+            results: ResultsState::default(),
             sessions,
             environments,
             _subscriptions: subscriptions,
@@ -290,7 +303,7 @@ impl CollectionRunner {
         if self.path == self.collection {
             self.name.clone()
         } else {
-            format!("{} › {}", self.collection_name, self.name).into()
+            format!("{} › {}", ui::file_name(&self.collection), self.name).into()
         }
     }
 
@@ -302,6 +315,13 @@ impl CollectionRunner {
             .map_or(0, |folder| folder.components().count())
     }
 
+    fn all_requests_mut(&mut self) -> impl Iterator<Item = &mut RunRequest> {
+        self.sequence
+            .iter_mut()
+            .map(|item| &mut item.request)
+            .chain(self.original.iter_mut())
+    }
+
     /// Show the collection's or folder's requests as the sidebar has them
     /// now. Requests keep their place and selection; new ones are added at
     /// the end, selected.
@@ -311,32 +331,26 @@ impl CollectionRunner {
         cx: &mut Context<Self>,
     ) {
         let (original, other_protocols) = runnable(requests);
-        let saved = original
+        let mut remaining: HashMap<_, _> = original
             .iter()
             .map(|request| (request.id.clone(), request))
-            .collect::<HashMap<_, _>>();
-        let mut sequence = self
+            .collect();
+        let mut sequence: Vec<_> = self
             .sequence
             .iter()
             .filter_map(|item| {
                 Some(SequenceItem {
-                    request: (*saved.get(&item.request.id)?).clone(),
+                    request: remaining.remove(&item.request.id).cloned()?,
                     selected: item.selected,
                 })
             })
-            .collect::<Vec<_>>();
-        let shown = sequence
-            .iter()
-            .map(|item| item.request.id.clone())
-            .collect::<HashSet<_>>();
+            .collect();
         sequence.extend(
             original
                 .iter()
-                .filter(|request| !shown.contains(&request.id))
-                .map(|request| SequenceItem {
-                    request: request.clone(),
-                    selected: true,
-                }),
+                .filter(|request| remaining.contains_key(&request.id))
+                .cloned()
+                .map(SequenceItem::selected),
         );
 
         self.sequence = sequence;
@@ -358,20 +372,15 @@ impl CollectionRunner {
         if !path.starts_with(&self.path) {
             self.sequence.retain(|item| item.request.id.as_ref() != id);
             self.original.retain(|request| request.id.as_ref() != id);
-            cx.notify();
-            return;
-        }
-
-        let requests = self
-            .sequence
-            .iter_mut()
-            .map(|item| &mut item.request)
-            .chain(self.original.iter_mut());
-
-        for request in requests.filter(|request| request.id.as_ref() == id) {
-            request.path = path.to_path_buf();
-            request.name = name.clone();
-            request.folders = folders.clone();
+        } else {
+            for request in self
+                .all_requests_mut()
+                .filter(|request| request.id.as_ref() == id)
+            {
+                request.path = path.to_path_buf();
+                request.name = name.clone();
+                request.folders = folders.clone();
+            }
         }
         cx.notify();
     }
@@ -404,14 +413,8 @@ impl CollectionRunner {
         }
         self.path = source;
         self.collection = collection.to_path_buf();
-        self.collection_name = file_name(collection);
 
-        let requests = self
-            .sequence
-            .iter_mut()
-            .map(|item| &mut item.request)
-            .chain(self.original.iter_mut());
-        for request in requests {
+        for request in self.all_requests_mut() {
             if let Some(path) = moved(&request.path) {
                 request.path = path;
             }
@@ -429,14 +432,9 @@ impl CollectionRunner {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        if let Some(input) = &self.iterations {
-            return input.clone();
-        }
-
-        let input = number_input("1", 1., window, cx);
-        self.iterations = Some(input.clone());
-
-        input
+        self.iterations
+            .get_or_insert_with(|| number_input("1", 1., window, cx))
+            .clone()
     }
 
     pub(super) fn delay_state(
@@ -450,21 +448,14 @@ impl CollectionRunner {
     }
 
     /// How many times the sequence runs. An empty or zero field runs it once.
-    pub(super) fn iteration_count(&self, cx: &App) -> usize {
-        self.iterations
-            .as_ref()
-            .and_then(|input| input.read(cx).value().trim().parse::<usize>().ok())
+    fn iteration_count(&self, cx: &App) -> usize {
+        parsed_input(&self.iterations, cx)
             .filter(|&count| count > 0)
             .unwrap_or(1)
     }
 
     fn delay_value(&self, cx: &App) -> Duration {
-        Duration::from_millis(
-            self.delay
-                .as_ref()
-                .and_then(|input| input.read(cx).value().trim().parse().ok())
-                .unwrap_or(0),
-        )
+        Duration::from_millis(parsed_input(&self.delay, cx).unwrap_or(0))
     }
 
     pub(super) fn selected_count(&self) -> usize {
@@ -491,15 +482,7 @@ impl CollectionRunner {
 
     /// Restore the collection's order with every request selected.
     pub(super) fn reset_sequence(&mut self, cx: &mut Context<Self>) {
-        self.sequence = self
-            .original
-            .iter()
-            .cloned()
-            .map(|request| SequenceItem {
-                request,
-                selected: true,
-            })
-            .collect();
+        self.sequence = selected_sequence(&self.original);
         cx.notify();
     }
 
@@ -513,77 +496,38 @@ impl CollectionRunner {
         cx.notify();
     }
 
-    /// Choose a CSV or JSON file whose rows give each iteration its values.
+    /// Choose a CSV or JSON file whose rows give each iteration its values,
+    /// and run as many iterations as it has, as Postman does.
     pub(super) fn choose_data_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select".into()),
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-
+        ui::pick_path(false, "Select", window, cx, |_, path, window, cx| {
             let read = path.clone();
-            let rows = cx
-                .background_spawn(async move {
-                    std::fs::read(&read)
-                        .map_err(|error| format!("The data file cannot be read: {error}"))
-                        .and_then(|bytes| data_file::parse(&read, &bytes))
-                })
-                .await;
-
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.set_data_file(&path, rows, window, cx)
+            let rows = cx.background_spawn(async move {
+                std::fs::read(&read)
+                    .map_err(|error| format!("The data file cannot be read: {error}"))
+                    .and_then(|bytes| data_file::parse(&read, &bytes))
             });
-        })
-        .detach();
-    }
 
-    /// Use the file's rows, and run as many iterations as it has, as Postman
-    /// does.
-    pub(super) fn set_data_file(
-        &mut self,
-        path: &Path,
-        rows: Result<Vec<DataRow>, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match rows {
-            Ok(rows) => {
-                let count = rows.len();
-                self.data = Some(DataFile {
-                    name: path
-                        .file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned()
-                        .into(),
-                    rows: rows.into(),
+            cx.spawn_in(window, async move |this, cx| {
+                let rows = rows.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let data = rows
+                        .map(|rows| {
+                            let count = rows.len();
+                            this.iterations_state(window, cx).update(cx, |input, cx| {
+                                input.set_value(count.to_string(), window, cx)
+                            });
+                            DataFile {
+                                name: ui::file_name(&path),
+                                rows: rows.into(),
+                            }
+                        })
+                        .map_err(SharedString::from);
+                    this.data = Some(data);
+                    cx.notify();
                 });
-                self.data_error = None;
-                self.iterations_state(window, cx).update(cx, |input, cx| {
-                    input.set_value(count.to_string(), window, cx)
-                });
-            }
-            Err(error) => {
-                self.data = None;
-                self.data_error = Some(error.into());
-            }
-        }
-        cx.notify();
-    }
-
-    pub(super) fn remove_data_file(&mut self, cx: &mut Context<Self>) {
-        self.data = None;
-        self.data_error = None;
-        cx.notify();
+            })
+            .detach();
+        });
     }
 
     /// Start a run of the selected requests with the run configuration.
@@ -593,12 +537,12 @@ impl CollectionRunner {
             return;
         }
 
-        let selected = self
+        let selected: Vec<_> = self
             .sequence
             .iter()
             .filter(|item| item.selected)
             .map(|item| item.request.clone())
-            .collect::<Vec<_>>();
+            .collect();
         if selected.is_empty() {
             return;
         }
@@ -668,15 +612,8 @@ impl CollectionRunner {
         }
 
         let options = self.options;
-        let preferences = cx
-            .try_global::<Preferences>()
-            .map(|preferences| preferences.request.clone())
-            .unwrap_or_default();
+        let preferences = request_settings::preferences(cx);
         let collection_environment = collection.join("environment.toml");
-        let ((collection_values, environment_values), environment_error) = match files {
-            Ok(files) => (files, None),
-            Err(error) => (Default::default(), Some(error)),
-        };
 
         // Without Keep variable values, the run changes a copy of the session.
         let session = self.sessions.for_path(Some(&collection_environment));
@@ -688,8 +625,7 @@ impl CollectionRunner {
 
         // The run's jar: the app's own, a copy whose changes are dropped, or
         // an empty jar whose cookies the app's jar takes afterward.
-        let cookies = preferences.cookie_jar.then(|| Cookies::jar(cx));
-        let (jar, kept) = match cookies {
+        let (jar, cookies) = match preferences.cookie_jar.then(|| Cookies::jar(cx)) {
             None => (None, None),
             Some(shared) if options.without_cookies => {
                 let jar = CookieJar::new();
@@ -700,17 +636,17 @@ impl CollectionRunner {
             Some(shared) => (Some(shared.copy()), None),
         };
 
-        let executor = match RequestExecutor::new(&preferences) {
-            Ok(executor) => match jar {
-                Some(jar) => executor.with_cookie_jar(jar),
-                None => executor,
-            },
+        let mut executor = match RequestExecutor::new(&preferences) {
+            Ok(executor) => executor,
             Err(error) => {
                 self.start_error = Some(error.to_string().into());
                 cx.notify();
                 return;
             }
         };
+        if let Some(jar) = jar {
+            executor = executor.with_cookie_jar(jar);
+        }
 
         let iterations = self.iteration_count(cx);
         self.exported = None;
@@ -725,38 +661,28 @@ impl CollectionRunner {
             status: RunStatus::Running,
             iterations,
             delay: self.delay_value(cx),
-            data: self.data.as_ref().map(|data| data.rows.clone()),
+            data: self
+                .data
+                .as_ref()
+                .and_then(|data| data.as_ref().ok())
+                .map(|data| data.rows.clone()),
             options,
             environment,
             started_at: chrono::Local::now(),
             elapsed: Duration::ZERO,
             resumed_at: None,
             sending: false,
-            context: RunContext {
-                executor,
-                session,
-                collection_values,
-                environment_values,
-                environment_error,
-                auth: settings
-                    .as_ref()
-                    .map(|settings| settings.auth.clone())
-                    .unwrap_or_default(),
-                scripts: settings.map(|settings| settings.scripts),
-                cookies: kept,
-                locals: LocalVariables::default(),
-            },
+            executor,
+            session,
+            files,
+            settings,
+            cookies,
+            locals: LocalVariables::default(),
             task: None,
         });
-        self.page = RunnerPage::Results;
         self.close_detail(cx);
         self.reset_results(cx);
         self.resume(window, cx);
-    }
-
-    /// Run the selected requests again with the same configuration.
-    pub(super) fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start(window, cx);
     }
 
     /// Show the run configuration to start another run.
@@ -765,17 +691,14 @@ impl CollectionRunner {
             return;
         }
 
-        self.page = RunnerPage::Setup;
-        cx.notify();
+        self.run = None;
+        self.close_detail(cx);
     }
 
     pub(super) fn resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(run) = &mut self.run else {
+        let Some(run) = self.run.as_mut().filter(|run| run.is_active()) else {
             return;
         };
-        if !matches!(run.status, RunStatus::Running | RunStatus::Paused) {
-            return;
-        }
 
         run.status = RunStatus::Running;
         run.resumed_at.get_or_insert_with(Instant::now);
@@ -802,14 +725,11 @@ impl CollectionRunner {
                 };
                 let result = send.await;
 
-                let Ok(more) = this.update_in(cx, |this, window, cx| {
+                let Ok(true) = this.update_in(cx, |this, window, cx| {
                     this.record(position, result, window, cx)
                 }) else {
                     return;
                 };
-                if !more {
-                    return;
-                }
             }
         }));
         cx.notify();
@@ -836,10 +756,11 @@ impl CollectionRunner {
     /// How long to wait before the next request, while the run goes on.
     /// Like Postman, the delay comes between requests.
     fn delay(&self) -> Option<Duration> {
-        let run = self.run.as_ref()?;
-        if run.status != RunStatus::Running || run.cursor.next().is_none() {
-            return None;
-        }
+        let run = self
+            .run
+            .as_ref()
+            .filter(|run| run.status == RunStatus::Running)?;
+        run.cursor.next()?;
 
         Some(if run.results.is_empty() {
             Duration::ZERO
@@ -852,31 +773,15 @@ impl CollectionRunner {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(Position, Task<Result<Execution, ExecutionFailure>>)> {
-        let run = self.run.as_mut()?;
-        if run.status != RunStatus::Running {
-            return None;
-        }
-
+        let run = self
+            .run
+            .as_mut()
+            .filter(|run| run.status == RunStatus::Running)?;
         let position = run.cursor.next()?;
-        let request = &run.requests[position.index];
-        let context = &run.context;
-        let variables = RequestVariables::with_environment_session(
-            context.collection_values.clone(),
-            context.environment_values.clone(),
-            context.environment_error.clone(),
-            context.session.clone(),
-        )
-        .with_collection_auth(context.auth.clone())
-        .with_collection_scripts(context.scripts.clone())
-        .with_local_variables(context.locals.clone())
-        .with_iteration_data(run.data_row(position.iteration))
-        .with_info(ExecutionInfo {
-            request_name: request.name.to_string(),
-            request_id: request.id.to_string(),
-            iteration: position.iteration,
-            iteration_count: run.iterations,
-        });
-        let send = context.executor.execute(request.request.clone(), variables);
+        let send = run.executor.execute(
+            run.requests[position.index].request.clone(),
+            run.variables(position),
+        );
         run.sending = true;
         // The header names the request being sent.
         cx.notify();
@@ -943,31 +848,28 @@ impl CollectionRunner {
         // Ending the task cancels a request that is being sent.
         run.task = None;
 
-        if let Some((jar, kept)) = run.context.cookies.take() {
-            kept.extend(&jar);
-        }
+        run.flush_cookies();
         Cookies::changed(cx);
         cx.notify();
     }
 }
 
-/// Variable values by name.
-type Values = HashMap<String, String>;
-
 /// What a run reads from the collection before it starts.
 struct Snapshot {
-    /// The selected requests as they are saved.
     requests: Vec<RunRequest>,
-    /// Selected requests that are no longer saved.
     missing: Vec<SharedString>,
-    /// The collection's variables and the active environment's.
     files: Result<(Values, Values), String>,
-    /// The scripts and authorization the collection shares with requests.
     settings: Result<SharedSettings, String>,
-    /// Whose session the run changes.
     collection: PathBuf,
-    /// The name of the environment whose values `files` holds.
     environment: Option<SharedString>,
+}
+
+fn selected_sequence(requests: &[RunRequest]) -> Vec<SequenceItem> {
+    requests
+        .iter()
+        .cloned()
+        .map(SequenceItem::selected)
+        .collect()
 }
 
 /// The HTTP requests that run, and how many requests of other protocols
@@ -1008,11 +910,8 @@ fn saved(request: &RunRequest, collection: &Path) -> Option<RunRequest> {
     else {
         return None;
     };
-    if id != request.id.as_ref() {
-        return None;
-    }
 
-    Some(RunRequest {
+    (id == request.id.as_ref()).then(|| RunRequest {
         name: name.into(),
         request: match Request::Http(saved).resolved_from(collection) {
             Request::Http(request) => request,
@@ -1022,12 +921,8 @@ fn saved(request: &RunRequest, collection: &Path) -> Option<RunRequest> {
     })
 }
 
-fn file_name(path: &Path) -> SharedString {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
-        .into()
+fn parsed_input<T: FromStr>(input: &Option<Entity<InputState>>, cx: &App) -> Option<T> {
+    input.as_ref()?.read(cx).value().trim().parse().ok()
 }
 
 fn number_input(
@@ -1046,9 +941,10 @@ fn number_input(
 
 impl Render for CollectionRunner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.page {
-            RunnerPage::Setup => self.setup(window, cx),
-            RunnerPage::Results => self.results_page(cx),
+        if let Some(run) = &self.run {
+            self.results_page(run, cx)
+        } else {
+            self.setup(window, cx)
         }
     }
 }

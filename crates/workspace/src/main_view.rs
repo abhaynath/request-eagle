@@ -6,7 +6,6 @@ use std::{
 use gpui_kit::base::{Tab, Tabs};
 use gpui_kit::component::{
     button::*,
-    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     *,
 };
@@ -19,6 +18,7 @@ use crate::history_panel::{HistoryPanel, short_address};
 use crate::placeholder::placeholder;
 use crate::save_request;
 use crate::session::{SavedFile, SavedTab};
+use crate::sidebar_ui::{InlineRename, render_rename_input};
 use collection::{
     CollectionEditError, Collections, CollectionsEvent, SavedLocation, directory_name,
 };
@@ -49,18 +49,51 @@ pub(crate) enum Page {
     Cookies(Entity<CookiePage>),
 }
 
+macro_rules! dispatch_page {
+    ($page:expr, $entity:ident => $body:expr) => {
+        match $page {
+            Page::Request($entity) => $body,
+            Page::Grpc($entity) => $body,
+            Page::WebSocket($entity) => $body,
+            Page::Flow($entity) => $body,
+            Page::Collection($entity) => $body,
+            Page::Runner($entity) => $body,
+            Page::Environment($entity) => $body,
+            Page::Cookies($entity) => $body,
+        }
+    };
+}
+
+macro_rules! dispatch_request {
+    ($page:expr, $draft:ident => $body:expr, $($rest:tt)+) => {
+        match $page {
+            Page::Request($draft) => $body,
+            Page::Grpc($draft) => $body,
+            Page::WebSocket($draft) => $body,
+            $($rest)+
+        }
+    };
+    ($page:expr, $draft:ident => $body:expr $(,)?) => {
+        match $page {
+            Page::Request($draft) => $body,
+            Page::Grpc($draft) => $body,
+            Page::WebSocket($draft) => $body,
+            _ => {}
+        }
+    };
+}
+
 impl Page {
     fn is_dirty(&self, cx: &App) -> bool {
-        match self {
-            Page::Request(draft) => draft.read(cx).is_dirty(),
-            Page::Grpc(draft) => draft.read(cx).is_dirty(),
-            Page::WebSocket(draft) => draft.read(cx).is_dirty(),
+        dispatch_request!(
+            self,
+            draft => draft.read(cx).is_dirty(),
             Page::Flow(editor) => editor.read(cx).is_dirty(),
             Page::Collection(page) => page.read(cx).is_dirty(),
             Page::Environment(editor) => editor.read(cx).is_dirty(),
             // A run's results are not saved.
             Page::Runner(_) | Page::Cookies(_) => false,
-        }
+        )
     }
 
     /// The method or protocol shown before a request tab's title.
@@ -69,40 +102,18 @@ impl Page {
             Page::Request(draft) => Some(draft.read(cx).request.method.as_str()),
             Page::Grpc(_) => Some("gRPC"),
             Page::WebSocket(_) => Some("WS"),
-            Page::Flow(_)
-            | Page::Collection(_)
-            | Page::Runner(_)
-            | Page::Environment(_)
-            | Page::Cookies(_) => None,
+            _ => None,
         }
     }
 
     /// Where a request tab's file is saved.
     pub(crate) fn location<'a>(&self, cx: &'a App) -> Option<&'a SavedLocation> {
-        match self {
-            Page::Request(draft) => draft.read(cx).storage.location(),
-            Page::Grpc(draft) => draft.read(cx).storage.location(),
-            Page::WebSocket(draft) => draft.read(cx).storage.location(),
-            Page::Flow(_)
-            | Page::Collection(_)
-            | Page::Runner(_)
-            | Page::Environment(_)
-            | Page::Cookies(_) => None,
-        }
+        dispatch_request!(self, draft => draft.read(cx).storage.location(), _ => None)
     }
 
     /// The page's entity, which cites name it by.
     fn entity_id(&self) -> EntityId {
-        match self {
-            Page::Request(draft) => draft.entity_id(),
-            Page::Grpc(draft) => draft.entity_id(),
-            Page::WebSocket(draft) => draft.entity_id(),
-            Page::Flow(editor) => editor.entity_id(),
-            Page::Collection(page) => page.entity_id(),
-            Page::Runner(runner) => runner.entity_id(),
-            Page::Environment(editor) => editor.entity_id(),
-            Page::Cookies(page) => page.entity_id(),
-        }
+        dispatch_page!(self, entity => entity.entity_id())
     }
 
     pub(crate) fn is_request(&self) -> bool {
@@ -121,18 +132,9 @@ impl Page {
     }
 
     /// Name a request tab's request before it is saved.
+    /// Flows are always saved, so they are renamed in the sidebar.
     fn set_name(&self, name: SharedString, cx: &mut App) {
-        match self {
-            Page::Request(draft) => draft.update(cx, |draft, cx| draft.set_name(name, cx)),
-            Page::Grpc(draft) => draft.update(cx, |draft, cx| draft.set_name(name, cx)),
-            Page::WebSocket(draft) => draft.update(cx, |draft, cx| draft.set_name(name, cx)),
-            // Flows are always saved, so they are renamed in the sidebar.
-            Page::Flow(_)
-            | Page::Collection(_)
-            | Page::Runner(_)
-            | Page::Environment(_)
-            | Page::Cookies(_) => {}
-        }
+        dispatch_request!(self, draft => draft.update(cx, |draft, cx| draft.set_name(name, cx)));
     }
 
     /// The tab as the next launch reopens it. `dirty` is the tab's marker of
@@ -160,19 +162,12 @@ impl Page {
             }
         }
 
-        match self {
-            Page::Request(draft) => {
+        dispatch_request!(
+            self,
+            draft => {
                 let draft = draft.read(cx);
                 request(title, &draft.storage, &draft.request, dirty)
-            }
-            Page::Grpc(draft) => {
-                let draft = draft.read(cx);
-                request(title, &draft.storage, &draft.request, dirty)
-            }
-            Page::WebSocket(draft) => {
-                let draft = draft.read(cx);
-                request(title, &draft.storage, &draft.request, dirty)
-            }
+            },
             Page::Flow(editor) => {
                 let editor = editor.read(cx);
                 SavedTab::Flow {
@@ -191,36 +186,26 @@ impl Page {
                 name: editor.read(cx).name.to_string(),
             },
             Page::Cookies(_) => SavedTab::Cookies,
-        }
+        )
     }
 
     /// The name a page gives its tab. Pages without one keep the title their
     /// tab opened with, such as Untitled 2.
     fn title(&self, cx: &App) -> Option<SharedString> {
-        match self {
-            Page::Request(draft) => draft.read(cx).storage.name(),
-            Page::Grpc(draft) => draft.read(cx).storage.name(),
-            Page::WebSocket(draft) => draft.read(cx).storage.name(),
+        dispatch_request!(
+            self,
+            draft => draft.read(cx).storage.name(),
             Page::Flow(editor) => Some(editor.read(cx).name.clone()),
             Page::Collection(page) => Some(page.read(cx).name().to_owned().into()),
             Page::Runner(runner) => Some(runner.read(cx).name().clone()),
             Page::Environment(editor) => Some(editor.read(cx).name.clone()),
             Page::Cookies(_) => None,
-        }
+        )
     }
 
     /// A request tab's request, as edited.
     fn request(&self, cx: &App) -> Option<request::Request> {
-        match self {
-            Page::Request(draft) => Some(draft.read(cx).request.clone().into()),
-            Page::Grpc(draft) => Some(draft.read(cx).request.clone().into()),
-            Page::WebSocket(draft) => Some(draft.read(cx).request.clone().into()),
-            Page::Flow(_)
-            | Page::Collection(_)
-            | Page::Runner(_)
-            | Page::Environment(_)
-            | Page::Cookies(_) => None,
-        }
+        dispatch_request!(self, draft => Some(draft.read(cx).request.clone().into()), _ => None)
     }
 
     /// What the page edits, as the prompts about saving it call it.
@@ -249,11 +234,12 @@ impl Page {
     /// changes. Every change is reported, so the session can be saved.
     fn observe(&self, id: u64, cx: &mut Context<MainView>) -> Subscription {
         let on_change = move |this: &mut MainView, cx: &mut Context<MainView>| {
-            let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id) else {
+            let Some(index) = this.tab_by_id(id) else {
                 return;
             };
             cx.emit(TabEdited);
 
+            let tab = &mut this.tabs[index];
             let title = tab.page.title(cx).unwrap_or_else(|| tab.title.clone());
             let label = tab.page.label(cx);
             let dirty = tab.page.is_dirty(cx);
@@ -266,16 +252,7 @@ impl Page {
             }
         };
 
-        match self {
-            Page::Request(draft) => cx.observe(draft, move |this, _, cx| on_change(this, cx)),
-            Page::Grpc(draft) => cx.observe(draft, move |this, _, cx| on_change(this, cx)),
-            Page::WebSocket(draft) => cx.observe(draft, move |this, _, cx| on_change(this, cx)),
-            Page::Flow(editor) => cx.observe(editor, move |this, _, cx| on_change(this, cx)),
-            Page::Collection(page) => cx.observe(page, move |this, _, cx| on_change(this, cx)),
-            Page::Runner(runner) => cx.observe(runner, move |this, _, cx| on_change(this, cx)),
-            Page::Environment(editor) => cx.observe(editor, move |this, _, cx| on_change(this, cx)),
-            Page::Cookies(page) => cx.observe(page, move |this, _, cx| on_change(this, cx)),
-        }
+        dispatch_page!(self, entity => cx.observe(entity, move |this, _, cx| on_change(this, cx)))
     }
 
     /// Keep the requests a request tab sends in history, and count them in
@@ -340,28 +317,21 @@ impl Page {
                 record(draft, history.clone(), cx),
                 end(draft, history, WebSocketDraft::stopped, cx),
             ],
-            Page::Flow(_)
-            | Page::Collection(_)
-            | Page::Runner(_)
-            | Page::Environment(_)
-            | Page::Cookies(_) => Vec::new(),
+            _ => Vec::new(),
         }
     }
 
     fn prepare(&self, window: &mut Window, cx: &mut App) {
-        match self {
-            Page::Request(draft) => draft.update(cx, |draft, cx| draft.prepare(window, cx)),
-            Page::Grpc(draft) => draft.update(cx, |draft, cx| draft.prepare(window, cx)),
-            Page::WebSocket(draft) => draft.update(cx, |draft, cx| draft.prepare(window, cx)),
-            Page::Flow(editor) => editor.update(cx, |editor, cx| editor.prepare(window, cx)),
-            Page::Collection(page) => page.update(cx, |page, cx| page.prepare(window, cx)),
-            Page::Runner(runner) => runner.update(cx, |runner, cx| runner.prepare(window, cx)),
-            Page::Environment(editor) => editor.update(cx, |editor, cx| editor.prepare(window, cx)),
-            Page::Cookies(page) => page.update(cx, |page, cx| page.prepare(window, cx)),
-        }
+        dispatch_page!(self, entity => entity.update(cx, |page, cx| page.prepare(window, cx)));
     }
 
     fn render(&self) -> AnyElement {
+        fn cached<T: Render + 'static>(view: &Entity<T>) -> AnyElement {
+            view.clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        }
+
         match self {
             // Only the request editor's expensive children are cached; selecting
             // a response must not invalidate a cache around the entire page.
@@ -371,22 +341,10 @@ impl Page {
             Page::WebSocket(draft) => draft.clone().into_any_element(),
             // The canvas redraws while it is dragged or runs.
             Page::Flow(editor) => editor.clone().into_any_element(),
-            Page::Collection(page) => page
-                .clone()
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-            Page::Runner(runner) => runner
-                .clone()
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-            Page::Environment(editor) => editor
-                .clone()
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-            Page::Cookies(page) => page
-                .clone()
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
+            Page::Collection(page) => cached(page),
+            Page::Runner(runner) => cached(runner),
+            Page::Environment(editor) => cached(editor),
+            Page::Cookies(page) => cached(page),
         }
     }
 }
@@ -403,13 +361,6 @@ pub(crate) struct PageTab {
     /// The history entry the tab was opened from.
     history: Option<String>,
     _subscriptions: Vec<Subscription>,
-}
-
-/// A request tab whose name is being edited in place.
-struct TabRename {
-    tab: u64,
-    input: Entity<InputState>,
-    _subscription: Subscription,
 }
 
 /// Why a tab was not saved.
@@ -438,6 +389,12 @@ impl From<FlowLibraryError> for SaveFailure {
     }
 }
 
+enum TabFollow {
+    Keep,
+    Reopen,
+    Close,
+}
+
 /// The page of a tab changed, such as a request being edited in it.
 pub(crate) struct TabEdited;
 
@@ -454,7 +411,7 @@ pub(crate) struct MainView {
     /// The tab that could not be saved, because what it edits was changed
     /// outside the app. It asks whose changes to keep.
     changed_on_disk: Option<u64>,
-    rename: Option<TabRename>,
+    rename: Option<InlineRename<u64>>,
     save_error: Option<String>,
     variable_sessions: environment::EnvironmentSessions,
     pub(crate) environments: Entity<Environments>,
@@ -464,8 +421,7 @@ pub(crate) struct MainView {
     flows: Entity<FlowPanel>,
     /// Keeps the requests that tabs send.
     history: Entity<HistoryPanel>,
-    _environment_subscriptions: [Subscription; 2],
-    _collections_subscription: Subscription,
+    _subscriptions: [Subscription; 3],
 }
 
 impl MainView {
@@ -485,16 +441,17 @@ impl MainView {
     ) -> Self {
         let environment_picker =
             cx.new(|cx| EnvironmentPicker::new(environments.clone(), window, cx));
-        let picker_subscription = cx.subscribe_in(
-            &environment_picker,
-            window,
-            |this, _, _: &CreateEnvironmentRequested, window, cx| {
-                this.create_environment(window, cx)
-            },
-        );
-        let environments_subscription = cx.subscribe(&environments, Self::on_environments_event);
-        let collections_subscription =
-            cx.subscribe_in(&collections, window, Self::on_collections_event);
+        let subscriptions = [
+            cx.subscribe_in(
+                &environment_picker,
+                window,
+                |this, _, _: &CreateEnvironmentRequested, window, cx| {
+                    this.create_environment(window, cx)
+                },
+            ),
+            cx.subscribe(&environments, Self::on_environments_event),
+            cx.subscribe_in(&collections, window, Self::on_collections_event),
+        ];
 
         let mut view = Self {
             tabs: Vec::new(),
@@ -513,8 +470,7 @@ impl MainView {
             collections,
             flows,
             history,
-            _environment_subscriptions: [picker_subscription, environments_subscription],
-            _collections_subscription: collections_subscription,
+            _subscriptions: subscriptions,
         };
 
         let mut selected = None;
@@ -529,6 +485,26 @@ impl MainView {
         }
 
         view
+    }
+
+    fn tab_by_id(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    fn subscribe_save<T: EventEmitter<E> + 'static, E: 'static>(
+        &mut self,
+        index: usize,
+        entity: &Entity<T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.tabs[index].id;
+        let subscription = cx.subscribe_in(entity, window, move |this, _, _: &E, window, cx| {
+            if let Some(index) = this.tab_by_id(id) {
+                this.save_tab(index, false, window, cx);
+            }
+        });
+        self.tabs[index]._subscriptions.push(subscription);
     }
 
     /// Reopen a tab saved when the app closed, selecting it, and tell whether
@@ -619,13 +595,8 @@ impl MainView {
         storage: Storage,
         cx: &mut Context<Self>,
     ) -> usize {
-        let index = match draft.unwrap_or_else(|| saved.clone()) {
-            request::Request::Http(request) => self.open_draft(title, request, storage, cx),
-            request::Request::Grpc(request) => self.open_grpc_draft(title, request, storage, cx),
-            request::Request::WebSocket(request) => {
-                self.open_websocket(title, request, storage, cx)
-            }
-        };
+        let index =
+            self.open_request_draft(title, draft.unwrap_or_else(|| saved.clone()), storage, cx);
 
         match (&self.tabs[index].page, saved) {
             (Page::Request(draft), request::Request::Http(saved)) => {
@@ -697,28 +668,57 @@ impl MainView {
         index
     }
 
+    fn open_request_draft(
+        &mut self,
+        title: SharedString,
+        request: request::Request,
+        storage: Storage,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let sessions = self.variable_sessions.clone();
+        let environments = self.environments.clone();
+        let page =
+            match request {
+                request::Request::Http(request) => Page::Request(cx.new(|cx| {
+                    RequestDraft::new(request, storage, sessions, Some(environments), cx)
+                })),
+                request::Request::Grpc(request) => {
+                    Page::Grpc(cx.new(|cx| {
+                        GrpcDraft::new(request, storage, sessions, Some(environments), cx)
+                    }))
+                }
+                request::Request::WebSocket(request) => Page::WebSocket(cx.new(|cx| {
+                    WebSocketDraft::new(request, storage, sessions, Some(environments), cx)
+                })),
+            };
+
+        self.open_tab(title, page, cx)
+    }
+
+    fn open_untitled(&mut self, request: request::Request, cx: &mut Context<Self>) -> usize {
+        let title = format!("Untitled {}", self.next_id).into();
+        self.open_request_draft(title, request, Storage::Unsaved { name: None }, cx)
+    }
+
     /// How many changes from outside the app the saved request or flow of a
     /// page has taken so far.
     fn outside_changes(&self, page: &Page, cx: &App) -> u64 {
-        if let Page::Flow(editor) = page {
-            return self
+        match page {
+            Page::Flow(editor) => self
                 .flows
                 .read(cx)
                 .get(&editor.read(cx).path)
-                .map_or(0, |saved| saved.outside_changes);
-        }
-
-        if let Page::Collection(page) = page {
-            return self
+                .map_or(0, |saved| saved.outside_changes),
+            Page::Collection(page) => self
                 .collections
                 .read(cx)
                 .collection(&page.read(cx).path)
-                .map_or(0, |collection| collection.outside_changes());
+                .map_or(0, |collection| collection.outside_changes()),
+            _ => page
+                .location(cx)
+                .and_then(|location| self.collections.read(cx).registry().file(&location.path))
+                .map_or(0, |file| file.outside_changes()),
         }
-
-        page.location(cx)
-            .and_then(|location| self.collections.read(cx).registry().file(&location.path))
-            .map_or(0, |file| file.outside_changes())
     }
 
     /// Show the saved collection or request at `path`, reusing its tab when
@@ -752,18 +752,7 @@ impl MainView {
         }
 
         let title: SharedString = location.name.clone().into();
-        let storage = Storage::Saved(location);
-        match request {
-            request::Request::Http(request) => {
-                self.open_draft(title, request.clone(), storage, cx);
-            }
-            request::Request::Grpc(request) => {
-                self.open_grpc_draft(title, request.clone(), storage, cx);
-            }
-            request::Request::WebSocket(request) => {
-                self.open_websocket(title, request.clone(), storage, cx);
-            }
-        }
+        self.open_request_draft(title, request.clone(), Storage::Saved(location), cx);
     }
 
     /// Follow collections, folders and requests renamed, moved or deleted in
@@ -835,18 +824,10 @@ impl MainView {
         location: SavedLocation,
         cx: &mut Context<Self>,
     ) {
-        match &self.tabs[index].page {
-            Page::Request(draft) => draft.update(cx, |draft, cx| draft.set_location(location, cx)),
-            Page::Grpc(draft) => draft.update(cx, |draft, cx| draft.set_location(location, cx)),
-            Page::WebSocket(draft) => {
-                draft.update(cx, |draft, cx| draft.set_location(location, cx))
-            }
-            Page::Flow(_)
-            | Page::Collection(_)
-            | Page::Runner(_)
-            | Page::Environment(_)
-            | Page::Cookies(_) => {}
-        }
+        dispatch_request!(
+            &self.tabs[index].page,
+            draft => draft.update(cx, |draft, cx| draft.set_location(location, cx))
+        );
     }
 
     /// Show a saved flow, reusing its tab when it is open. Returns the tab's index.
@@ -856,7 +837,13 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        if let Some(index) = self.flow_tab(&saved.path, &saved.id, cx) {
+        if let Some(index) = self.tabs.iter().position(|tab| match &tab.page {
+            Page::Flow(editor) => {
+                let editor = editor.read(cx);
+                editor.path == saved.path && editor.id.as_ref() == saved.id
+            }
+            _ => false,
+        }) {
             self.select_tab(index, cx);
             return index;
         }
@@ -880,16 +867,6 @@ impl MainView {
         self.tabs[index]._subscriptions.push(subscription);
 
         index
-    }
-
-    fn flow_tab(&self, path: &Path, id: &str, cx: &App) -> Option<usize> {
-        self.tabs.iter().position(|tab| match &tab.page {
-            Page::Flow(editor) => {
-                let editor = editor.read(cx);
-                editor.path == path && editor.id.as_ref() == id
-            }
-            _ => false,
-        })
     }
 
     /// Follow a flow renamed in the sidebar or its tab.
@@ -933,53 +910,76 @@ impl MainView {
         self.prepare_active_tab(window, cx);
     }
 
-    /// Follow flows read from disk again, as after an agent changed them.
-    /// Tabs of flows that are gone close, and tabs without unsaved changes
-    /// show the flow as it is saved now. Tabs with unsaved changes stay;
-    /// saving them asks whose changes to keep.
-    pub(crate) fn follow_flows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Close or reopen clean tabs according to `decide`, keeping the selected
+    /// tab selected even when it is replaced.
+    fn reopen_stale_tabs(
+        &mut self,
+        decide: impl Fn(&Self, &PageTab, &App) -> TabFollow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut selected = self.selected.map(|index| self.tabs[index].id);
         let mut index = 0;
+
         while index < self.tabs.len() {
             let tab = &self.tabs[index];
-            let Page::Flow(editor) = &tab.page else {
-                index += 1;
-                continue;
-            };
             if tab.page.is_dirty(cx) {
                 index += 1;
                 continue;
             }
 
-            let editor = editor.read(cx);
-            let outside_changes = self
-                .flows
-                .read(cx)
-                .get(&editor.path)
-                .filter(|saved| saved.id == editor.id.as_ref())
-                .map(|saved| saved.outside_changes);
-            match outside_changes {
-                None => {
+            match decide(self, tab, cx) {
+                TabFollow::Keep => {}
+                TabFollow::Close => {
                     self.remove_tab(index, cx);
                     continue;
                 }
-                Some(changes) if changes != tab.outside_changes => {
+                TabFollow::Reopen => {
                     let id = tab.id;
                     match self.reopen_tab(index, window, cx) {
                         Some(reopened) if selected == Some(id) => selected = Some(reopened),
                         Some(_) => {}
+                        // The next tab moved into its place.
                         None => continue,
                     }
                 }
-                Some(_) => {}
             }
 
             index += 1;
         }
 
-        self.selected = selected.and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
+        self.selected = selected.and_then(|id| self.tab_by_id(id));
         self.scroll_to_tab = self.selected;
         cx.notify();
+    }
+
+    /// Follow flows read from disk again, as after an agent changed them.
+    /// Tabs of flows that are gone close, and tabs without unsaved changes
+    /// show the flow as it is saved now. Tabs with unsaved changes stay;
+    /// saving them asks whose changes to keep.
+    pub(crate) fn follow_flows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reopen_stale_tabs(
+            |this, tab, cx| {
+                let Page::Flow(editor) = &tab.page else {
+                    return TabFollow::Keep;
+                };
+                let editor = editor.read(cx);
+                let outside_changes = this
+                    .flows
+                    .read(cx)
+                    .get(&editor.path)
+                    .filter(|saved| saved.id == editor.id.as_ref())
+                    .map(|saved| saved.outside_changes);
+
+                match outside_changes {
+                    None => TabFollow::Close,
+                    Some(changes) if changes != tab.outside_changes => TabFollow::Reopen,
+                    Some(_) => TabFollow::Keep,
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     /// Close the tab of a flow deleted in the sidebar.
@@ -1028,16 +1028,7 @@ impl MainView {
             )
         });
         let index = self.open_tab(name, Page::Collection(page.clone()), cx);
-        let id = self.tabs[index].id;
-        let subscription = cx.subscribe_in(
-            &page,
-            window,
-            move |this, _, _: &SaveCollection, window, cx| {
-                if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
-                    this.save_tab(index, false, window, cx);
-                }
-            },
-        );
+        self.subscribe_save::<_, SaveCollection>(index, &page, window, cx);
         let run_subscription = cx.subscribe_in(
             &page,
             window,
@@ -1047,9 +1038,7 @@ impl MainView {
                 this.prepare_active_tab(window, cx);
             },
         );
-        self.tabs[index]
-            ._subscriptions
-            .extend([subscription, run_subscription]);
+        self.tabs[index]._subscriptions.push(run_subscription);
 
         true
     }
@@ -1073,7 +1062,11 @@ impl MainView {
             })
             .collect();
 
-        if let Some(index) = self.runner_tab(path, cx) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| matches!(&tab.page, Page::Runner(r) if r.read(cx).path == path))
+        {
             if let Page::Runner(runner) = &self.tabs[index].page {
                 runner.update(cx, |runner, cx| runner.refresh(requests, cx));
             }
@@ -1100,18 +1093,10 @@ impl MainView {
         true
     }
 
-    fn runner_tab(&self, path: &Path, cx: &App) -> Option<usize> {
-        self.tabs.iter().position(|tab| match &tab.page {
-            Page::Runner(runner) => runner.read(cx).path == path,
-            _ => false,
-        })
-    }
-
     fn collection_tab(&self, path: &Path, cx: &App) -> Option<usize> {
-        self.tabs.iter().position(|tab| match &tab.page {
-            Page::Collection(page) => page.read(cx).path == path,
-            _ => false,
-        })
+        self.tabs
+            .iter()
+            .position(|tab| matches!(&tab.page, Page::Collection(p) if p.read(cx).path == path))
     }
 
     /// Close the tabs of a deleted collection, folder or request, so a later
@@ -1123,9 +1108,8 @@ impl MainView {
         }
 
         // Its runners and those of what it holds end with it.
-        while let Some(index) = self.tabs.iter().position(|tab| match &tab.page {
-            Page::Runner(runner) => runner.read(cx).path.starts_with(path),
-            _ => false,
+        while let Some(index) = self.tabs.iter().position(|tab| {
+            matches!(&tab.page, Page::Runner(runner) if runner.read(cx).path.starts_with(path))
         }) {
             self.remove_tab(index, cx);
         }
@@ -1168,10 +1152,9 @@ impl MainView {
     ) {
         self.relocate_runners(previous_path, path, path, cx);
 
-        let Some(index) = self.collection_tab(previous_path, cx) else {
-            return;
-        };
-        if let Page::Collection(page) = &self.tabs[index].page {
+        if let Some(index) = self.collection_tab(previous_path, cx)
+            && let Page::Collection(page) = &self.tabs[index].page
+        {
             page.update(cx, |page, cx| {
                 page.relocate(path.to_path_buf(), directory_name(path), window, cx)
             });
@@ -1209,76 +1192,18 @@ impl MainView {
         request: request::HttpRequest,
         cx: &mut Context<Self>,
     ) {
-        let title = format!("Untitled {}", self.next_id);
-        self.open_draft(title.into(), request, Storage::Unsaved { name: None }, cx);
-
-        if let Some(Page::Request(draft)) = self.tabs.last().map(|tab| &tab.page) {
+        let index = self.open_untitled(request.into(), cx);
+        if let Page::Request(draft) = &self.tabs[index].page {
             draft.update(cx, |draft, cx| draft.mark_saved(Default::default(), cx));
         }
     }
 
     pub(crate) fn new_websocket_tab(&mut self, cx: &mut Context<Self>) {
-        let title = format!("Untitled {}", self.next_id);
-        self.open_websocket(
-            title.into(),
-            Default::default(),
-            Storage::Unsaved { name: None },
-            cx,
-        );
-    }
-
-    fn open_websocket(
-        &mut self,
-        title: SharedString,
-        request: request::WebSocketRequest,
-        storage: Storage,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        let sessions = self.variable_sessions.clone();
-        let environments = self.environments.clone();
-        let draft =
-            cx.new(|cx| WebSocketDraft::new(request, storage, sessions, Some(environments), cx));
-
-        self.open_tab(title, Page::WebSocket(draft), cx)
-    }
-
-    fn open_draft(
-        &mut self,
-        title: SharedString,
-        request: request::HttpRequest,
-        storage: Storage,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        let sessions = self.variable_sessions.clone();
-        let environments = self.environments.clone();
-        let draft =
-            cx.new(|cx| RequestDraft::new(request, storage, sessions, Some(environments), cx));
-
-        self.open_tab(title, Page::Request(draft), cx)
+        self.open_untitled(request::Request::WebSocket(Default::default()), cx);
     }
 
     pub(crate) fn new_grpc_tab(&mut self, cx: &mut Context<Self>) {
-        let title = format!("Untitled {}", self.next_id);
-        self.open_grpc_draft(
-            title.into(),
-            Default::default(),
-            Storage::Unsaved { name: None },
-            cx,
-        );
-    }
-
-    fn open_grpc_draft(
-        &mut self,
-        title: SharedString,
-        request: request::GrpcRequest,
-        storage: Storage,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        let sessions = self.variable_sessions.clone();
-        let environments = self.environments.clone();
-        let draft = cx.new(|cx| GrpcDraft::new(request, storage, sessions, Some(environments), cx));
-
-        self.open_tab(title, Page::Grpc(draft), cx)
+        self.open_untitled(request::Request::Grpc(Default::default()), cx);
     }
 
     /// Show a request from history as a new unsaved tab, with the response
@@ -1303,14 +1228,8 @@ impl MainView {
             "" => format!("Untitled {}", self.next_id).into(),
             address => address.to_owned().into(),
         };
-        let storage = Storage::Unsaved { name: None };
-        let index = match record.request {
-            request::Request::Http(request) => self.open_draft(title, request, storage, cx),
-            request::Request::Grpc(request) => self.open_grpc_draft(title, request, storage, cx),
-            request::Request::WebSocket(request) => {
-                self.open_websocket(title, request, storage, cx)
-            }
-        };
+        let index =
+            self.open_request_draft(title, record.request, Storage::Unsaved { name: None }, cx);
 
         if let Page::Request(draft) = &self.tabs[index].page {
             draft.update(cx, |draft, cx| {
@@ -1362,29 +1281,18 @@ impl MainView {
         let environments = self.environments.clone();
         let editor = cx.new(|cx| EnvironmentEditor::new(name.clone(), environments, cx));
         let index = self.open_tab(name, Page::Environment(editor.clone()), cx);
-        let id = self.tabs[index].id;
-        let subscription = cx.subscribe_in(
-            &editor,
-            window,
-            move |this, _, _: &SaveEnvironment, window, cx| {
-                if let Some(index) = this.tabs.iter().position(|tab| tab.id == id) {
-                    this.save_tab(index, false, window, cx);
-                }
-            },
-        );
-        self.tabs[index]._subscriptions.push(subscription);
+        self.subscribe_save::<_, SaveEnvironment>(index, &editor, window, cx);
 
         editor
     }
 
     /// Show the cookie jar, reusing its tab when it is open.
     pub(crate) fn open_cookies(&mut self, cx: &mut Context<Self>) {
-        let open = self
+        match self
             .tabs
             .iter()
-            .position(|tab| matches!(tab.page, Page::Cookies(_)));
-
-        match open {
+            .position(|tab| matches!(tab.page, Page::Cookies(_)))
+        {
             Some(index) => self.select_tab(index, cx),
             None => {
                 let page = cx.new(CookiePage::new);
@@ -1419,15 +1327,11 @@ impl MainView {
         event: &EnvironmentsEvent,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            // Only the environment's editor renames it, and its tab follows
-            // the editor's name.
-            EnvironmentsEvent::Renamed { .. } => {}
-            EnvironmentsEvent::Deleted(name) => {
-                if let Some((index, _)) = self.environment_tab(name, cx) {
-                    self.remove_tab(index, cx);
-                }
-            }
+        // Only the environment's editor renames it, and its tab follows the editor's name.
+        if let EnvironmentsEvent::Deleted(name) = event
+            && let Some((index, _)) = self.environment_tab(name, cx)
+        {
+            self.remove_tab(index, cx);
         }
 
         cx.notify();
@@ -1447,7 +1351,6 @@ impl MainView {
 
         self.selected = Some(index);
         self.scroll_to_tab = Some(index);
-
         cx.notify();
     }
 
@@ -1462,7 +1365,6 @@ impl MainView {
         } else {
             (index + 1) % count
         };
-
         self.select_tab(next, cx);
     }
 
@@ -1509,9 +1411,7 @@ impl MainView {
                 Some(selected.min(self.tabs.len() - 1))
             }
         });
-
         self.scroll_to_tab = self.selected;
-
         cx.notify();
     }
 
@@ -1519,6 +1419,11 @@ impl MainView {
         if let Some(index) = self.selected {
             self.save_tab(index, false, window, cx);
         }
+    }
+
+    fn finish_save(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs[index].outside_changes = self.outside_changes(&self.tabs[index].page, cx);
+        self.close_saved_tab(index, window, cx);
     }
 
     /// `overwrite` saves the tab over the changes made outside the app to
@@ -1542,51 +1447,57 @@ impl MainView {
         let id = tab.id;
         let outside_changes = tab.outside_changes;
 
-        match tab.page.clone() {
+        dispatch_request!(
+            tab.page.clone(),
+            draft => {
+                let request = draft.read(cx).request.clone();
+                let storage = draft.read(cx).storage.clone();
+
+                if self.save_request_at(id, storage, request.clone().into(), overwrite, window, cx)
+                {
+                    draft.update(cx, |draft, cx| draft.mark_saved(request, cx));
+                    self.close_saved_tab(index, window, cx);
+                }
+            },
             Page::Environment(editor) => {
                 if !overwrite && editor.read(cx).changed_outside(cx) {
                     self.changed_on_disk = Some(id);
                 } else {
                     // The editor shows its own save errors next to the variables.
                     let saved = editor.update(cx, |editor, cx| editor.save(cx)).is_ok();
-
                     if saved && self.pending_close == Some(id) {
                         self.remove_tab(index, cx);
                     }
                 }
             }
             Page::Collection(page) => {
-                let path = page.read(cx).path.clone();
-                let result = page
-                    .read(cx)
-                    .settings()
-                    .map_err(SaveFailure::Error)
-                    .and_then(|settings| {
-                        let path = self.collections.update(cx, |collections, cx| {
-                            collections.save_collection(
-                                &path,
-                                &settings.name,
-                                settings.variables.iter().cloned().collect(),
-                                collection::SharedSettings {
-                                    scripts: settings.scripts.clone(),
-                                    auth: settings.auth.clone(),
-                                },
-                                outside_changes,
-                                overwrite,
-                                cx,
-                            )
-                        })?;
-
-                        Ok((path, settings))
-                    });
+                let (path, settings) = {
+                    let page = page.read(cx);
+                    (page.path.clone(), page.settings())
+                };
+                let result = settings.map_err(SaveFailure::Error).and_then(|settings| {
+                    let saved_path = self.collections.update(cx, |collections, cx| {
+                        collections.save_collection(
+                            &path,
+                            &settings.name,
+                            settings.variables.iter().cloned().collect(),
+                            collection::SharedSettings {
+                                scripts: settings.scripts.clone(),
+                                auth: settings.auth.clone(),
+                            },
+                            outside_changes,
+                            overwrite,
+                            cx,
+                        )
+                    })?;
+                    Ok((saved_path, settings))
+                });
 
                 match result {
                     Ok((path, settings)) => {
                         page.update(cx, |page, cx| page.mark_saved(path, settings, cx));
                         // The saved settings are the ones the tab edits from now on.
-                        self.tabs[index].outside_changes =
-                            self.outside_changes(&self.tabs[index].page, cx);
-                        self.close_saved_tab(index, window, cx);
+                        self.finish_save(index, window, cx);
                     }
                     Err(failure) => self.save_failed(id, "collection", failure),
                 }
@@ -1612,7 +1523,6 @@ impl MainView {
                             flows.save(&path, &flow_id, outside_changes, flow)
                         }
                     })?;
-
                     Ok(())
                 });
 
@@ -1620,44 +1530,12 @@ impl MainView {
                     Ok(()) => {
                         editor.update(cx, |editor, cx| editor.mark_saved(flow, cx));
                         // The saved flow is the one the tab edits from now on.
-                        self.tabs[index].outside_changes =
-                            self.outside_changes(&self.tabs[index].page, cx);
-                        self.close_saved_tab(index, window, cx);
+                        self.finish_save(index, window, cx);
                     }
                     Err(failure) => self.save_failed(id, "flow", failure),
                 }
             }
-            Page::Request(draft) => {
-                let request = draft.read(cx).request.clone();
-                let storage = draft.read(cx).storage.clone();
-
-                if self.save_request_at(id, storage, request.clone().into(), overwrite, window, cx)
-                {
-                    draft.update(cx, |draft, cx| draft.mark_saved(request, cx));
-                    self.close_saved_tab(index, window, cx);
-                }
-            }
-            Page::Grpc(draft) => {
-                let request = draft.read(cx).request.clone();
-                let storage = draft.read(cx).storage.clone();
-
-                if self.save_request_at(id, storage, request.clone().into(), overwrite, window, cx)
-                {
-                    draft.update(cx, |draft, cx| draft.mark_saved(request, cx));
-                    self.close_saved_tab(index, window, cx);
-                }
-            }
-            Page::WebSocket(draft) => {
-                let request = draft.read(cx).request.clone();
-                let storage = draft.read(cx).storage.clone();
-
-                if self.save_request_at(id, storage, request.clone().into(), overwrite, window, cx)
-                {
-                    draft.update(cx, |draft, cx| draft.mark_saved(request, cx));
-                    self.close_saved_tab(index, window, cx);
-                }
-            }
-        }
+        );
 
         cx.notify();
     }
@@ -1692,14 +1570,19 @@ impl MainView {
             }
         };
 
-        let tab = self.tabs.iter().position(|tab| tab.id == tab_id);
+        let tab = self.tab_by_id(tab_id);
         let outside_changes = tab.map_or(0, |tab| self.tabs[tab].outside_changes);
         let result = self.collections.update(cx, |collections, cx| {
             if overwrite {
                 collections.overwrite_request(&location.path, &location.id, request, cx)
             } else {
-                let (path, id) = (&location.path, &location.id);
-                collections.update_request(path, id, outside_changes, request, cx)
+                collections.update_request(
+                    &location.path,
+                    &location.id,
+                    outside_changes,
+                    request,
+                    cx,
+                )
             }
         });
 
@@ -1709,12 +1592,10 @@ impl MainView {
                 if let Some(tab) = tab {
                     self.tabs[tab].outside_changes = self.outside_changes(&self.tabs[tab].page, cx);
                 }
-
                 true
             }
             Err(error) => {
                 self.save_failed(tab_id, "request", error.into());
-
                 false
             }
         }
@@ -1809,14 +1690,14 @@ impl MainView {
         let count = self.tabs.len();
 
         match &page {
-            Page::Request(_) | Page::Grpc(_) | Page::WebSocket(_) => {
-                if let Some(location) = page.location(cx).cloned() {
-                    self.open_saved(&location.path, window, cx);
+            Page::Request(_) | Page::Grpc(_) | Page::WebSocket(_) | Page::Collection(_) => {
+                let path = match &page {
+                    Page::Collection(page) => Some(page.read(cx).path.clone()),
+                    _ => page.location(cx).map(|location| location.path.clone()),
+                };
+                if let Some(path) = path {
+                    self.open_saved(&path, window, cx);
                 }
-            }
-            Page::Collection(page) => {
-                let path = page.read(cx).path.clone();
-                self.open_saved(&path, window, cx);
             }
             Page::Flow(editor) => {
                 let path = editor.read(cx).path.clone();
@@ -1874,44 +1755,32 @@ impl MainView {
             self.close_deleted(&path, cx);
         }
 
-        let mut selected = self.selected.map(|index| self.tabs[index].id);
-        let mut index = 0;
-        while index < self.tabs.len() {
-            let tab = &self.tabs[index];
-            if tab.page.is_dirty(cx) {
-                index += 1;
-                continue;
-            }
+        self.reopen_stale_tabs(
+            |this, tab, cx| {
+                let collections = this.collections.read(cx);
+                let stale = match &tab.page {
+                    Page::Request(_) | Page::Grpc(_) | Page::WebSocket(_) => tab
+                        .page
+                        .location(cx)
+                        .and_then(|location| collections.registry().file(&location.path))
+                        .is_some_and(|file| file.outside_changes() != tab.outside_changes),
+                    Page::Collection(page) => collections
+                        .collection(&page.read(cx).path)
+                        .is_some_and(|collection| {
+                            collection.outside_changes() != tab.outside_changes
+                        }),
+                    _ => false,
+                };
 
-            let collections = self.collections.read(cx);
-            let stale = match &tab.page {
-                Page::Request(_) | Page::Grpc(_) | Page::WebSocket(_) => tab
-                    .page
-                    .location(cx)
-                    .and_then(|location| collections.registry().file(&location.path))
-                    .is_some_and(|file| file.outside_changes() != tab.outside_changes),
-                Page::Collection(page) => collections
-                    .collection(&page.read(cx).path)
-                    .is_some_and(|collection| collection.outside_changes() != tab.outside_changes),
-                _ => false,
-            };
-
-            if stale {
-                let id = tab.id;
-                match self.reopen_tab(index, window, cx) {
-                    Some(reopened) if selected == Some(id) => selected = Some(reopened),
-                    Some(_) => {}
-                    // The next tab moved into its place.
-                    None => continue,
+                if stale {
+                    TabFollow::Reopen
+                } else {
+                    TabFollow::Keep
                 }
-            }
-
-            index += 1;
-        }
-
-        self.selected = selected.and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
-        self.scroll_to_tab = self.selected;
-        cx.notify();
+            },
+            window,
+            cx,
+        );
     }
 
     /// Attach a new request draft to the file it was saved as.
@@ -1923,7 +1792,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+        let Some(index) = self.tab_by_id(tab_id) else {
             return;
         };
         self.set_request_location(index, location, cx);
@@ -1966,7 +1835,6 @@ impl MainView {
     /// they show.
     fn begin_rename(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &self.tabs[index];
-
         if !tab.page.is_renamable() {
             return;
         }
@@ -1975,53 +1843,26 @@ impl MainView {
         let title = tab.title.clone();
 
         // Renaming the same tab again keeps the name being typed.
-        if let Some(rename) = self.rename.as_ref().filter(|rename| rename.tab == id) {
+        if let Some(rename) = self.rename.as_ref().filter(|rename| rename.target == id) {
             rename.input.update(cx, |input, cx| input.focus(window, cx));
             return;
         }
         self.commit_rename(cx);
 
-        let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).default_value(title);
-            input.select_all(window, cx);
-            input.focus(window, cx);
-            input
-        });
-        let subscription = cx.subscribe_in(
-            &input,
+        self.rename = Some(InlineRename::new(
+            id,
+            title,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    this.commit_rename(cx);
-                    this.focus(window, cx);
-                }
-                // Clicking elsewhere keeps the new name, as Enter does.
-                InputEvent::Blur => this.commit_rename(cx),
-                _ => {}
+            cx,
+            |this, window, cx| {
+                this.commit_rename(cx);
+                this.focus(window, cx);
             },
-        );
-
-        self.rename = Some(TabRename {
-            tab: id,
-            input,
-            _subscription: subscription,
-        });
+            // Clicking elsewhere keeps the new name, as Enter does.
+            |this, _, cx| this.commit_rename(cx),
+        ));
         self.scroll_to_tab = Some(index);
         cx.notify();
-    }
-
-    fn on_rename_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if event.keystroke.key == "escape" {
-            self.rename = None;
-            self.focus(window, cx);
-            cx.stop_propagation();
-            cx.notify();
-        }
     }
 
     /// Rename a saved request in its collection, as the sidebar does. An
@@ -2032,158 +1873,132 @@ impl MainView {
         };
         cx.notify();
 
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == rename.tab) else {
+        let Some(index) = self.tab_by_id(rename.target) else {
             return;
         };
-        let name = rename.input.read(cx).value().trim().to_owned();
-
-        if name.is_empty() || name == tab.title.as_ref() {
+        let name = rename.value(cx);
+        if name.is_empty() || name == self.tabs[index].title.as_ref() {
             return;
         }
 
-        if let Page::Flow(editor) = &tab.page {
+        if let Page::Flow(editor) = &self.tabs[index].page {
             // The tab follows the flow panel's rename event.
             let (path, id) = {
                 let editor = editor.read(cx);
                 (editor.path.clone(), editor.id.clone())
             };
-            let result = self
+            if let Err(error) = self
                 .flows
-                .update(cx, |flows, cx| flows.rename(&path, &id, &name, cx));
-
-            if let Err(error) = result {
+                .update(cx, |flows, cx| flows.rename(&path, &id, &name, cx))
+            {
                 self.save_error = Some(format!("Could not rename flow: {error}"));
             }
             return;
         }
 
-        match tab.page.location(cx).cloned() {
+        match self.tabs[index].page.location(cx).cloned() {
             // The tab follows the relocation event.
             Some(location) => {
-                let result = self.collections.update(cx, |collections, cx| {
+                if let Err(error) = self.collections.update(cx, |collections, cx| {
                     collections.rename_request(&location.path, &location.id, &name, cx)
-                });
-
-                if let Err(error) = result {
+                }) {
                     self.save_error = Some(format!("Could not rename request: {error}"));
                 }
             }
-            None => tab.page.set_name(name.into(), cx),
+            None => self.tabs[index].page.set_name(name.into(), cx),
         }
     }
 
     /// Asks whose changes to keep, after a save found what the tab edits
     /// changed outside the app.
-    fn changed_on_disk_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let changed_tab = |this: &Self| {
-            this.tabs
-                .iter()
-                .position(|tab| Some(tab.id) == this.changed_on_disk)
-        };
+    fn changed_on_disk_prompt(&self, cx: &Context<Self>) -> Div {
+        let changed_tab = |this: &Self| this.changed_on_disk.and_then(|id| this.tab_by_id(id));
         let kind = changed_tab(self).map_or("tab", |index| self.tabs[index].page.kind());
 
-        h_flex()
-            .debug_selector(|| "changed-on-disk-prompt".into())
-            .flex_none()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .bg(cx.theme().muted)
-            .child(div().flex_1().child(format!(
-                "This {kind} was changed outside Request Eagle. Keep your changes?"
-            )))
-            .child(
-                Button::new("overwrite-changed-tab")
-                    .debug_selector(|| "overwrite-changed-tab".into())
-                    .small()
-                    .label("Overwrite")
-                    .tooltip("Save your changes over the ones made outside")
-                    .on_click(cx.listener(move |this, _, window, cx| {
+        prompt_banner(
+            "changed-on-disk-prompt",
+            format!("This {kind} was changed outside Request Eagle. Keep your changes?"),
+            [
+                prompt_button(
+                    "overwrite-changed-tab",
+                    "Overwrite",
+                    cx.listener(move |this, _, window, cx| {
                         if let Some(index) = changed_tab(this) {
                             this.save_tab(index, true, window, cx);
                         }
-                    })),
-            )
-            .child(
-                Button::new("reload-changed-tab")
-                    .debug_selector(|| "reload-changed-tab".into())
-                    .small()
-                    .label("Reload")
-                    .tooltip(format!(
-                        "Discard your changes and open the {kind} as it is saved now"
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    }),
+                )
+                .tooltip("Save your changes over the ones made outside"),
+                prompt_button(
+                    "reload-changed-tab",
+                    "Reload",
+                    cx.listener(move |this, _, window, cx| {
                         if let Some(index) = changed_tab(this) {
                             this.reload_tab(index, window, cx);
                         }
-                    })),
-            )
-            .child(
-                Button::new("cancel-changed-tab")
-                    .debug_selector(|| "cancel-changed-tab".into())
-                    .small()
-                    .label("Cancel")
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    }),
+                )
+                .tooltip(format!(
+                    "Discard your changes and open the {kind} as it is saved now"
+                )),
+                prompt_button(
+                    "cancel-changed-tab",
+                    "Cancel",
+                    cx.listener(|this, _, window, cx| {
                         this.changed_on_disk = None;
                         this.focus(window, cx);
                         cx.notify();
-                    })),
-            )
+                    }),
+                ),
+            ],
+            cx,
+        )
     }
 
-    fn close_confirmation(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        h_flex()
-            .debug_selector(|| "unsaved-request-prompt".into())
-            .flex_none()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .bg(cx.theme().muted)
-            .child(
-                div()
-                    .flex_1()
-                    .child("Save changes before closing this tab?"),
-            )
-            .child(
-                Button::new("save-and-close-request")
-                    .debug_selector(|| "save-and-close-request".into())
-                    .small()
-                    .primary()
-                    .label("Save")
-                    .tooltip_with_action("Save changes and close", &SaveRequest, Some("Workspace"))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.save_active_request(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("discard-request-changes")
-                    .debug_selector(|| "discard-request-changes".into())
-                    .small()
-                    .label("Discard")
-                    .tooltip_with_action("Discard changes and close", &CloseTab, Some("Workspace"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(index) = this
-                            .tabs
-                            .iter()
-                            .position(|tab| Some(tab.id) == this.pending_close)
-                        {
+    fn close_confirmation(&self, cx: &Context<Self>) -> Div {
+        prompt_banner(
+            "unsaved-request-prompt",
+            "Save changes before closing this tab?",
+            [
+                prompt_button(
+                    "save-and-close-request",
+                    "Save",
+                    cx.listener(|this, _, window, cx| this.save_active_request(window, cx)),
+                )
+                .primary()
+                .tooltip_with_action(
+                    "Save changes and close",
+                    &SaveRequest,
+                    Some("Workspace"),
+                ),
+                prompt_button(
+                    "discard-request-changes",
+                    "Discard",
+                    cx.listener(|this, _, window, cx| {
+                        if let Some(index) = this.pending_close.and_then(|id| this.tab_by_id(id)) {
                             this.remove_tab(index, cx);
                             this.focus(window, cx);
                         }
-                    })),
-            )
-            .child(
-                Button::new("cancel-close-request")
-                    .debug_selector(|| "cancel-close-request".into())
-                    .small()
-                    .label("Cancel")
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    }),
+                )
+                .tooltip_with_action(
+                    "Discard changes and close",
+                    &CloseTab,
+                    Some("Workspace"),
+                ),
+                prompt_button(
+                    "cancel-close-request",
+                    "Cancel",
+                    cx.listener(|this, _, window, cx| {
                         this.pending_close = None;
                         this.save_error = None;
                         this.focus(window, cx);
                         cx.notify();
-                    })),
-            )
+                    }),
+                ),
+            ],
+            cx,
+        )
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2205,12 +2020,13 @@ impl MainView {
     /// Send the active request. A WebSocket connects, or sends its message
     /// once connected.
     pub(crate) fn send_request(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected.map(|index| &self.tabs[index].page) {
-            Some(Page::Request(draft)) => draft.update(cx, |draft, cx| draft.send(window, cx)),
-            Some(Page::Grpc(draft)) => draft.update(cx, |draft, cx| draft.send(window, cx)),
-            Some(Page::WebSocket(draft)) => draft.update(cx, |draft, cx| draft.send(window, cx)),
-            Some(Page::Flow(editor)) => editor.update(cx, |editor, cx| editor.run(window, cx)),
-            _ => {}
+        if let Some(page) = self.active_page() {
+            dispatch_request!(
+                page,
+                draft => draft.update(cx, |draft, cx| draft.send(window, cx)),
+                Page::Flow(editor) => editor.update(cx, |editor, cx| editor.run(window, cx)),
+                _ => {}
+            );
         }
     }
 
@@ -2231,18 +2047,16 @@ impl MainView {
     }
 
     pub(crate) fn focus_url(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.active_page() {
-            Some(Page::Request(draft)) => draft.update(cx, |draft, cx| draft.focus_url(window, cx)),
-            Some(Page::Grpc(draft)) => draft.update(cx, |draft, cx| draft.focus_url(window, cx)),
-            Some(Page::WebSocket(draft)) => {
-                draft.update(cx, |draft, cx| draft.focus_url(window, cx))
-            }
-            _ => {}
+        if let Some(page) = self.active_page() {
+            dispatch_request!(
+                page,
+                draft => draft.update(cx, |draft, cx| draft.focus_url(window, cx))
+            );
         }
     }
 
     /// Choose the protocol of a new tab. The plus button opens HTTP requests.
-    fn new_tab_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn new_tab_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity().downgrade();
         let focus = self.focus.clone();
 
@@ -2254,44 +2068,41 @@ impl MainView {
             .icon(Icon::new(IconName::ChevronDown).size_3())
             .accessibility_label("New tab of a type")
             .dropdown_menu(move |menu, _, cx| {
-                let http_view = view.clone();
-                let grpc_view = view.clone();
-                let websocket_view = view.clone();
+                let item = |label: &'static str,
+                            protocol: &'static str,
+                            action: Box<dyn Action>,
+                            open: fn(&mut Self, &mut Context<Self>)| {
+                    let view = view.clone();
+                    PopupMenuItem::new(label)
+                        .icon(protocol_icon(protocol, cx))
+                        .action(action)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                open(this, cx);
+                                this.focus(window, cx);
+                            });
+                        })
+                };
 
                 menu.action_context(focus.clone())
-                    .item(
-                        PopupMenuItem::new("HTTP Request")
-                            .icon(protocol_icon("HTTP", cx))
-                            .action(Box::new(NewTab))
-                            .on_click(move |_, window, cx| {
-                                let _ = http_view.update(cx, |this, cx| {
-                                    this.new_tab(cx);
-                                    this.focus(window, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("gRPC Request")
-                            .icon(protocol_icon("gRPC", cx))
-                            .action(Box::new(NewGrpcTab))
-                            .on_click(move |_, window, cx| {
-                                let _ = grpc_view.update(cx, |this, cx| {
-                                    this.new_grpc_tab(cx);
-                                    this.focus(window, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("WebSocket Request")
-                            .icon(protocol_icon("WS", cx))
-                            .action(Box::new(NewWebSocketTab))
-                            .on_click(move |_, window, cx| {
-                                let _ = websocket_view.update(cx, |this, cx| {
-                                    this.new_websocket_tab(cx);
-                                    this.focus(window, cx);
-                                });
-                            }),
-                    )
+                    .item(item(
+                        "HTTP Request",
+                        "HTTP",
+                        Box::new(NewTab),
+                        Self::new_tab,
+                    ))
+                    .item(item(
+                        "gRPC Request",
+                        "gRPC",
+                        Box::new(NewGrpcTab),
+                        Self::new_grpc_tab,
+                    ))
+                    .item(item(
+                        "WebSocket Request",
+                        "WS",
+                        Box::new(NewWebSocketTab),
+                        Self::new_websocket_tab,
+                    ))
             })
     }
 
@@ -2302,79 +2113,144 @@ impl MainView {
         let stride = tab_width + gap;
         let content_width = tab_width * self.tabs.len() + gap * self.tabs.len().saturating_sub(1);
 
+        // Reserve the full scroll extent, but build and lay out only the
+        // visible tabs. GPUI's uniform_list only supports vertical lists.
+        let strip = canvas(
+            cx.processor(move |this, bounds: Bounds<Pixels>, window, cx| {
+                // The parent has its current viewport and clamped scroll
+                // offset now, including on the first frame and after resize.
+                let viewport = this.scroll.bounds();
+                let mut left = -this.scroll.offset().x;
+
+                if let Some(index) = this.scroll_to_tab.take() {
+                    let tab_left = stride * index;
+                    let tab_right = tab_left + tab_width;
+
+                    if tab_left < left || tab_width > viewport.size.width {
+                        left = tab_left;
+                    } else if tab_right > left + viewport.size.width {
+                        left = tab_right - viewport.size.width;
+                    }
+                }
+
+                left = left.clamp(px(0.), (content_width - viewport.size.width).max(px(0.)));
+                this.scroll.set_offset(point(-left, px(0.)));
+
+                let first = (left / stride).floor() as usize;
+                let end =
+                    (((left + viewport.size.width) / stride).ceil() as usize).min(this.tabs.len());
+                let mut tabs = Vec::with_capacity(end.saturating_sub(first));
+
+                for index in first..end {
+                    let mut tab = this.tab(index, &this.tabs[index], cx).into_any_element();
+                    tab.layout_as_root(
+                        size(
+                            AvailableSpace::Definite(tab_width),
+                            AvailableSpace::Definite(tab_height),
+                        ),
+                        window,
+                        cx,
+                    );
+                    // Use the new offset immediately, so keyboard jumps
+                    // reveal the selected tab in this frame.
+                    tab.prepaint_at(
+                        point(viewport.left() - left + stride * index, bounds.top()),
+                        window,
+                        cx,
+                    );
+                    tabs.push(tab);
+                }
+
+                tabs
+            }),
+            |_, tabs, window, cx| {
+                for mut tab in tabs {
+                    tab.paint(window, cx);
+                }
+            },
+        )
+        .flex_none()
+        .w(content_width)
+        .h(TAB_HEIGHT);
+
         Tabs::new("page-tabs")
             .min_w_0()
             .flex_shrink(1.)
             .flex()
             .overflow_x_scroll()
             .track_scroll(&self.scroll)
-            .child(
-                // Reserve the full scroll extent, but build and lay out only the
-                // visible tabs. GPUI's uniform_list only supports vertical lists.
-                canvas(
-                    cx.processor(move |this, bounds: Bounds<Pixels>, window, cx| {
-                        // The parent has its current viewport and clamped scroll
-                        // offset now, including on the first frame and after resize.
-                        let viewport = this.scroll.bounds();
-                        let mut left = -this.scroll.offset().x;
-
-                        if let Some(index) = this.scroll_to_tab.take() {
-                            let tab_left = stride * index;
-                            let tab_right = tab_left + tab_width;
-
-                            if tab_left < left || tab_width > viewport.size.width {
-                                left = tab_left;
-                            } else if tab_right > left + viewport.size.width {
-                                left = tab_right - viewport.size.width;
-                            }
-                        }
-
-                        left =
-                            left.clamp(px(0.), (content_width - viewport.size.width).max(px(0.)));
-                        this.scroll.set_offset(point(-left, px(0.)));
-
-                        let first = (left / stride).floor() as usize;
-                        let end = (((left + viewport.size.width) / stride).ceil() as usize)
-                            .min(this.tabs.len());
-                        let mut tabs = Vec::with_capacity(end.saturating_sub(first));
-
-                        for index in first..end {
-                            let mut tab = this.tab(index, &this.tabs[index], cx).into_any_element();
-                            tab.layout_as_root(
-                                size(
-                                    AvailableSpace::Definite(tab_width),
-                                    AvailableSpace::Definite(tab_height),
-                                ),
-                                window,
-                                cx,
-                            );
-                            // Use the new offset immediately, so keyboard jumps
-                            // reveal the selected tab in this frame.
-                            tab.prepaint_at(
-                                point(viewport.left() - left + stride * index, bounds.top()),
-                                window,
-                                cx,
-                            );
-                            tabs.push(tab);
-                        }
-
-                        tabs
-                    }),
-                    |_, tabs, window, cx| {
-                        for mut tab in tabs {
-                            tab.paint(window, cx);
-                        }
-                    },
-                )
-                .flex_none()
-                .w(content_width)
-                .h(TAB_HEIGHT),
-            )
+            .child(strip)
     }
 
-    fn tab(&self, index: usize, tab: &PageTab, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn tab(&self, index: usize, tab: &PageTab, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
         let selected = self.selected == Some(index);
         let id = tab.id;
+
+        let title = if let Some(rename) = self.rename.as_ref().filter(|rename| rename.target == id)
+        {
+            render_rename_input(
+                "tab-rename-editor",
+                &rename.input,
+                Some("Request name"),
+                cx.listener(|this, _, window, cx| {
+                    this.rename = None;
+                    this.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_ellipsis()
+                .child(tab.title.clone())
+                .into_any_element()
+        };
+
+        let close_button = Button::new(("close-tab", id))
+            .debug_selector(move || format!("close-tab-{id}"))
+            .ghost()
+            .xsmall()
+            .size_5()
+            .icon(Icon::new(IconName::Close).size_3())
+            .accessibility_label(format!("Close {}", tab.title))
+            .tooltip_with_action("Close tab", &CloseTab, Some("Workspace"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_tab(index, cx);
+                this.focus(window, cx);
+            }));
+
+        let close_slot = div()
+            .relative()
+            .flex_none()
+            .size_5()
+            .when(tab.dirty, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .group_hover("page-tab", |this| this.invisible())
+                        .child(
+                            div()
+                                .debug_selector(move || format!("tab-dirty-{id}"))
+                                .size_2()
+                                .rounded(theme.radius_full())
+                                .bg(theme.warning),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .size_full()
+                    .invisible()
+                    .group_hover("page-tab", |this| this.visible())
+                    .child(close_button),
+            );
 
         Tab::new(("page-tab", id))
             .debug_selector(move || format!("page-tab-{id}"))
@@ -2391,27 +2267,21 @@ impl MainView {
             .h(TAB_HEIGHT)
             .px_2()
             .gap_2()
-            .rounded(cx.theme().radius_tokens().md)
+            .rounded(theme.radius_tokens().md)
             .text_sm()
-            .text_color(cx.theme().tab_foreground)
+            .text_color(theme.tab_foreground)
             .when(selected, |this| {
-                this.bg(cx.theme().tokens.tab_active.background)
-                    .text_color(cx.theme().tab_active_foreground)
+                this.bg(theme.tokens.tab_active.background)
+                    .text_color(theme.tab_active_foreground)
             })
-            .hover(|this| {
-                if selected {
-                    this
-                } else {
-                    this.bg(cx.theme().muted)
-                }
-            })
+            .hover(|this| if selected { this } else { this.bg(theme.muted) })
             .when_some(tab.page.icon(), |this, icon| {
                 this.child(
                     Icon::default()
                         .path(icon)
                         .size(rems(0.875))
                         .flex_none()
-                        .text_color(cx.theme().muted_foreground),
+                        .text_color(theme.muted_foreground),
                 )
             })
             .when_some(tab.label, |this, label| {
@@ -2422,72 +2292,8 @@ impl MainView {
                         .child(method_label(label, cx)),
                 )
             })
-            .child(
-                if let Some(rename) = self.rename.as_ref().filter(|rename| rename.tab == id) {
-                    div()
-                        .id("tab-rename-editor")
-                        .debug_selector(|| "tab-rename-editor".into())
-                        .flex_1()
-                        .min_w_0()
-                        .capture_key_down(cx.listener(Self::on_rename_key_down))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(Input::new(&rename.input).small().aria_label("Request name"))
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_ellipsis()
-                        .child(tab.title.clone())
-                        .into_any_element()
-                },
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .size_5()
-                    .when(tab.dirty, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .group_hover("page-tab", |this| this.invisible())
-                                .child(
-                                    div()
-                                        .debug_selector(move || format!("tab-dirty-{id}"))
-                                        .size_2()
-                                        .rounded(cx.theme().radius_full())
-                                        .bg(cx.theme().warning),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .size_full()
-                            .invisible()
-                            .group_hover("page-tab", |this| this.visible())
-                            .child(
-                                Button::new(("close-tab", id))
-                                    .debug_selector(move || format!("close-tab-{id}"))
-                                    .ghost()
-                                    .xsmall()
-                                    .size_5()
-                                    .icon(Icon::new(IconName::Close).size_3())
-                                    .accessibility_label(format!("Close {}", tab.title))
-                                    .tooltip_with_action("Close tab", &CloseTab, Some("Workspace"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.close_tab(index, cx);
-                                        this.focus(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
+            .child(title)
+            .child(close_slot)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.select_tab(index, cx);
                 this.focus(window, cx);
@@ -2499,6 +2305,35 @@ impl MainView {
     }
 }
 
+fn prompt_button(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .small()
+        .label(label)
+        .on_click(on_click)
+}
+
+fn prompt_banner(
+    selector: &'static str,
+    message: impl Into<SharedString>,
+    buttons: [Button; 3],
+    cx: &App,
+) -> Div {
+    h_flex()
+        .debug_selector(move || selector.into())
+        .flex_none()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .bg(cx.theme().muted)
+        .child(div().flex_1().child(message.into()))
+        .children(buttons)
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Only request tabs can be renamed, so other tabs leave Rename tab
@@ -2506,6 +2341,35 @@ impl Render for MainView {
         let renamable = self
             .selected
             .filter(|&index| self.tabs[index].page.is_renamable());
+
+        let tab_bar = h_flex()
+            .debug_selector(|| "main-tab-bar".into())
+            .flex_none()
+            .h(TAB_BAR_HEIGHT)
+            // The environment picker runs to the edge.
+            .pl_1()
+            .gap_1()
+            .bg(cx.theme().tab_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(self.tab_strip(window, cx))
+            .child(
+                Button::new("new-tab")
+                    .debug_selector(|| "new-tab".into())
+                    .ghost()
+                    .small()
+                    .flex_none()
+                    .icon(IconName::Plus)
+                    .accessibility_label("New tab")
+                    .tooltip_with_action("New tab", &NewTab, Some("Workspace"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_tab(cx);
+                        this.focus(window, cx);
+                    })),
+            )
+            .child(self.new_tab_menu(cx))
+            .child(div().flex_1())
+            .child(self.environment_picker.clone());
 
         v_flex()
             .debug_selector(|| "main-view".into())
@@ -2519,36 +2383,7 @@ impl Render for MainView {
                 }))
             })
             .bg(cx.theme().background)
-            .child(
-                h_flex()
-                    .debug_selector(|| "main-tab-bar".into())
-                    .flex_none()
-                    .h(TAB_BAR_HEIGHT)
-                    // The environment picker runs to the edge.
-                    .pl_1()
-                    .gap_1()
-                    .bg(cx.theme().tab_bar)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(self.tab_strip(window, cx))
-                    .child(
-                        Button::new("new-tab")
-                            .debug_selector(|| "new-tab".into())
-                            .ghost()
-                            .small()
-                            .flex_none()
-                            .icon(IconName::Plus)
-                            .accessibility_label("New tab")
-                            .tooltip_with_action("New tab", &NewTab, Some("Workspace"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_tab(cx);
-                                this.focus(window, cx);
-                            })),
-                    )
-                    .child(self.new_tab_menu(cx))
-                    .child(div().flex_1())
-                    .child(self.environment_picker.clone()),
-            )
+            .child(tab_bar)
             // Saving from the close confirmation can find the request changed.
             .when(self.changed_on_disk.is_some(), |this| {
                 this.child(self.changed_on_disk_prompt(cx))

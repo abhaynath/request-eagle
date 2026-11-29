@@ -45,3 +45,13 @@ pub fn directory_name(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+
+/// Joins `relative` onto `base` without adding a trailing separator when
+/// `relative` is empty.
+pub(crate) fn join_relative(base: &Path, relative: &Path) -> PathBuf {
+    if relative.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(relative)
+    }
+}

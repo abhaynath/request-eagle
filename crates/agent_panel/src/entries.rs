@@ -9,7 +9,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::panel::AgentPanel;
-use crate::thread::{Entry, Notice, PlanStep, ToolCall};
+use crate::thread::{Entry, PlanStep, ToolCall, UserMessage};
 use crate::view::{reference_icons, reference_token};
 
 /// How many lines of a tool's output show while it is open.
@@ -22,21 +22,18 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(entry) = self.thread.entries.get(index) else {
+            return div().into_any_element();
+        };
         // Thoughts and tool calls open from the keyboard too.
-        if matches!(
-            self.thread.entries.get(index),
-            Some(Entry::Thought(_) | Entry::Tool(_))
-        ) {
+        if matches!(entry, Entry::Thought(_) | Entry::Tool(_)) {
             self.disclosures
                 .entry(index)
                 .or_insert_with(|| cx.focus_handle());
         }
-        let Some(entry) = self.thread.entries.get(index) else {
-            return div().into_any_element();
-        };
 
         match entry {
-            Entry::User(_) => self.user_message(index, cx),
+            Entry::User(sent) => self.user_message(index, sent, cx),
             Entry::Agent(text) => div()
                 .id(("agent-answer", index))
                 .w_full()
@@ -48,14 +45,25 @@ impl AgentPanel {
             Entry::Thought(text) => self.thought(index, text, window, cx),
             Entry::Tool(tool) => self.tool(index, tool, window, cx),
             Entry::Plan(steps) => plan(steps, cx),
-            Entry::Notice(notice) => notice_line(notice, cx),
+            Entry::Notice(notice) => {
+                let theme = cx.theme();
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(if notice.error {
+                        theme.danger
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .whitespace_normal()
+                    .child(notice.text.clone())
+                    .into_any_element()
+            }
         }
     }
 
-    fn user_message(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(message), Some(Entry::User(sent))) =
-            (self.messages.get(&index), self.thread.entries.get(index))
-        else {
+    fn user_message(&self, index: usize, sent: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
+        let Some(message) = self.messages.get(&index) else {
             return div().into_any_element();
         };
         let open = cx.listener(|this, event: &InlineTokenClickEvent, _, cx| {
@@ -139,14 +147,7 @@ impl AgentPanel {
                     .hover(|this| this.text_color(theme.foreground))
                     .child(Icon::default().path("icons/brain.svg").size_3p5())
                     .child("Thinking")
-                    .child(
-                        Icon::new(if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size_3(),
-                    ),
+                    .child(Icon::new(chevron_icon(expanded)).size_3()),
             )
             .when(expanded, |this| {
                 this.child(
@@ -163,96 +164,73 @@ impl AgentPanel {
         &self,
         index: usize,
         tool: &ToolCall,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = if tool.title.is_empty() {
-            "Tool".to_owned()
+        let title: SharedString = if tool.title.is_empty() {
+            "Tool".into()
         } else {
-            tool.title.clone()
+            tool.title.clone().into()
         };
-        let toggle = self.disclosure(("agent-tool-row", index), index, title.clone(), window, cx);
-        let theme = cx.theme();
         let expanded = self.expanded.contains(&index);
         let has_output = !tool.output.trim().is_empty();
         let permission = self.permissions.get(tool.id.0.as_ref());
 
-        let status: AnyElement = match tool.status {
+        let status = match tool.status {
             ToolCallStatus::Pending | ToolCallStatus::InProgress if permission.is_none() => {
                 Spinner::new().xsmall().into_any_element()
             }
-            ToolCallStatus::Failed => Icon::new(IconName::CircleX)
-                .size_3p5()
-                .text_color(theme.danger)
-                .into_any_element(),
-            ToolCallStatus::Completed => Icon::new(IconName::Check)
-                .size_3p5()
-                .text_color(theme.success)
-                .into_any_element(),
-            _ => Icon::new(IconName::CircleAlert)
-                .size_3p5()
-                .text_color(theme.warning)
-                .into_any_element(),
-        };
-        let contents: Vec<AnyElement> = [
-            Some(div().flex_none().child(status).into_any_element()),
-            Some(
-                tool_icon(tool.kind)
+            status => {
+                let (icon, color) = match status {
+                    ToolCallStatus::Failed => (IconName::CircleX, cx.theme().danger),
+                    ToolCallStatus::Completed => (IconName::Check, cx.theme().success),
+                    _ => (IconName::CircleAlert, cx.theme().warning),
+                };
+                Icon::new(icon)
                     .size_3p5()
-                    .flex_none()
-                    .into_any_element(),
-            ),
-            Some(
+                    .text_color(color)
+                    .into_any_element()
+            }
+        };
+
+        let content = h_flex()
+            .w_full()
+            .min_w_0()
+            .h_6()
+            .px_2()
+            .gap_2()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(div().flex_none().child(status))
+            .child(tool_icon(tool.kind).size_3p5().flex_none())
+            .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .when(tool.kind == ToolKind::Execute, |this| {
-                        this.font_family(theme.mono_font_family.clone())
+                        this.font_family(cx.theme().mono_font_family.clone())
                     })
-                    .child(title)
-                    .into_any_element(),
-            ),
-            has_output.then(|| {
-                Icon::new(if expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .size_3()
-                .flex_none()
-                .into_any_element()
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+                    .child(title.clone()),
+            )
+            .when(has_output, |this| {
+                this.child(Icon::new(chevron_icon(expanded)).size_3().flex_none())
+            });
 
         // Only a call with output opens.
         let row = if has_output {
-            toggle
+            let hover_bg = cx.theme().sidebar_accent;
+            self.disclosure(("agent-tool-row", index), index, title, window, cx)
                 .w_full()
-                .h_6()
-                .px_2()
-                .gap_2()
-                .text_xs()
-                .text_color(theme.muted_foreground)
                 .cursor_pointer()
-                .hover(|this| this.bg(theme.sidebar_accent))
-                .children(contents)
+                .hover(move |this| this.bg(hover_bg))
+                .child(content)
                 .into_any_element()
         } else {
-            h_flex()
-                .w_full()
-                .h_6()
-                .px_2()
-                .gap_2()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .children(contents)
-                .into_any_element()
+            content.into_any_element()
         };
 
+        let theme = cx.theme();
         v_flex()
             .id(("agent-tool", index))
             .w_full()
@@ -311,11 +289,12 @@ impl AgentPanel {
                                     .enumerate()
                                     .map(|(choice, option)| {
                                         let id = id.clone();
-                                        let allow = matches!(
-                                            option.kind,
-                                            PermissionOptionKind::AllowOnce
-                                                | PermissionOptionKind::AllowAlways
-                                        );
+                                        let primary = choice == 0
+                                            && matches!(
+                                                option.kind,
+                                                PermissionOptionKind::AllowOnce
+                                                    | PermissionOptionKind::AllowAlways
+                                            );
                                         Button::new(SharedString::from(format!(
                                             "agent-permission-{id}-{choice}"
                                         )))
@@ -323,8 +302,8 @@ impl AgentPanel {
                                         .max_w_full()
                                         .label(option.name.clone())
                                         .tooltip(option.name.clone())
-                                        .when(choice == 0 && allow, |button| button.primary())
-                                        .when(choice > 0 || !allow, |button| button.outline())
+                                        .when(primary, |button| button.primary())
+                                        .when(!primary, |button| button.outline())
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.decide(&id, Some(choice), cx)
@@ -339,17 +318,27 @@ impl AgentPanel {
     }
 }
 
+fn chevron_icon(expanded: bool) -> IconName {
+    if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    }
+}
+
 fn tool_icon(kind: ToolKind) -> Icon {
     match kind {
         ToolKind::Read => Icon::new(IconName::FileText),
-        ToolKind::Edit => Icon::default().path("icons/pencil.svg"),
-        ToolKind::Delete => Icon::default().path("icons/trash.svg"),
-        ToolKind::Move => Icon::default().path("icons/arrow-up-down.svg"),
         ToolKind::Search => Icon::new(IconName::Search),
-        ToolKind::Execute => Icon::default().path("icons/terminal.svg"),
-        ToolKind::Think => Icon::default().path("icons/brain.svg"),
         ToolKind::Fetch => Icon::new(IconName::Globe),
-        _ => Icon::default().path("icons/sparkles.svg"),
+        kind => Icon::default().path(match kind {
+            ToolKind::Edit => "icons/pencil.svg",
+            ToolKind::Delete => "icons/trash.svg",
+            ToolKind::Move => "icons/arrow-up-down.svg",
+            ToolKind::Execute => "icons/terminal.svg",
+            ToolKind::Think => "icons/brain.svg",
+            _ => "icons/sparkles.svg",
+        }),
     }
 }
 
@@ -392,21 +381,5 @@ fn plan(steps: &[PlanStep], cx: &App) -> AnyElement {
                         .child(step.text.clone()),
                 )
         }))
-        .into_any_element()
-}
-
-fn notice_line(notice: &Notice, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-
-    div()
-        .w_full()
-        .text_xs()
-        .text_color(if notice.error {
-            theme.danger
-        } else {
-            theme.muted_foreground
-        })
-        .whitespace_normal()
-        .child(notice.text.clone())
         .into_any_element()
 }

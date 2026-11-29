@@ -5,315 +5,67 @@ use chrono::{DateTime, Datelike, Duration, Months, Timelike, Utc};
 
 use super::dates::{instant, utc};
 use super::numbers::checked;
-use super::registry::{Args, Builtin, stringify};
-use super::strings::{builtin, owned};
+use super::registry::{Args, builtins, stringify};
 use crate::error::Result;
 use crate::value::Value;
 
-pub(super) static FUNCTIONS: &[Builtin] = &[
-    builtin(
-        "jsonParse",
-        "$jsonParse(str)",
-        "Parses JSON text",
-        1,
-        1,
-        true,
-        json_parse,
-    ),
-    builtin(
-        "json",
-        "$json(value[, prettify])",
-        "The value as JSON text",
-        1,
-        2,
-        true,
-        json,
-    ),
-    builtin(
-        "partition",
-        "$partition(array, size)",
-        "Splits an array into arrays of size items",
-        2,
-        2,
-        false,
-        partition,
-    ),
-    builtin("uuid", "$uuid()", "A random UUID v4", 0, 0, false, uuid),
-    builtin(
-        "constant",
-        "$constant(name)",
-        "A mathematical constant: e, pi (π), \"ln 2\", \"log2 e\" or \"log10 e\"",
-        1,
-        1,
-        false,
-        constant,
-    ),
-    builtin(
-        "isFinite",
-        "$isFinite(number)",
-        "Whether a number is finite",
-        1,
-        1,
-        true,
-        is_finite,
-    ),
-    builtin("cbrt", "$cbrt(number)", "The cube root", 1, 1, true, cbrt),
-    builtin(
-        "exp",
-        "$exp(number)",
-        "e raised to a number",
-        1,
-        1,
-        true,
-        exp,
-    ),
-    builtin(
-        "log",
-        "$log(number)",
-        "The natural logarithm",
-        1,
-        1,
-        true,
-        log,
-    ),
-    builtin(
-        "log10",
-        "$log10(number)",
-        "The base 10 logarithm",
-        1,
-        1,
-        true,
-        log10,
-    ),
-    builtin(
-        "log2",
-        "$log2(number)",
-        "The base 2 logarithm",
-        1,
-        1,
-        true,
-        log2,
-    ),
-    builtin("sin", "$sin(radians)", "The sine", 1, 1, true, sin),
-    builtin("cos", "$cos(radians)", "The cosine", 1, 1, true, cos),
-    builtin("tan", "$tan(radians)", "The tangent", 1, 1, true, tan),
-    builtin(
-        "asin",
-        "$asin(number)",
-        "The arcsine, in radians",
-        1,
-        1,
-        true,
-        asin,
-    ),
-    builtin(
-        "acos",
-        "$acos(number)",
-        "The arccosine, in radians",
-        1,
-        1,
-        true,
-        acos,
-    ),
-    builtin(
-        "atan",
-        "$atan(number)",
-        "The arctangent, in radians",
-        1,
-        1,
-        true,
-        atan,
-    ),
-    builtin(
-        "atan2",
-        "$atan2(y, x)",
-        "The angle of the point (x, y), in radians",
-        2,
-        2,
-        false,
-        atan2,
-    ),
-    builtin(
-        "sinh",
-        "$sinh(number)",
-        "The hyperbolic sine",
-        1,
-        1,
-        true,
-        sinh,
-    ),
-    builtin(
-        "cosh",
-        "$cosh(number)",
-        "The hyperbolic cosine",
-        1,
-        1,
-        true,
-        cosh,
-    ),
-    builtin(
-        "tanh",
-        "$tanh(number)",
-        "The hyperbolic tangent",
-        1,
-        1,
-        true,
-        tanh,
-    ),
-    builtin(
-        "asinh",
-        "$asinh(number)",
-        "The inverse hyperbolic sine",
-        1,
-        1,
-        true,
-        asinh,
-    ),
-    builtin(
-        "acosh",
-        "$acosh(number)",
-        "The inverse hyperbolic cosine",
-        1,
-        1,
-        true,
-        acosh,
-    ),
-    builtin(
-        "atanh",
-        "$atanh(number)",
-        "The inverse hyperbolic tangent",
-        1,
-        1,
-        true,
-        atanh,
-    ),
-    builtin(
-        "afterDate",
-        "$afterDate(timestamp1, timestamp2)",
-        "Whether the first time is after the second",
-        2,
-        2,
-        false,
-        after_date,
-    ),
-    builtin(
-        "beforeDate",
-        "$beforeDate(timestamp1, timestamp2)",
-        "Whether the first time is before the second",
-        2,
-        2,
-        false,
-        before_date,
-    ),
-    builtin(
-        "dateEquals",
-        "$dateEquals(timestamp1, timestamp2)",
-        "Whether two times are the same instant",
-        2,
-        2,
-        false,
-        date_equals,
-    ),
-    builtin(
-        "datePlus",
-        "$datePlus(timestamp, amount, unit)",
-        "The time amount units later, in epoch milliseconds; units are years, months, days, hours, minutes, seconds or milliseconds",
-        3,
-        3,
-        false,
-        date_plus,
-    ),
-    builtin(
-        "diffDate",
-        "$diffDate(timestamp1, timestamp2, unit)",
-        "How many whole units the first time is after the second",
-        3,
-        3,
-        false,
-        diff_date,
-    ),
-    builtin(
-        "hasSameDate",
-        "$hasSameDate(timestamp1, timestamp2, units)",
-        "Whether two times agree in each of the units, in UTC",
-        3,
-        3,
-        false,
-        has_same_date,
-    ),
-    builtin(
-        "year",
-        "$year(timestamp)",
-        "The year, in UTC",
-        1,
-        1,
-        true,
-        year,
-    ),
-    builtin(
-        "month",
-        "$month(timestamp)",
-        "The month from 1 to 12, in UTC",
-        1,
-        1,
-        true,
-        month,
-    ),
-    builtin(
-        "day",
-        "$day(timestamp)",
-        "The day of the month, in UTC",
-        1,
-        1,
-        true,
-        day,
-    ),
-    builtin(
-        "hours",
-        "$hours(timestamp)",
-        "The hour, in UTC",
-        1,
-        1,
-        true,
-        hours,
-    ),
-    builtin(
-        "minutes",
-        "$minutes(timestamp)",
-        "The minute, in UTC",
-        1,
-        1,
-        true,
-        minutes,
-    ),
-    builtin(
-        "seconds",
-        "$seconds(timestamp)",
-        "The second, in UTC",
-        1,
-        1,
-        true,
-        seconds,
-    ),
-    builtin(
-        "milliSeconds",
-        "$milliSeconds(timestamp)",
-        "The millisecond, in UTC",
-        1,
-        1,
-        true,
-        milliseconds,
-    ),
-    builtin(
-        "dayOfTheWeek",
-        "$dayOfTheWeek(timestamp)",
-        "The day of the week from 0 for Sunday, in UTC",
-        1,
-        1,
-        true,
-        day_of_the_week,
-    ),
-];
+builtins! {
+    "jsonParse" "(str)" [ctx] => json_parse, "Parses JSON text";
+    "json" "(value[, prettify])" [ctx "x", "b?"] => json, "The value as JSON text";
+    "partition" "(array, size)" [2] => partition, "Splits an array into arrays of size items";
+    "uuid" "()" [0] => uuid, "A random UUID v4";
+    "constant" "(name)" [1] => constant,
+        "A mathematical constant: e, pi (π), \"ln 2\", \"log2 e\" or \"log10 e\"";
+    "isFinite" "(number)" [ctx] => |a| Ok(a.number(0)?.map_or(Value::Undefined, |n| Value::Bool(n.is_finite()))),
+        "Whether a number is finite";
+
+    "cbrt" "(number)" [ctx] => |a| math(a, f64::cbrt), "The cube root";
+    "exp" "(number)" [ctx] => |a| math(a, f64::exp), "e raised to a number";
+    "log" "(number)" [ctx] => |a| math(a, f64::ln), "The natural logarithm";
+    "log10" "(number)" [ctx] => |a| math(a, f64::log10), "The base 10 logarithm";
+    "log2" "(number)" [ctx] => |a| math(a, f64::log2), "The base 2 logarithm";
+    "sin" "(radians)" [ctx] => |a| math(a, f64::sin), "The sine";
+    "cos" "(radians)" [ctx] => |a| math(a, f64::cos), "The cosine";
+    "tan" "(radians)" [ctx] => |a| math(a, f64::tan), "The tangent";
+    "asin" "(number)" [ctx] => |a| math(a, f64::asin), "The arcsine, in radians";
+    "acos" "(number)" [ctx] => |a| math(a, f64::acos), "The arccosine, in radians";
+    "atan" "(number)" [ctx] => |a| math(a, f64::atan), "The arctangent, in radians";
+    "atan2" "(y, x)" [2] => |a| match (a.number(0)?, a.number(1)?) {
+        (Some(y), Some(x)) => checked(a, y.atan2(x), "D3153"),
+        _ => Ok(Value::Undefined),
+    }, "The angle of the point (x, y), in radians";
+    "sinh" "(number)" [ctx] => |a| math(a, f64::sinh), "The hyperbolic sine";
+    "cosh" "(number)" [ctx] => |a| math(a, f64::cosh), "The hyperbolic cosine";
+    "tanh" "(number)" [ctx] => |a| math(a, f64::tanh), "The hyperbolic tangent";
+    "asinh" "(number)" [ctx] => |a| math(a, f64::asinh), "The inverse hyperbolic sine";
+    "acosh" "(number)" [ctx] => |a| math(a, f64::acosh), "The inverse hyperbolic cosine";
+    "atanh" "(number)" [ctx] => |a| math(a, f64::atanh), "The inverse hyperbolic tangent";
+
+    "afterDate" "(timestamp1, timestamp2)" [2] => |a| compare(a, |x, y| x > y),
+        "Whether the first time is after the second";
+    "beforeDate" "(timestamp1, timestamp2)" [2] => |a| compare(a, |x, y| x < y),
+        "Whether the first time is before the second";
+    "dateEquals" "(timestamp1, timestamp2)" [2] => |a| compare(a, |x, y| x == y),
+        "Whether two times are the same instant";
+    "datePlus" "(timestamp, amount, unit)" [3] => date_plus,
+        "The time amount units later, in epoch milliseconds; units are years, months, days, hours, minutes, seconds or milliseconds";
+    "diffDate" "(timestamp1, timestamp2, unit)" [3] => diff_date,
+        "How many whole units the first time is after the second";
+    "hasSameDate" "(timestamp1, timestamp2, units)" [3] => has_same_date,
+        "Whether two times agree in each of the units, in UTC";
+
+    "year" "(timestamp)" [ctx] => |a| part(a, |t| t.year() as i64), "The year, in UTC";
+    "month" "(timestamp)" [ctx] => |a| part(a, |t| t.month() as i64),
+        "The month from 1 to 12, in UTC";
+    "day" "(timestamp)" [ctx] => |a| part(a, |t| t.day() as i64), "The day of the month, in UTC";
+    "hours" "(timestamp)" [ctx] => |a| part(a, |t| t.hour() as i64), "The hour, in UTC";
+    "minutes" "(timestamp)" [ctx] => |a| part(a, |t| t.minute() as i64), "The minute, in UTC";
+    "seconds" "(timestamp)" [ctx] => |a| part(a, |t| t.second() as i64), "The second, in UTC";
+    "milliSeconds" "(timestamp)" [ctx] => |a| part(a, |t| t.timestamp_subsec_millis() as i64),
+        "The millisecond, in UTC";
+    "dayOfTheWeek" "(timestamp)" [ctx] => |a| part(a, |t| t.weekday().num_days_from_sunday() as i64),
+        "The day of the week from 0 for Sunday, in UTC";
+}
 
 fn json_parse<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     let Some(text) = args.string(0)? else {
@@ -321,7 +73,7 @@ fn json_parse<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     };
 
     serde_json::from_str::<serde_json::Value>(text)
-        .map(|json| owned(&json))
+        .map(|json| Value::from_json_owned(&json))
         .map_err(|error| args.error("D3150", format!("The text is not JSON: {error}")))
 }
 
@@ -392,91 +144,10 @@ fn constant<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     }))
 }
 
-fn is_finite<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args
-        .number(0)?
-        .map_or(Value::Undefined, |number| Value::Bool(number.is_finite())))
-}
-
 fn math<'a>(args: &Args<'a, '_>, operation: fn(f64) -> f64) -> Result<Value<'a>> {
     match args.number(0)? {
         Some(number) => checked(args, operation(number), "D3153"),
         None => Ok(Value::Undefined),
-    }
-}
-
-fn cbrt<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::cbrt)
-}
-
-fn exp<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::exp)
-}
-
-fn log<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::ln)
-}
-
-fn log10<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::log10)
-}
-
-fn log2<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::log2)
-}
-
-fn sin<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::sin)
-}
-
-fn cos<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::cos)
-}
-
-fn tan<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::tan)
-}
-
-fn asin<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::asin)
-}
-
-fn acos<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::acos)
-}
-
-fn atan<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::atan)
-}
-
-fn sinh<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::sinh)
-}
-
-fn cosh<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::cosh)
-}
-
-fn tanh<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::tanh)
-}
-
-fn asinh<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::asinh)
-}
-
-fn acosh<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::acosh)
-}
-
-fn atanh<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    math(args, f64::atanh)
-}
-
-fn atan2<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    match (args.number(0)?, args.number(1)?) {
-        (Some(y), Some(x)) => checked(args, y.atan2(x), "D3153"),
-        _ => Ok(Value::Undefined),
     }
 }
 
@@ -485,18 +156,6 @@ fn compare<'a>(args: &Args<'a, '_>, test: fn(i64, i64) -> bool) -> Result<Value<
         (Some(a), Some(b)) => Value::Bool(test(a, b)),
         _ => Value::Undefined,
     })
-}
-
-fn after_date<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    compare(args, |a, b| a > b)
-}
-
-fn before_date<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    compare(args, |a, b| a < b)
-}
-
-fn date_equals<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    compare(args, |a, b| a == b)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -510,9 +169,7 @@ enum Unit {
     Milliseconds,
 }
 
-fn unit(args: &Args, index: usize) -> Result<Unit> {
-    let name = args.string(index)?.ok_or_else(|| args.mismatch(index))?;
-
+fn parse_unit(args: &Args, name: &str) -> Result<Unit> {
     Ok(match name.trim_end_matches('s') {
         "year" => Unit::Years,
         "month" => Unit::Months,
@@ -525,6 +182,11 @@ fn unit(args: &Args, index: usize) -> Result<Unit> {
     })
 }
 
+fn unit(args: &Args, index: usize) -> Result<Unit> {
+    let name = args.string(index)?.ok_or_else(|| args.mismatch(index))?;
+    parse_unit(args, name)
+}
+
 fn date(args: &Args, millis: i64) -> Result<DateTime<Utc>> {
     utc(millis).ok_or_else(|| args.error("D3110", "The timestamp is out of range"))
 }
@@ -535,14 +197,15 @@ fn date_plus<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     };
     let amount = args.number(1)?.ok_or_else(|| args.mismatch(1))?.trunc() as i64;
     let time = date(args, start)?;
+    let unit = unit(args, 2)?;
 
     // Amounts too large for a duration are out of range rather than a panic.
     let add = |duration: Option<Duration>| {
         duration.and_then(|duration| time.checked_add_signed(duration))
     };
-    let shifted = match unit(args, 2)? {
+    let shifted = match unit {
         Unit::Years | Unit::Months => {
-            let months = amount.saturating_mul(if unit(args, 2)? == Unit::Years { 12 } else { 1 });
+            let months = amount.saturating_mul(if unit == Unit::Years { 12 } else { 1 });
             let months_abs = Months::new(months.unsigned_abs().min(u32::MAX as u64) as u32);
             if months >= 0 {
                 time.checked_add_months(months_abs)
@@ -592,7 +255,6 @@ fn diff_date<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
             }
         }
         unit => {
-            let millis = a - b;
             let size = match unit {
                 Unit::Days => 86_400_000,
                 Unit::Hours => 3_600_000,
@@ -600,7 +262,7 @@ fn diff_date<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
                 Unit::Seconds => 1000,
                 _ => 1,
             };
-            millis / size
+            (a - b) / size
         }
     };
 
@@ -618,16 +280,15 @@ fn has_same_date<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
         let Value::String(name) = item else {
             return Err(args.mismatch(2));
         };
-        let same = match name.as_str().trim_end_matches('s') {
-            "year" => first.year() == second.year(),
-            "month" => first.month() == second.month(),
-            "day" => first.day() == second.day(),
-            "hour" => first.hour() == second.hour(),
-            "minute" => first.minute() == second.minute(),
-            "second" => first.second() == second.second(),
-            "millisecond" => first.timestamp_subsec_millis() == second.timestamp_subsec_millis(),
-            _ => {
-                return Err(args.error("D3154", format!("Unknown date unit \"{}\"", name.as_str())));
+        let same = match parse_unit(args, name.as_str())? {
+            Unit::Years => first.year() == second.year(),
+            Unit::Months => first.month() == second.month(),
+            Unit::Days => first.day() == second.day(),
+            Unit::Hours => first.hour() == second.hour(),
+            Unit::Minutes => first.minute() == second.minute(),
+            Unit::Seconds => first.second() == second.second(),
+            Unit::Milliseconds => {
+                first.timestamp_subsec_millis() == second.timestamp_subsec_millis()
             }
         };
         if !same {
@@ -643,36 +304,4 @@ fn part<'a>(args: &Args<'a, '_>, part: fn(&DateTime<Utc>) -> i64) -> Result<Valu
         return Ok(Value::Undefined);
     };
     Ok(Value::Number(part(&date(args, millis)?) as f64))
-}
-
-fn year<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    part(args, |time| time.year() as i64)
-}
-
-fn month<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    part(args, |time| time.month() as i64)
-}
-
-fn day<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    part(args, |time| time.day() as i64)
-}
-
-fn hours<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    part(args, |time| time.hour() as i64)
-}
-
-fn minutes<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    part(args, |time| time.minute() as i64)
-}
-
-fn seconds<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    part(args, |time| time.second() as i64)
-}
-
-fn milliseconds<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    part(args, |time| time.timestamp_subsec_millis() as i64)
-}
-
-fn day_of_the_week<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    part(args, |time| time.weekday().num_days_from_sunday() as i64)
 }

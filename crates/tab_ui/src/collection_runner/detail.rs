@@ -1,9 +1,5 @@
-use gpui_kit::base::{SelectableText, Tab, Tabs};
-use gpui_kit::component::{
-    button::*,
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
-    *,
-};
+use gpui_kit::base::{SelectableText, Tabs};
+use gpui_kit::component::{button::*, *};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use request::{Execution, HttpResponse, Response, ScriptReport};
 use request_eagle_theme::method_label;
@@ -12,15 +8,13 @@ use super::results::request_title;
 use super::run::{KEPT_BODY_LIMIT, Kept, Outcome, RunResult, count_label};
 use super::runner::{CollectionRunner, Run};
 use crate::response_view::{ResponseContent, ResponseView, script_results};
-use crate::section_count::section_count;
+use crate::ui;
 
 /// A result's response beside the list, with the same request's results in
 /// other iterations.
 impl CollectionRunner {
     pub(super) fn close_detail(&mut self, cx: &mut Context<Self>) {
-        self.results.selected = None;
-        self.detail = None;
-        self.detail_task = None;
+        self.results.clear_detail();
         cx.notify();
     }
 
@@ -36,14 +30,14 @@ impl CollectionRunner {
         };
 
         self.results.selected = Some(index);
-        self.detail_task = None;
+        self.results.detail_task = None;
 
         let Outcome::Response {
             response: Kept::Response(execution),
             ..
         } = &result.outcome
         else {
-            self.detail = None;
+            self.results.detail = None;
             cx.notify();
             return;
         };
@@ -52,6 +46,7 @@ impl CollectionRunner {
         let scripts = result.scripts.clone();
         let url = result.url.clone().unwrap_or_default();
         let view = self
+            .results
             .detail
             .get_or_insert_with(|| cx.new(|cx| ResponseView::new(cx).with_request_section()))
             .clone();
@@ -62,7 +57,7 @@ impl CollectionRunner {
         let content = cx.background_spawn(async move {
             ResponseContent::new(shown(&execution, scripts)).named_after(&url)
         });
-        self.detail_task = Some(cx.spawn_in(window, async move |_, cx| {
+        self.results.detail_task = Some(cx.spawn_in(window, async move |_, cx| {
             let content = content.await;
             let _ = view.update_in(cx, |view, window, cx| view.finish(Ok(content), window, cx));
         }));
@@ -73,17 +68,14 @@ impl CollectionRunner {
         &self,
         run: &Run,
         index: usize,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let result = &run.results[index];
         let request = &run.requests[result.position.index];
-        let url = result
-            .url
-            .clone()
-            .unwrap_or_else(|| request.request.path.clone());
+        let url = result.url(request).to_owned();
 
-        let content = match (&self.detail, &result.outcome) {
+        let content = match (&self.results.detail, &result.outcome) {
             (
                 Some(view),
                 Outcome::Response {
@@ -91,43 +83,38 @@ impl CollectionRunner {
                     ..
                 },
             ) => view.clone().into_any_element(),
-            (
-                _,
-                Outcome::Response {
-                    response: Kept::OverLimit,
-                    ..
-                },
-            ) => self.without_response(
-                result,
-                Icon::new(IconName::Inbox),
-                "Response not kept",
-                format!(
-                    "A run keeps {} MB of responses, and earlier responses used it up.",
-                    KEPT_BODY_LIMIT / (1024 * 1024)
-                ),
-                cx,
-            ),
-            (_, Outcome::Response { .. }) => self.without_response(
-                result,
-                Icon::new(IconName::Inbox),
-                "Response not kept",
-                "Turn on Persist responses for a session in Advanced settings to see responses after a run.".into(),
-                cx,
-            ),
-            (_, Outcome::Failed(message)) => self.without_response(
-                result,
-                Icon::new(IconName::TriangleAlert).text_color(theme.danger),
-                "No response",
-                message.clone(),
-                cx,
-            ),
-            (_, Outcome::Skipped(reason)) => self.without_response(
-                result,
-                Icon::new(IconName::Inbox),
-                "Request skipped",
-                reason.clone(),
-                cx,
-            ),
+            _ => {
+                let (icon, title, description) = match &result.outcome {
+                    Outcome::Response {
+                        response: Kept::OverLimit,
+                        ..
+                    } => (
+                        Icon::new(IconName::Inbox),
+                        "Response not kept",
+                        format!(
+                            "A run keeps {} MB of responses, and earlier responses used it up.",
+                            KEPT_BODY_LIMIT / (1024 * 1024)
+                        ),
+                    ),
+                    Outcome::Response { .. } => (
+                        Icon::new(IconName::Inbox),
+                        "Response not kept",
+                        "Turn on Persist responses for a session in Advanced settings to see responses after a run.".into(),
+                    ),
+                    Outcome::Failed(message) => (
+                        Icon::new(IconName::TriangleAlert).text_color(theme.danger),
+                        "No response",
+                        message.clone(),
+                    ),
+                    Outcome::Skipped(reason) => (
+                        Icon::new(IconName::Inbox),
+                        "Request skipped",
+                        reason.clone(),
+                    ),
+                };
+
+                self.without_response(result, icon, title, description, cx)
+            }
         };
 
         v_flex()
@@ -197,34 +184,37 @@ impl CollectionRunner {
         &self,
         run: &Run,
         index: usize,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let result = &run.results[index];
-        let same = run
+        let current_iteration = result.position.iteration;
+        let same: Vec<_> = run
             .results
             .iter()
             .enumerate()
             .filter(|(_, other)| other.position.index == result.position.index)
             .map(|(other, other_result)| (other, other_result.position.iteration))
-            .collect::<Vec<_>>();
+            .collect();
         if same.len() < 2 {
             return None;
         }
 
         let place = same.iter().position(|(other, _)| *other == index)?;
-        let runs = same
+        let mut in_iteration = same
             .iter()
-            .filter(|(_, iteration)| *iteration == result.position.iteration)
-            .map(|(other, _)| *other)
-            .collect::<Vec<_>>();
+            .filter(move |(_, iteration)| *iteration == current_iteration);
+        let run_count = in_iteration.clone().count();
         let mut label = format!(
             "Iteration {} of {}",
-            count_label(result.position.iteration + 1),
+            count_label(current_iteration + 1),
             count_label(run.iterations)
         );
-        if runs.len() > 1 {
-            let number = runs.iter().position(|other| *other == index).unwrap_or(0) + 1;
-            label += &format!(" · run {number} of {}", runs.len());
+        if run_count > 1 {
+            let number = in_iteration
+                .position(|(other, _)| *other == index)
+                .unwrap_or(0)
+                + 1;
+            label += &format!(" · run {number} of {run_count}");
         }
         let previous = place.checked_sub(1).map(|place| same[place].0);
         let next = same.get(place + 1).map(|(other, _)| *other);
@@ -281,21 +271,17 @@ impl CollectionRunner {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let tests = result
+        let tests: usize = result
             .scripts
             .iter()
             .map(|report| report.tests.len() + usize::from(report.error.is_some()))
-            .sum::<usize>();
-        let logs = result
-            .scripts
-            .iter()
-            .map(|report| report.logs.len())
-            .sum::<usize>();
+            .sum();
+        let logs = result.log_count();
         if tests + logs == 0 {
             return empty_state(icon, title, Some(description.into()));
         }
 
-        let console = self.detail_console;
+        let console = self.results.detail_console;
 
         v_flex()
             .debug_selector(|| "run-detail-unavailable".into())
@@ -342,23 +328,12 @@ impl CollectionRunner {
                             |(section, label, count)| {
                                 let selected = console == section;
 
-                                Tab::new(label)
-                                    .selected(selected)
-                                    .h_8()
-                                    .px_2()
-                                    .gap_1()
-                                    .rounded(theme.radius_tokens().md)
-                                    .text_color(theme.muted_foreground)
-                                    .when(selected, |tab| {
-                                        tab.bg(theme.muted).text_color(theme.foreground)
-                                    })
-                                    .hover(|tab| tab.bg(theme.muted))
-                                    .child(label)
+                                ui::section_tab(label, selected, cx)
                                     .when(count > 0, |tab| {
-                                        tab.child(section_count(count, selected, cx))
+                                        tab.child(ui::section_count(count, selected, cx))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.detail_console = section;
+                                        this.results.detail_console = section;
                                         cx.notify();
                                     }))
                             },
@@ -382,25 +357,13 @@ pub(super) fn empty_state(
     title: impl Into<SharedString>,
     description: Option<SharedString>,
 ) -> AnyElement {
-    let header = EmptyHeader::new()
-        .media(
-            EmptyMedia::new()
-                .with_variant(EmptyMediaVariant::Icon)
-                .child(media),
-        )
-        .title(EmptyTitle::new().child(title.into()));
-    let header = match description {
-        Some(description) => header.description(EmptyDescription::new().child(description)),
-        None => header,
-    };
-
-    div()
-        .debug_selector(|| "run-empty".into())
-        .flex()
-        .flex_1()
-        .min_h_0()
-        .child(Empty::new().header(header))
-        .into_any_element()
+    ui::empty_state(
+        media,
+        title,
+        description.map(|text| text.into_any_element()),
+    )
+    .debug_selector(|| "run-empty".into())
+    .into_any_element()
 }
 
 /// A kept response to show, with the result's scripts' reports.

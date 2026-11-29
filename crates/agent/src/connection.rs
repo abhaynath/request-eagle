@@ -101,9 +101,8 @@ impl Connection {
         let (events, event_stream) = unbounded();
 
         let task = cx.spawn(async move |_| {
-            let failed = events.clone();
-            if let Err(failure) = run(launch, command_stream, events).await {
-                let _ = failed.unbounded_send(Event::Failed(failure));
+            if let Err(failure) = run(launch, command_stream, events.clone()).await {
+                let _ = events.unbounded_send(Event::Failed(failure));
             }
         });
 
@@ -228,10 +227,7 @@ async fn run(
         })
         .await;
 
-    result.map_err(|error| {
-        let lines: Vec<String> = stderr.lock().unwrap().iter().cloned().collect();
-        failure(error, &lines)
-    })
+    result.map_err(|error| failure(error, stderr.lock().unwrap().make_contiguous()))
 }
 
 /// Completes once the option changes sent so far are answered.
@@ -250,12 +246,12 @@ fn handle(
         // in that mode. Stopping meanwhile drops it.
         Command::Prompt(blocks) => {
             let pending = pending_options.clone();
-            let connection = connection.clone();
+            let client = connection.clone();
             let id = id.clone();
             let events = events.clone();
             let stops = stops.clone();
             let stopped_before = stops.load(Ordering::SeqCst);
-            connection.clone().spawn(async move {
+            connection.spawn(async move {
                 if let Some(pending) = pending {
                     let _ = pending.await;
                     if stops.load(Ordering::SeqCst) != stopped_before {
@@ -263,7 +259,7 @@ fn handle(
                         return Ok(());
                     }
                 }
-                let result = connection
+                let result = client
                     .send_request(PromptRequest::new(id, blocks))
                     .block_task()
                     .await
@@ -314,15 +310,12 @@ pub(crate) fn failure(error: agent_client_protocol::Error, stderr: &[String]) ->
         };
     }
 
-    let detail = error
+    let mut message = error
         .data
         .as_ref()
-        .and_then(|data| data.as_str().map(ToOwned::to_owned))
-        .unwrap_or_default();
-    let mut message = match (error.message.as_str(), detail.as_str()) {
-        (message, "") => message.to_owned(),
-        (_, detail) => detail.to_owned(),
-    };
+        .and_then(|data| data.as_str())
+        .filter(|detail| !detail.is_empty())
+        .map_or(error.message, ToOwned::to_owned);
     let stderr: Vec<&str> = stderr
         .iter()
         .map(|line| line.trim())

@@ -31,25 +31,26 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    fn title(self) -> &'static str {
-        match self {
-            Self::General => "General",
-            Self::Agents => "Agents",
-            Self::Proxy => "Proxy",
-            Self::Certificates => "Certificates",
-            Self::Appearance => "Appearance",
-            Self::Keybindings => "Keybindings",
-        }
-    }
+    const ALL: [Self; 6] = [
+        Self::General,
+        Self::Agents,
+        Self::Proxy,
+        Self::Certificates,
+        Self::Appearance,
+        Self::Keybindings,
+    ];
 
-    fn icon(self) -> Icon {
+    fn nav_item(self) -> (&'static str, Icon) {
         match self {
-            Self::General => Icon::new(IconName::Settings2),
-            Self::Agents => Icon::default().path("icons/sparkles.svg"),
-            Self::Proxy => Icon::default().path("icons/network.svg"),
-            Self::Certificates => Icon::default().path("icons/shield-check.svg"),
-            Self::Appearance => Icon::new(IconName::Palette),
-            Self::Keybindings => Icon::default().path("icons/keyboard.svg"),
+            Self::General => ("General", Icon::new(IconName::Settings2)),
+            Self::Agents => ("Agents", Icon::default().path("icons/sparkles.svg")),
+            Self::Proxy => ("Proxy", Icon::default().path("icons/network.svg")),
+            Self::Certificates => (
+                "Certificates",
+                Icon::default().path("icons/shield-check.svg"),
+            ),
+            Self::Appearance => ("Appearance", Icon::new(IconName::Palette)),
+            Self::Keybindings => ("Keybindings", Icon::default().path("icons/keyboard.svg")),
         }
     }
 }
@@ -82,15 +83,11 @@ impl Settings {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.page {
-            SettingsPage::General
-            | SettingsPage::Agents
-            | SettingsPage::Proxy
-            | SettingsPage::Certificates
-            | SettingsPage::Appearance => window.focus(&self.focus_handle, cx),
-            SettingsPage::Keybindings => self
-                .keybindings
-                .update(cx, |page, cx| page.focus_search(window, cx)),
+        if self.page == SettingsPage::Keybindings {
+            self.keybindings
+                .update(cx, |page, cx| page.focus_search(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
         }
     }
 
@@ -105,45 +102,24 @@ impl Settings {
         cx.notify();
     }
 
-    fn page_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
-        [
-            SettingsPage::General,
-            SettingsPage::Agents,
-            SettingsPage::Proxy,
-            SettingsPage::Certificates,
-            SettingsPage::Appearance,
-            SettingsPage::Keybindings,
-        ]
-        .into_iter()
-        .map(|page| {
-            Button::new(page.title())
-                .ghost()
-                .px_2()
-                .rounded(cx.theme().radius_tokens().md)
-                .text_color(cx.theme().muted_foreground)
-                .selected(self.page == page)
-                .when(self.page == page, |this| {
-                    this.bg(cx.theme().muted).text_color(cx.theme().foreground)
-                })
-                .icon(page.icon().size_4())
-                .accessibility_label(page.title())
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_ellipsis()
-                        .text_sm()
-                        .line_height(relative(1.))
-                        .child(page.title()),
-                )
-                .child(div().flex_1())
-                .on_click(
+    fn page_buttons(&self, cx: &Context<Self>) -> Vec<Button> {
+        SettingsPage::ALL
+            .into_iter()
+            .map(|page| {
+                let (title, icon) = page.nav_item();
+                nav_button(
+                    title,
+                    title,
+                    icon,
+                    self.page == page,
                     cx.listener(move |this, _, window, cx| this.select_page(page, window, cx)),
+                    cx,
                 )
-        })
-        .collect()
+            })
+            .collect()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_sidebar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         v_flex()
             .w_full()
             .h_full()
@@ -158,31 +134,57 @@ impl Settings {
             )
             .child(div().flex_1())
             .child(
-                Button::new("settings-back")
-                    .ghost()
-                    .w_full()
-                    .px_2()
-                    .rounded(cx.theme().radius_tokens().md)
-                    .text_color(cx.theme().muted_foreground)
-                    .icon(Icon::new(IconName::ArrowLeft).size_4())
-                    .accessibility_label("Back to workspace")
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_ellipsis()
-                            .text_sm()
-                            .line_height(relative(1.))
-                            .child("Back to workspace"),
-                    )
-                    .child(div().flex_1())
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
+                nav_button(
+                    "settings-back",
+                    "Back to workspace",
+                    Icon::new(IconName::ArrowLeft),
+                    false,
+                    cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)),
+                    cx,
+                )
+                .w_full(),
             )
     }
+}
+
+fn nav_button(
+    id: &'static str,
+    label: &'static str,
+    icon: Icon,
+    selected: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Button {
+    let theme = cx.theme();
+
+    Button::new(id)
+        .ghost()
+        .px_2()
+        .rounded(theme.radius_tokens().md)
+        .text_color(theme.muted_foreground)
+        .selected(selected)
+        .when(selected, |this| {
+            this.bg(theme.muted).text_color(theme.foreground)
+        })
+        .icon(icon.size_4())
+        .accessibility_label(label)
+        .child(
+            div()
+                .min_w_0()
+                .text_ellipsis()
+                .text_sm()
+                .line_height(relative(1.))
+                .child(label),
+        )
+        .child(div().flex_1())
+        .on_click(on_click)
 }
 
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = layout::is_narrow(window);
+        let inset = layout::page_inset(window);
+        let rem_size = window.rem_size();
 
         let content = v_flex()
             .flex_1()
@@ -222,8 +224,7 @@ impl Render for Settings {
                     .min_h_0()
                     .items_stretch()
                     .justify_center()
-                    .px(layout::page_inset(window))
-                    .py(layout::page_inset(window))
+                    .p(inset)
                     .child(self.keybindings.clone())
                     .into_any_element(),
                 SettingsPage::General
@@ -234,20 +235,12 @@ impl Render for Settings {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .child(
-                        v_flex()
-                            .items_center()
-                            .px(layout::page_inset(window))
-                            .py(layout::page_inset(window))
-                            .child(match self.page {
-                                SettingsPage::Agents => self.agents.clone().into_any_element(),
-                                SettingsPage::Proxy => self.proxy.clone().into_any_element(),
-                                SettingsPage::Certificates => {
-                                    self.certificates.clone().into_any_element()
-                                }
-                                _ => self.general.clone().into_any_element(),
-                            }),
-                    )
+                    .child(v_flex().items_center().p(inset).child(match self.page {
+                        SettingsPage::Agents => self.agents.clone().into_any_element(),
+                        SettingsPage::Proxy => self.proxy.clone().into_any_element(),
+                        SettingsPage::Certificates => self.certificates.clone().into_any_element(),
+                        _ => self.general.clone().into_any_element(),
+                    }))
                     .into_any_element(),
             });
 
@@ -269,12 +262,12 @@ impl Render for Settings {
                 h_resizable("settings-panels")
                     .child(
                         resizable_panel()
-                            .size(rems(15.).to_pixels(window.rem_size()))
+                            .size(rems(15.).to_pixels(rem_size))
                             .size_range(
-                                SIDEBAR_MIN.to_pixels(window.rem_size())
-                                    ..rems(25.).to_pixels(window.rem_size()).min(
+                                SIDEBAR_MIN.to_pixels(rem_size)
+                                    ..rems(25.).to_pixels(rem_size).min(
                                         window.viewport_size().width
-                                            - CONTENT_MIN.to_pixels(window.rem_size()),
+                                            - CONTENT_MIN.to_pixels(rem_size),
                                     ),
                             )
                             .flex_none()
@@ -282,7 +275,7 @@ impl Render for Settings {
                     )
                     .child(
                         resizable_panel()
-                            .size_range(CONTENT_MIN.to_pixels(window.rem_size())..Pixels::MAX)
+                            .size_range(CONTENT_MIN.to_pixels(rem_size)..Pixels::MAX)
                             .child(content),
                     )
                     .into_any_element()

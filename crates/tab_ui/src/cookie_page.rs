@@ -6,7 +6,6 @@ use std::{
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     button::*,
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
     input::{Input, InputEvent, InputState},
     *,
 };
@@ -15,6 +14,15 @@ use preferences::Preferences;
 use request::Cookie;
 
 use crate::cookies::Cookies;
+use crate::{request_settings, ui};
+
+const COLUMNS: [(&str, f32); 5] = [
+    ("Name", 3.),
+    ("Value", 5.),
+    ("Path", 2.),
+    ("Expires", 2.5),
+    ("Attributes", 2.5),
+];
 
 /// A row of the cookie table: a domain's heading, or one of its cookies.
 enum Row {
@@ -266,11 +274,7 @@ impl CookiePage {
             .min_h_0()
             // Selectable text updates without redrawing this cached page.
             // Paint the changing highlight while dragging.
-            .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    cx.notify();
-                }
-            }))
+            .on_mouse_move(ui::repaint_on_drag(cx))
             .child(
                 h_flex()
                     .h_8()
@@ -279,11 +283,7 @@ impl CookiePage {
                     .border_color(cx.theme().border)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(name_column().child("Name"))
-                    .child(value_column().child("Value"))
-                    .child(path_column().child("Path"))
-                    .child(expires_column().child("Expires"))
-                    .child(attributes_column().child("Attributes"))
+                    .children(COLUMNS.map(|(label, share)| column(share).child(label)))
                     .child(div().w_8().flex_none()),
             )
             .child(
@@ -311,18 +311,12 @@ impl CookiePage {
             )
         };
 
-        div().flex().flex_1().min_h(rems(16.)).child(
-            Empty::new().header(
-                EmptyHeader::new()
-                    .media(
-                        EmptyMedia::new()
-                            .with_variant(EmptyMediaVariant::Icon)
-                            .child(Icon::default().path("icons/cookie.svg")),
-                    )
-                    .title(EmptyTitle::new().child(title))
-                    .description(EmptyDescription::new().child(description)),
-            ),
+        ui::empty_state(
+            Icon::default().path("icons/cookie.svg"),
+            title,
+            Some(description.into_any_element()),
         )
+        .min_h(rems(16.))
     }
 }
 
@@ -413,21 +407,21 @@ fn cookie_row(
         .border_color(cx.theme().border)
         .hover(|row| row.bg(cx.theme().table_hover))
         .child(
-            name_column()
+            column(COLUMNS[0].1)
                 .font_family(cx.theme().mono_font_family.clone())
                 .cursor_text()
                 .child(selectable("cookie-name", cookie.name.clone().into(), 0)),
         )
         .child(
-            value_column()
+            column(COLUMNS[1].1)
                 .font_family(cx.theme().mono_font_family.clone())
                 .cursor_text()
                 .child(selectable("cookie-value", cookie.value.clone().into(), 1)),
         )
-        .child(path_column().child(cookie.path.clone()))
-        .child(expires_column().child(expires(cookie.expires)))
+        .child(column(COLUMNS[2].1).child(cookie.path.clone()))
+        .child(column(COLUMNS[3].1).child(expires(cookie.expires)))
         .child(
-            attributes_column()
+            column(COLUMNS[4].1)
                 .text_color(cx.theme().muted_foreground)
                 .child(attributes),
         )
@@ -459,26 +453,6 @@ fn column(share: f32) -> Div {
         .py_2()
 }
 
-fn name_column() -> Div {
-    column(3.)
-}
-
-fn value_column() -> Div {
-    column(5.)
-}
-
-fn path_column() -> Div {
-    column(2.)
-}
-
-fn expires_column() -> Div {
-    column(2.5)
-}
-
-fn attributes_column() -> Div {
-    column(2.5)
-}
-
 /// When a cookie expires, in local time. Session cookies have no expiry.
 fn expires(expires: Option<SystemTime>) -> String {
     match expires {
@@ -491,9 +465,7 @@ fn expires(expires: Option<SystemTime>) -> String {
 
 impl Render for CookiePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = cx
-            .try_global::<Preferences>()
-            .is_none_or(|preferences| preferences.request.cookie_jar);
+        let enabled = request_settings::preferences(cx).cookie_jar;
 
         v_flex()
             .id("cookie-page")

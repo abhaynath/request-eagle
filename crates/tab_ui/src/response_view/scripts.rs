@@ -101,31 +101,16 @@ pub(crate) fn script_results(
     show_line: Option<&ShowScriptLine>,
     cx: &App,
 ) -> AnyElement {
-    let tests = scripts
+    let (total_tests, passed) = scripts
         .iter()
         .flat_map(|report| &report.tests)
-        .collect::<Vec<_>>();
-    let passed = tests.iter().filter(|test| test.error.is_none()).count();
+        .fold((0usize, 0usize), |(total, passed), test| {
+            (total + 1, passed + usize::from(test.error.is_none()))
+        });
     let errors = scripts
         .iter()
         .filter(|report| report.error.is_some())
         .count();
-    // The Console tab counts its lines, so only the tests need a summary.
-    let summary = if console {
-        None
-    } else if tests.is_empty() && errors == 0 {
-        Some(format!(
-            "No tests yet. Add pm.test() in Scripts, then {action}."
-        ))
-    } else {
-        Some(format!(
-            "{} passed · {} failed · {} script {}",
-            passed,
-            tests.len() - passed,
-            errors,
-            if errors == 1 { "error" } else { "errors" }
-        ))
-    };
     let mut rows = Vec::new();
 
     for (phase_index, report) in scripts.iter().enumerate() {
@@ -221,6 +206,22 @@ pub(crate) fn script_results(
         }
     }
 
+    // The Console tab counts its lines, so it only needs an empty hint.
+    let banner = if console {
+        rows.is_empty()
+            .then(|| "Use console.log() in your scripts to see output here.".to_owned())
+    } else if total_tests == 0 && errors == 0 {
+        Some(format!(
+            "No tests yet. Add pm.test() in Scripts, then {action}."
+        ))
+    } else {
+        Some(format!(
+            "{passed} passed · {} failed · {errors} script {}",
+            total_tests - passed,
+            if errors == 1 { "error" } else { "errors" }
+        ))
+    };
+
     v_flex()
         .id("script-results-scroll")
         .debug_selector(move || {
@@ -236,20 +237,12 @@ pub(crate) fn script_results(
         .overflow_y_scrollbar()
         .px_2()
         .pb_3()
-        .when_some(summary, |view, summary| {
+        .when_some(banner, |view, banner| {
             view.child(
                 div()
                     .py_2()
                     .text_color(cx.theme().muted_foreground)
-                    .child(summary),
-            )
-        })
-        .when(console && rows.is_empty(), |view| {
-            view.child(
-                div()
-                    .py_2()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Use console.log() in your scripts to see output here."),
+                    .child(banner),
             )
         })
         .children(rows)

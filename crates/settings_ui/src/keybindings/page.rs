@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use gpui_kit::component::{
     button::*,
     input::{InputEvent, InputState},
@@ -6,13 +8,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use keybindings_service::{self as keybindings, Command};
-use std::collections::HashMap;
+use request_eagle_theme::shortcut_keycaps;
 
 use super::{
-    keycaps::shortcut,
     recorder::Recording,
     row::{CommandRow, row_button},
 };
+use crate::layout::{error_text, is_narrow, page_header, page_shell};
 
 pub(crate) struct KeybindingsPage {
     pub(super) search: Entity<InputState>,
@@ -25,7 +27,7 @@ pub(crate) struct KeybindingsPage {
     pub(super) recording: Option<Recording>,
     pub(super) error: Option<String>,
 
-    pub(super) scroll_handle: ScrollHandle,
+    scroll_handle: ScrollHandle,
     rows: HashMap<&'static str, Entity<CommandRow>>,
     visible_commands: Vec<&'static str>,
 
@@ -92,7 +94,7 @@ impl KeybindingsPage {
         &self,
         command: &Command,
         compact: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let record_command = command.clone();
         let id = command.id;
@@ -274,9 +276,32 @@ impl KeybindingsPage {
     }
 }
 
+fn shortcut(keys: Option<&str>, cx: &App) -> AnyElement {
+    let os = cx.platform_info().os;
+    match keys {
+        Some(keys) => h_flex()
+            .w_full()
+            .justify_end()
+            .gap_1()
+            .children(
+                keys.split_whitespace()
+                    .filter_map(|key| Keystroke::parse_with_os(key, os).ok())
+                    .map(|stroke| shortcut_keycaps(&stroke, cx)),
+            )
+            .into_any_element(),
+        None => div()
+            .w_full()
+            .text_right()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child("Not set")
+            .into_any_element(),
+    }
+}
+
 impl Render for KeybindingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = crate::layout::is_narrow(window);
+        let compact = is_narrow(window);
 
         let mut commands = keybindings::commands(cx);
         commands.sort_by_key(|command| command.label);
@@ -288,120 +313,80 @@ impl Render for KeybindingsPage {
             .into_iter()
             .filter(|command| self.matches_search(command, &query, os))
             .collect::<Vec<_>>();
-        let empty = visible.is_empty();
         let visible_commands = visible.iter().map(|command| command.id).collect::<Vec<_>>();
         if self.visible_commands != visible_commands {
             self.visible_commands = visible_commands;
             self.scroll_handle.scroll_to_item(0);
         }
 
-        v_flex()
-            .w_full()
-            .h_full()
-            .min_h_0()
-            .max_w(crate::layout::PAGE_WIDTH)
-            .gap_6()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Keybindings"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Search and customize application shortcuts."),
-                            ),
-                    )
-                    .child(
-                        Button::new("reset-all-keybindings")
-                            .small()
-                            .outline()
-                            .icon(IconName::Undo2)
-                            .label("Reset all")
-                            .disabled(!modified)
-                            .on_click(cx.listener(|this, _, _, cx| this.reset(None, cx))),
-                    ),
-            )
-            .child(self.render_search(window, cx))
-            .when_some(keybindings::storage_error(cx), |this, error| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.to_owned()),
+        let reset_all = Button::new("reset-all-keybindings")
+            .small()
+            .outline()
+            .icon(IconName::Undo2)
+            .label("Reset all")
+            .disabled(!modified)
+            .on_click(cx.listener(|this, _, _, cx| this.reset(None, cx)))
+            .into_any_element();
+
+        let body = if visible.is_empty() {
+            v_flex()
+                .w_full()
+                .py_12()
+                .items_center()
+                .gap_3()
+                .child(
+                    Icon::new(IconName::Search)
+                        .size_6()
+                        .text_color(cx.theme().muted_foreground),
                 )
-            })
-            .when_some(self.error.as_ref(), |this, error| {
-                this.child(
+                .child(
                     div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.clone()),
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("No keybindings found"),
                 )
-            })
-            .when(!empty, |this| {
-                this.child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(
-                            v_flex()
-                                .id("keybinding-commands")
-                                .size_full()
-                                .pr_4()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll_handle)
-                                .children(
-                                    visible
-                                        .iter()
-                                        .map(|command| self.command_row(command, compact, cx)),
-                                ),
-                        )
-                        .child(scroll::Scrollbar::vertical(&self.scroll_handle)),
+                .child(
+                    Button::new("clear-keybinding-search")
+                        .ghost()
+                        .small()
+                        .label("Clear search")
+                        .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
-            })
-            .when(empty, |this| {
-                this.child(
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
                     v_flex()
-                        .w_full()
-                        .py_12()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            Icon::new(IconName::Search)
-                                .size_6()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("No keybindings found"),
-                        )
-                        .child(
-                            Button::new("clear-keybinding-search")
-                                .ghost()
-                                .small()
-                                .label("Clear search")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.clear_search(window, cx)
-                                    }),
-                                ),
+                        .id("keybinding-commands")
+                        .size_full()
+                        .pr_4()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
+                        .children(
+                            visible
+                                .iter()
+                                .map(|command| self.command_row(command, compact, cx)),
                         ),
                 )
-            })
+                .child(scroll::Scrollbar::vertical(&self.scroll_handle))
+                .into_any_element()
+        };
+
+        page_shell()
+            .h_full()
+            .min_h_0()
+            .child(page_header(
+                "Keybindings",
+                Some("Search and customize application shortcuts."),
+                Some(reset_all),
+                cx,
+            ))
+            .child(self.render_search(window, cx))
+            .children(error_text(keybindings::storage_error(cx), cx))
+            .children(error_text(self.error.as_deref(), cx))
+            .child(body)
     }
 }

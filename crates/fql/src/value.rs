@@ -98,20 +98,20 @@ pub(crate) struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    pub fn root() -> Rc<Self> {
+    fn with_parent(parent: Option<Rc<Self>>) -> Rc<Self> {
         Rc::new(Self {
             bindings: RefCell::new(HashMap::new()),
-            parent: None,
+            parent,
             assigned: Cell::new(false),
         })
     }
 
+    pub fn root() -> Rc<Self> {
+        Self::with_parent(None)
+    }
+
     pub fn child(parent: &Rc<Self>) -> Rc<Self> {
-        Rc::new(Self {
-            bindings: RefCell::new(HashMap::new()),
-            parent: Some(parent.clone()),
-            assigned: Cell::new(false),
-        })
+        Self::with_parent(Some(parent.clone()))
     }
 
     pub fn bind(&self, name: &str, value: Value<'a>) {
@@ -153,15 +153,19 @@ impl<'a> Text<'a> {
 }
 
 impl<'a> Array<'a> {
-    fn new(items: Vec<Value<'a>>, sequence: bool) -> Self {
+    fn from_items(items: Items<'a>, sequence: bool) -> Self {
         Self {
-            items: Items::Owned(Rc::new(items)),
+            items,
             sequence,
             keep_singleton: false,
             cons: false,
             outer_wrapper: false,
             tuple_stream: false,
         }
+    }
+
+    fn new(items: Vec<Value<'a>>, sequence: bool) -> Self {
+        Self::from_items(Items::Owned(Rc::new(items)), sequence)
     }
 
     pub fn len(&self) -> usize {
@@ -242,15 +246,25 @@ impl<'a> Value<'a> {
             Json::Bool(value) => Self::Bool(*value),
             Json::Number(number) => Self::Number(number.as_f64().unwrap_or(f64::NAN)),
             Json::String(text) => Self::String(Text::Borrowed(text)),
-            Json::Array(items) => Self::Array(Array {
-                items: Items::Json(items),
-                sequence: false,
-                keep_singleton: false,
-                cons: false,
-                outer_wrapper: false,
-                tuple_stream: false,
-            }),
+            Json::Array(items) => Self::Array(Array::from_items(Items::Json(items), false)),
             Json::Object(object) => Self::Object(Object::Json(object)),
+        }
+    }
+
+    /// A value that owns its data, built from JSON.
+    pub fn from_json_owned(json: &Json) -> Self {
+        match json {
+            Json::Null => Self::Null,
+            Json::Bool(value) => Self::Bool(*value),
+            Json::Number(number) => Self::Number(number.as_f64().unwrap_or(f64::NAN)),
+            Json::String(text) => Self::string(text.as_str()),
+            Json::Array(items) => Self::array(items.iter().map(Self::from_json_owned).collect()),
+            Json::Object(object) => Self::object(
+                object
+                    .iter()
+                    .map(|(key, value)| (key.clone(), Self::from_json_owned(value)))
+                    .collect(),
+            ),
         }
     }
 
@@ -261,6 +275,14 @@ impl<'a> Value<'a> {
     /// A JSONata sequence of results.
     pub fn sequence(items: Vec<Value<'a>>) -> Self {
         Self::Array(Array::new(items, true))
+    }
+
+    /// A JSONata tuple-stream sequence.
+    pub fn tuple_stream(items: Vec<Value<'a>>) -> Self {
+        Self::Array(Array {
+            tuple_stream: true,
+            ..Array::new(items, true)
+        })
     }
 
     /// An array, as a JSON array is.
@@ -280,18 +302,34 @@ impl<'a> Value<'a> {
         matches!(self, Self::Undefined)
     }
 
+    pub fn is_tuple_stream(&self) -> bool {
+        matches!(self, Self::Array(array) if array.tuple_stream)
+    }
+
+    pub fn array_mut(&mut self) -> Option<&mut Array<'a>> {
+        match self {
+            Self::Array(array) => Some(array),
+            _ => None,
+        }
+    }
+
     /// The context to evaluate `input` with: an array is one item, not a
     /// sequence of them.
     pub fn context(input: Self) -> Self {
         match input {
-            Self::Array(array) if !array.sequence => {
-                let mut wrapper = Self::sequence(vec![Self::Array(array)]);
-                if let Self::Array(wrapper) = &mut wrapper {
-                    wrapper.outer_wrapper = true;
-                }
-                wrapper
-            }
+            Self::Array(array) if !array.sequence => Self::Array(Array {
+                outer_wrapper: true,
+                ..Array::new(vec![Self::Array(array)], true)
+            }),
             input => input,
+        }
+    }
+
+    /// Unwrap an outer array wrapper, returning the original input value.
+    pub fn unwrap_outer(&self) -> Self {
+        match self {
+            Self::Array(array) if array.outer_wrapper => array.get(0).unwrap_or(Self::Undefined),
+            value => value.clone(),
         }
     }
 
@@ -358,13 +396,17 @@ impl<'a> Value<'a> {
             Self::String(text) => !text.as_str().is_empty(),
             Self::Array(array) => match array.len() {
                 0 => false,
-                1 => array.get(0).and_then(|item| item.truthy()).unwrap_or(false),
-                _ => array.iter().any(|item| item.truthy() == Some(true)),
+                1 => array.get(0).is_some_and(|item| item.is_truthy()),
+                _ => array.iter().any(|item| item.is_truthy()),
             },
             Self::Object(object) => !object.is_empty(),
             Self::Tuple(_) => true,
             Self::Function(_) | Self::Regex(_) => false,
         })
+    }
+
+    pub fn is_truthy(&self) -> bool {
+        self.truthy() == Some(true)
     }
 
     /// The value as JSON. Undefined is none, and functions are left out of
@@ -460,7 +502,7 @@ pub(crate) fn format_number(number: f64) -> String {
         format!("0.{}{digits}", "0".repeat((-point) as usize))
     } else {
         let mantissa = if count == 1 {
-            digits.clone()
+            digits
         } else {
             format!("{}.{}", &digits[..1], &digits[1..])
         };

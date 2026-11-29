@@ -1,6 +1,6 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
-use environment::{Environment, valid_variable_name};
+use environment::Environment;
 use gpui_kit::component::{
     button::*,
     input::{Input, InputEvent, InputState},
@@ -9,6 +9,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
+use crate::ui;
 use crate::variable_table::{VariableTable, VariablesChanged};
 use crate::{Environments, EnvironmentsEvent};
 
@@ -108,22 +109,10 @@ impl EnvironmentEditor {
             ));
         }
 
-        let mut entries = HashMap::new();
-        for (key, value) in &self.variables {
-            if !valid_variable_name(key) {
-                return Err(format!(
-                    "\u{201c}{key}\u{201d} is not a valid variable name. Use letters, numbers, _, - or ."
-                ));
-            }
-
-            if entries.insert(key.clone(), value.clone()).is_some() {
-                return Err(format!(
-                    "\u{201c}{key}\u{201d} is defined more than once. Remove or rename the duplicate."
-                ));
-            }
-        }
+        ui::validate_variables(&self.variables)?;
 
         let path = self.environments.read(cx).path(&self.name);
+        let entries = self.variables.iter().cloned().collect();
         let secrets = self.secrets.clone();
         Environment {
             path,
@@ -205,11 +194,11 @@ impl EnvironmentEditor {
         let active_subscription = cx.observe(&self.environments, |_, _, cx| cx.notify());
 
         let table = cx.new(|cx| {
-            VariableTable::with_secrets(
+            VariableTable::new(
                 "environment",
                 "key",
                 &self.variables,
-                &self.secrets,
+                Some(&self.secrets),
                 window,
                 cx,
             )
@@ -233,6 +222,21 @@ impl EnvironmentEditor {
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let active = self.environments.read(cx).active() == Some(&self.name);
+        let (toggle_id, icon, label, tooltip) = if active {
+            (
+                "deactivate-environment",
+                IconName::CircleCheck,
+                "Active",
+                "Stop using this environment",
+            )
+        } else {
+            (
+                "activate-environment",
+                IconName::Check,
+                "Set active",
+                "Use this environment's variables in requests",
+            )
+        };
 
         h_flex()
             .flex_none()
@@ -254,33 +258,20 @@ impl EnvironmentEditor {
                     }),
             )
             .child(div().flex_1())
-            .child(if active {
-                Button::new("deactivate-environment")
-                    .debug_selector(|| "deactivate-environment".into())
+            .child(
+                Button::new(toggle_id)
+                    .debug_selector(move || toggle_id.into())
                     .small()
                     .ghost()
-                    .icon(IconName::CircleCheck)
-                    .label("Active")
-                    .tooltip("Stop using this environment")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .icon(icon)
+                    .label(label)
+                    .tooltip(tooltip)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = (!active).then(|| this.name.clone());
                         this.environments
-                            .update(cx, |environments, cx| environments.set_active(None, cx));
-                    }))
-            } else {
-                Button::new("activate-environment")
-                    .debug_selector(|| "activate-environment".into())
-                    .small()
-                    .ghost()
-                    .icon(IconName::Check)
-                    .label("Set active")
-                    .tooltip("Use this environment's variables in requests")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let name = this.name.clone();
-                        this.environments.update(cx, |environments, cx| {
-                            environments.set_active(Some(name), cx)
-                        });
-                    }))
-            })
+                            .update(cx, |environments, cx| environments.set_active(next, cx));
+                    })),
+            )
             .child(
                 Button::new("save-environment")
                     .debug_selector(|| "save-environment".into())

@@ -86,22 +86,23 @@ pub fn exact_choice(option: &SessionConfigOption) -> Option<SessionConfigValueId
     }
 
     let choices = choices(option);
-    let exact: Vec<_> = choices
-        .iter()
-        .filter(|choice| !is_unspecified(option, &choice.value.0))
-        .collect();
+    let exact = || {
+        choices
+            .iter()
+            .copied()
+            .filter(|choice| !is_unspecified(option, &choice.value.0))
+    };
     let choice = if option.category == Some(SessionConfigOptionCategory::Model) {
         let named = choices
             .iter()
             .find(|choice| choice.value == select.current_value)?
             .description
             .as_deref()?;
-        exact.into_iter().find(|choice| choice.name == named)?
+        exact().find(|choice| choice.name == named)?
     } else {
-        exact
-            .iter()
+        exact()
             .find(|choice| choice.value.0.as_ref() == "medium")
-            .or(exact.first())?
+            .or_else(|| exact().next())?
     };
 
     Some(choice.value.clone())
@@ -138,21 +139,20 @@ pub fn merge_models(
 pub fn bypass_mode(
     options: &[SessionConfigOption],
 ) -> Option<(SessionConfigId, SessionConfigValueId)> {
-    options
-        .iter()
-        .filter(|option| option.category == Some(SessionConfigOptionCategory::Mode))
-        .find_map(|option| {
-            choices(option)
-                .into_iter()
-                .find(|choice| is_bypass(&choice.value.0, &choice.name))
-                .map(|choice| (option.id.clone(), choice.value.clone()))
-        })
+    find_mode(options, true)
 }
 
 /// The agent's mode option and a value of it that asks before tools run,
 /// when the mode it is in does not ask.
 pub fn prompting_mode(
     options: &[SessionConfigOption],
+) -> Option<(SessionConfigId, SessionConfigValueId)> {
+    find_mode(options, false)
+}
+
+fn find_mode(
+    options: &[SessionConfigOption],
+    want_bypass: bool,
 ) -> Option<(SessionConfigId, SessionConfigValueId)> {
     options
         .iter()
@@ -162,16 +162,18 @@ pub fn prompting_mode(
                 return None;
             };
             let choices = choices(option);
-            let current = choices
-                .iter()
-                .find(|choice| choice.value == select.current_value)?;
-            if !is_bypass(&current.value.0, &current.name) {
-                return None;
+            if !want_bypass {
+                let current = choices
+                    .iter()
+                    .find(|choice| choice.value == select.current_value)?;
+                if !is_bypass(&current.value.0, &current.name) {
+                    return None;
+                }
             }
 
             choices
-                .iter()
-                .find(|choice| !is_bypass(&choice.value.0, &choice.name))
+                .into_iter()
+                .find(|choice| is_bypass(&choice.value.0, &choice.name) == want_bypass)
                 .map(|choice| (option.id.clone(), choice.value.clone()))
         })
 }

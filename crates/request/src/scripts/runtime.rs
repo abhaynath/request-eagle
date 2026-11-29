@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -10,12 +13,12 @@ use serde_json::json;
 
 use super::{
     ExecutionInfo, LocalVariables, ScriptPhase, ScriptReport,
-    engine::{NextRequestOutput, run},
+    engine::{ScriptContext, TEXT_LIMIT, run, truncate},
     variables::Variables,
 };
 use crate::{
-    Body, Execution, ExecutionError, ExecutionFailure, Field, FormPart, HttpRequest, Method,
-    RequestExecutor, RequestVariables, Response,
+    Body, Execution, ExecutionError, ExecutionFailure, Field, FormPart, HttpRequest, HttpResponse,
+    Method, RequestExecutor, RequestVariables, Response,
     variables::{SCRIPTED_OUTPUT_LIMIT, describe_error, sent_url},
 };
 
@@ -99,16 +102,9 @@ pub(crate) async fn pre_request(
     let collection = match collection_scripts {
         Ok(scripts) => scripts,
         Err(message) => {
-            let report = ScriptReport {
-                phase: ScriptPhase::PreRequest,
-                collection: true,
-                message: None,
-                tests: Vec::new(),
-                logs: Vec::new(),
-                error: Some(message.clone()),
-                error_line: None,
-                next_request: None,
-            };
+            let mut report = ScriptReport::new(ScriptPhase::PreRequest);
+            report.collection = true;
+            report.error = Some(message.clone());
             return Err(ExecutionFailure {
                 error: ExecutionError::Script { message },
                 scripts: vec![report],
@@ -118,13 +114,7 @@ pub(crate) async fn pre_request(
 
     // Like Postman, the collection's script runs first and shares the
     // execution's variables with the request's own script.
-    let scripts: Vec<(bool, String)> = [
-        (true, collection.pre_request),
-        (false, request.scripts.pre_request.clone()),
-    ]
-    .into_iter()
-    .filter(|(_, source)| !source.trim().is_empty())
-    .collect();
+    let scripts = active_scripts(collection.pre_request, request.scripts.pre_request.clone());
     let scripted = !scripts.is_empty();
 
     smol::unblock(move || {
@@ -168,43 +158,25 @@ pub(crate) async fn pre_request(
                 input,
                 &mut text,
                 None,
-                cancelled.clone(),
-                &executor,
+                ScriptContext {
+                    executor: &executor,
+                    session: state.session.as_ref(),
+                    cancelled: cancelled.clone(),
+                },
             );
             report.collection = collection;
             if let (Some(Body::Raw { text: raw, .. }), Some(text)) = (&mut request.body, text) {
                 *raw = String::from_utf8(Vec::from(text)).expect("the text read from the body");
             }
-            if cancelled.load(Ordering::Relaxed) {
-                report.error = Some("Script cancelled".into());
-                report.error_line = None;
-            }
 
-            if let Some(message) = report.error.clone() {
+            let Some(output) = output else {
+                let message = report.error.clone().expect("failed script error");
                 return Err(stopped(
                     reports,
                     report,
                     ExecutionError::Script { message },
                 ));
-            }
-
-            let mut output = output.expect("successful script output");
-            report.next_request = output
-                .next_request
-                .take()
-                .map(NextRequestOutput::into_next_request);
-            if let Some(session) = &state.session
-                && let Err(message) = session.apply(&output.changes)
-            {
-                report.error = Some(message.into());
-                return Err(stopped(
-                    reports,
-                    report,
-                    ExecutionError::Script {
-                        message: message.into(),
-                    },
-                ));
-            }
+            };
             if let Some(reason) = output.skip_reason {
                 // Skipping is not failing: the script's pm.variables last.
                 if let Some(locals) = &state.locals {
@@ -314,8 +286,10 @@ impl ScriptedRequest {
                 Ok((request, self.state, self.reports))
             }
             Err(error) => {
-                let message = describe_error(error, self.environment_error.as_deref());
-                let message: String = message.chars().take(4096).collect();
+                let message = truncate(
+                    &describe_error(error, self.environment_error.as_deref()),
+                    TEXT_LIMIT,
+                );
                 let Some(report) = self.reports.last_mut() else {
                     return Err(ExecutionError::Variables(message).into());
                 };
@@ -351,13 +325,10 @@ pub(crate) async fn post_response(
     executor: RequestExecutor,
     cancelled: Arc<AtomicBool>,
 ) -> Execution {
-    let scripts: Vec<(bool, String)> = [
-        (true, std::mem::take(&mut state.collection_post_response)),
-        (false, request.scripts.post_response.clone()),
-    ]
-    .into_iter()
-    .filter(|(_, source)| !source.trim().is_empty())
-    .collect();
+    let scripts = active_scripts(
+        std::mem::take(&mut state.collection_post_response),
+        request.scripts.post_response.clone(),
+    );
     if scripts.is_empty() {
         return execution;
     }
@@ -367,43 +338,24 @@ pub(crate) async fn post_response(
         for (collection, source) in scripts {
             let mut input = input(&request, &state, "test");
             let Response::Http(response) = &mut execution.response;
-            input["response"] = json!({
-                "code": response.status.as_u16(),
-                "status": response.status.canonical_reason().unwrap_or(""),
-                "responseTime": execution.elapsed.as_secs_f64() * 1000.,
-                "url": state.response_url,
-                "headers": response.headers.iter().map(|(key, value)| {
-                    (key.as_str(), String::from_utf8_lossy(value.as_bytes()).into_owned())
-                }).collect::<Vec<_>>(),
-            });
+            let mut response_value = response_json(response, execution.elapsed);
+            response_value["url"] = json!(state.response_url);
+            input["response"] = response_value;
             let (output, mut report) = run::<serde::de::IgnoredAny>(
                 &source,
                 ScriptPhase::PostResponse,
                 input,
                 &mut request_body,
                 Some(&mut response.body),
-                cancelled.clone(),
-                &executor,
+                ScriptContext {
+                    executor: &executor,
+                    session: state.session.as_ref(),
+                    cancelled: cancelled.clone(),
+                },
             );
             report.collection = collection;
-            if cancelled.load(Ordering::Relaxed) {
-                report.error = Some("Script cancelled".into());
-                report.error_line = None;
-            }
-            if report.error.is_none()
-                && let Some(mut output) = output
-            {
-                report.next_request = output
-                    .next_request
-                    .take()
-                    .map(NextRequestOutput::into_next_request);
-                if let Some(session) = &state.session
-                    && let Err(message) = session.apply(&output.changes)
-                {
-                    report.error = Some(message.into());
-                } else {
-                    state.variables.update(output.variables);
-                }
+            if let Some(output) = output {
+                state.variables.update(output.variables);
             }
             execution.scripts.push(report);
         }
@@ -413,6 +365,26 @@ pub(crate) async fn post_response(
         execution
     })
     .await
+}
+
+pub(super) fn response_json(response: &HttpResponse, elapsed: Duration) -> serde_json::Value {
+    json!({
+        "code": response.status.as_u16(),
+        "status": response.status.canonical_reason().unwrap_or(""),
+        "responseTime": elapsed.as_secs_f64() * 1000.,
+        "headers": response
+            .headers
+            .iter()
+            .map(|(key, value)| (key.as_str(), String::from_utf8_lossy(value.as_bytes())))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn active_scripts(collection: String, request: String) -> Vec<(bool, String)> {
+    [(true, collection), (false, request)]
+        .into_iter()
+        .filter(|(_, source)| !source.trim().is_empty())
+        .collect()
 }
 
 /// `event` names the phase as `pm.info.eventName` does.

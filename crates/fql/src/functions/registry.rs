@@ -19,8 +19,65 @@ pub struct Builtin {
     /// The first argument defaults to the context, as `-` marks in
     /// JSONata's signatures, so `name.$uppercase()` works.
     pub(crate) context: bool,
+    /// Parameter type signatures (with `?` on optional ones) for context
+    /// functions that take additional arguments.
+    pub(crate) params: &'static [&'static str],
     pub(crate) implementation: for<'a, 'e> fn(&Args<'a, 'e>) -> Result<Value<'a>>,
 }
+
+/// Count required parameters (those without a trailing `?`).
+pub(super) const fn required_count(params: &[&str]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < params.len() {
+        let bytes = params[index].as_bytes();
+        if !bytes.is_empty() && bytes[bytes.len() - 1] != b'?' {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+macro_rules! builtins {
+    ($($name:literal $args:literal [$($spec:tt)*] => $f:expr, $desc:literal;)*) => {
+        pub(super) static FUNCTIONS: &[$crate::functions::registry::Builtin] = &[
+            $($crate::functions::registry::builtins!(@one $name, $args, $desc, $f; $($spec)*),)*
+        ];
+    };
+    (@make $name:literal, $args:literal, $desc:literal, $min:expr, $max:expr, $ctx:expr, $params:expr, $f:expr) => {
+        $crate::functions::registry::Builtin {
+            name: $name,
+            signature: concat!("$", $name, $args),
+            description: $desc,
+            min: $min,
+            max: $max,
+            context: $ctx,
+            params: $params,
+            implementation: $f,
+        }
+    };
+    (@one $name:literal, $args:literal, $desc:literal, $f:expr; ctx) => {
+        $crate::functions::registry::builtins!(@make $name, $args, $desc, 1, 1, true, &[], $f)
+    };
+    (@one $name:literal, $args:literal, $desc:literal, $f:expr; ctx $($p:literal),+) => {
+        $crate::functions::registry::builtins!(
+            @make $name, $args, $desc,
+            $crate::functions::registry::required_count(&[$($p),+]),
+            [$($p),+].len(),
+            true,
+            &[$($p),+],
+            $f
+        )
+    };
+    (@one $name:literal, $args:literal, $desc:literal, $f:expr; $n:literal) => {
+        $crate::functions::registry::builtins!(@make $name, $args, $desc, $n, $n, false, &[], $f)
+    };
+    (@one $name:literal, $args:literal, $desc:literal, $f:expr; $min:literal..=$max:expr) => {
+        $crate::functions::registry::builtins!(@make $name, $args, $desc, $min, $max, false, &[], $f)
+    };
+}
+pub(super) use builtins;
 
 /// The arguments of a call to a built-in function.
 pub(crate) struct Args<'a, 'e> {
@@ -56,33 +113,30 @@ impl<'a> Args<'a, '_> {
         Error::at(code, self.position, message)
     }
 
-    pub fn string(&self, index: usize) -> Result<Option<&str>> {
+    fn expect<'s, T>(
+        &'s self,
+        index: usize,
+        extract: impl FnOnce(&'s Value<'a>) -> Option<T>,
+    ) -> Result<Option<T>> {
         match self.values.get(index) {
             None | Some(Value::Undefined) => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text.as_str())),
-            // A sequence of one string is that string.
-            Some(Value::Array(array)) if array.len() == 1 => match array.get(0) {
-                Some(Value::String(_)) => Err(self.mismatch(index)),
-                _ => Err(self.mismatch(index)),
-            },
-            Some(_) => Err(self.mismatch(index)),
+            Some(value) => extract(value).map(Some).ok_or_else(|| self.mismatch(index)),
         }
+    }
+
+    pub fn string(&self, index: usize) -> Result<Option<&str>> {
+        self.expect(index, Value::as_str)
     }
 
     pub fn number(&self, index: usize) -> Result<Option<f64>> {
-        match self.values.get(index) {
-            None | Some(Value::Undefined) => Ok(None),
-            Some(Value::Number(number)) => Ok(Some(*number)),
-            Some(_) => Err(self.mismatch(index)),
-        }
+        self.expect(index, Value::as_number)
     }
 
     pub fn boolean(&self, index: usize) -> Result<Option<bool>> {
-        match self.values.get(index) {
-            None | Some(Value::Undefined) => Ok(None),
-            Some(Value::Bool(value)) => Ok(Some(*value)),
-            Some(_) => Err(self.mismatch(index)),
-        }
+        self.expect(index, |value| match value {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        })
     }
 
     /// An array argument; a single value counts as an array of it.
@@ -116,23 +170,18 @@ impl<'a> Args<'a, '_> {
     }
 
     pub fn object(&self, index: usize) -> Result<Option<Object<'a>>> {
-        match self.values.get(index) {
-            None | Some(Value::Undefined) => Ok(None),
-            Some(Value::Object(object)) => Ok(Some(object.clone())),
-            Some(Value::Tuple(tuple)) => match &tuple.context {
-                Value::Object(object) => Ok(Some(object.clone())),
-                _ => Err(self.mismatch(index)),
+        self.expect(index, |value| match value {
+            Value::Object(object) => Some(object.clone()),
+            Value::Tuple(tuple) => match &tuple.context {
+                Value::Object(object) => Some(object.clone()),
+                _ => None,
             },
-            Some(_) => Err(self.mismatch(index)),
-        }
+            _ => None,
+        })
     }
 
     pub fn function(&self, index: usize) -> Result<Option<Value<'a>>> {
-        match self.values.get(index) {
-            None | Some(Value::Undefined) => Ok(None),
-            Some(value) if value.is_function() => Ok(Some(value.clone())),
-            Some(_) => Err(self.mismatch(index)),
-        }
+        self.expect(index, |value| value.is_function().then(|| value.clone()))
     }
 
     pub fn apply(&self, function: &Value<'a>, arguments: Vec<Value<'a>>) -> Result<Value<'a>> {
@@ -189,17 +238,12 @@ pub(crate) fn call<'a>(
     // The context fills a missing first argument: one too few are given,
     // or they only fit the parameters after the first.
     let missing_first = values.len() < builtin.min
-        || values.len() < builtin.max
-            && parameters(builtin.name).is_some_and(|parameters| {
-                let symbols: Vec<char> = values.iter().map(symbol).collect();
-                !fits(parameters, &symbols) && fits(&parameters[1..], &symbols)
-            });
-    if builtin.context && missing_first {
-        let context = match input {
-            Value::Array(array) if array.outer_wrapper => array.get(0).unwrap_or(Value::Undefined),
-            input => input.clone(),
+        || values.len() < builtin.max && !builtin.params.is_empty() && {
+            let symbols: Vec<char> = values.iter().map(symbol).collect();
+            !fits(builtin.params, &symbols) && fits(&builtin.params[1..], &symbols)
         };
-        values.insert(0, context);
+    if builtin.context && missing_first {
+        values.insert(0, input.unwrap_outer());
     }
 
     if values.len() > builtin.max {
@@ -221,31 +265,7 @@ pub(crate) fn call<'a>(
         position,
         name: builtin.name,
     })
-}
-
-/// The parameters of the functions whose first argument the context can
-/// fill while they take others, from JSONata's signatures: the types each
-/// accepts, with `?` after optional ones.
-fn parameters(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "string" | "json" => &["x", "b?"],
-        "substring" => &["s", "n", "n?"],
-        "substringBefore" | "substringAfter" | "parseInteger" => &["s", "s"],
-        "pad" => &["s", "n", "s?"],
-        "contains" => &["s", "sf"],
-        "split" | "match" => &["s", "sf", "n?"],
-        "replace" => &["s", "sf", "sf", "n?"],
-        "round" | "formatBase" => &["n", "n?"],
-        "power" => &["n", "n"],
-        "formatNumber" => &["n", "s", "o?"],
-        "formatInteger" => &["n", "s"],
-        "lookup" => &["x", "s"],
-        "sift" => &["o", "f?"],
-        "each" => &["o", "f"],
-        "fromMillis" => &["n", "s?", "s?"],
-        "toMillis" => &["s", "s?"],
-        _ => return None,
-    })
+    .map_err(|error| error.or_at(position))
 }
 
 /// Whether arguments of these types fit the parameters. Undefined fits any.

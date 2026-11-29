@@ -51,7 +51,7 @@ impl From<io::Error> for GitError {
 /// stopped, as when a hook hangs.
 pub(crate) fn run(
     directory: &Path,
-    args: &[&OsStr],
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     input: Option<&[u8]>,
     timeout: Duration,
     ask: bool,
@@ -285,10 +285,10 @@ pub(crate) fn summary(message: &str) -> String {
         });
 
     let mut characters = line.chars();
-    let mut summary: String = match characters.next() {
-        Some(first) => first.to_uppercase().chain(characters).collect(),
-        None => return "Git failed without saying why.".to_owned(),
+    let Some(first) = characters.next() else {
+        return "Git failed without saying why.".to_owned();
     };
+    let mut summary: String = first.to_uppercase().chain(characters).collect();
     if summary.chars().count() > SUMMARY_LENGTH {
         summary = summary.chars().take(SUMMARY_LENGTH - 1).collect();
         summary.push('…');

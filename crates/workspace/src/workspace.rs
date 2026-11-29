@@ -1,6 +1,7 @@
 use std::{
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -46,29 +47,65 @@ use updater::Updater;
 /// within the delay are saved together.
 const CHECKPOINT_DELAY: Duration = Duration::from_secs(2);
 
+/// Run `f` after the next frame is drawn. Next-frame callbacks run before the
+/// frame is drawn, so work that needs newly shown views to be laid out runs
+/// one frame later.
+pub(crate) fn after_next_render<T: 'static>(
+    window: &mut Window,
+    cx: &Context<T>,
+    f: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+) {
+    cx.on_next_frame(window, move |_, window, cx| {
+        cx.on_next_frame(window, f);
+    });
+}
+
+fn set_flag(flag: &Entity<bool>, value: bool, cx: &mut App) {
+    flag.update(cx, |current, cx| {
+        *current = value;
+        cx.notify();
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SidebarSection {
+enum SidebarSection {
     Collections,
     Environments,
     Flows,
     History,
 }
 
-pub(crate) struct Workspace {
+impl SidebarSection {
+    const ALL: [Self; 4] = [
+        Self::Collections,
+        Self::Environments,
+        Self::Flows,
+        Self::History,
+    ];
+
+    const fn meta(self) -> (&'static str, &'static str, f32) {
+        match self {
+            Self::Collections => ("collections-section", "Collections", 2.),
+            Self::Environments => ("environments-section", "Environments", 1.),
+            Self::Flows => ("flows-section", "Flows", 1.),
+            Self::History => ("history-section", "History", 1.),
+        }
+    }
+}
+
+struct SectionState {
+    open: bool,
+    header: FocusHandle,
+}
+
+struct Workspace {
     top_panel: Entity<TopPanel>,
-    pub(crate) sidebar: Entity<CollectionPanel>,
-    pub(crate) environment_panel: Entity<EnvironmentPanel>,
+    sidebar: Entity<CollectionPanel>,
+    environment_panel: Entity<EnvironmentPanel>,
     flow_panel: Entity<FlowPanel>,
     history: Entity<HistoryPanel>,
-    collections_open: bool,
-    environments_open: bool,
-    flows_open: bool,
-    history_open: bool,
-    pub(crate) collections_header: FocusHandle,
-    environments_header: FocusHandle,
-    flows_header: FocusHandle,
-    history_header: FocusHandle,
-    pub(crate) main_view: Entity<MainView>,
+    sections: [SectionState; 4],
+    main_view: Entity<MainView>,
     bottom_panel: Entity<BottomPanel>,
     git: Entity<GitState>,
     git_panel: Entity<GitPanel>,
@@ -76,19 +113,19 @@ pub(crate) struct Workspace {
     agent_panel: Entity<AgentPanel>,
     agent_panel_visible: Entity<bool>,
 
-    pub(crate) main_split: Entity<ResizableState>,
+    main_split: Entity<ResizableState>,
     /// Whether a divider of the main split has been dragged. Until then, a
     /// panel that has not been drawn holds a placeholder size.
     split_resized: bool,
-    pub(crate) sidebar_visible: Entity<bool>,
+    sidebar_visible: Entity<bool>,
 
     /// Built when first opened.
-    pub(crate) settings: Option<Entity<Settings>>,
-    pub(crate) settings_visible: bool,
+    settings: Option<Entity<Settings>>,
+    settings_visible: bool,
     previous_focus: Option<FocusHandle>,
     updater: Entity<Updater>,
 
-    pub(crate) command_palette: Option<WeakEntity<list::ListState<CommandPalette>>>,
+    command_palette: Option<WeakEntity<list::ListState<CommandPalette>>>,
 
     /// Where the window, sidebar and tabs are saved, shortly after tabs
     /// change and when the window closes.
@@ -100,21 +137,14 @@ pub(crate) struct Workspace {
     /// Whether the session is about to be saved after a change to the tabs.
     checkpoint_scheduled: bool,
 
-    _sidebar_subscription: Subscription,
-    _environment_panel_subscription: Subscription,
-    _flow_panel_subscription: Subscription,
-    _history_subscription: Subscription,
-    _tabs_subscriptions: [Subscription; 2],
-    _git_subscriptions: [Subscription; 3],
-    _agent_panel_subscription: Subscription,
-    _main_split_subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
     _settings_subscription: Option<Subscription>,
 }
 
 impl Workspace {
     // Each store is loaded once at startup and handed over here.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    fn new(
         collections: CollectionRegistry,
         environments: GlobalEnvironments,
         flows: FlowLibrary,
@@ -134,7 +164,6 @@ impl Workspace {
         } = session;
         let sidebar_visible = cx.new(|_| sidebar_state.visible);
         let collections = cx.new(|_| Collections::new(collections));
-
         let git = cx.new(|cx| GitState::new(collections.clone(), cx));
         let git_panel = cx.new(|cx| GitPanel::new(git.clone(), sidebar_state.git, window, cx));
         let agent_panel_visible = cx.new(|_| agent_panel_open);
@@ -152,74 +181,12 @@ impl Workspace {
         let sidebar = cx.new(|cx| {
             CollectionPanel::new(collections.clone(), sidebar_state.collapsed, window, cx)
         });
-        let sidebar_subscription =
-            cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
-                CollectionPanelEvent::Open(path) => {
-                    this.main_view.update(cx, |view, cx| {
-                        view.open_saved(path, window, cx);
-                        view.prepare_active_tab(window, cx);
-                    });
-                }
-                CollectionPanelEvent::Run(path) => {
-                    this.main_view.update(cx, |view, cx| {
-                        view.open_runner(path, cx);
-                        view.prepare_active_tab(window, cx);
-                    });
-                }
-                CollectionPanelEvent::OpenUnsavedRequest(request) => {
-                    this.update_tabs(window, cx, |view, cx| {
-                        view.open_unsaved_request(request.clone(), cx)
-                    });
-                }
-                CollectionPanelEvent::EnvironmentsImported => {
-                    // Show the imported environments in the sidebar.
-                    this.environments_open = true;
-                    let environments = this.main_view.read(cx).environments.clone();
-                    environments.update(cx, |environments, cx| environments.refresh(cx));
-                    cx.notify();
-                }
-            });
-
         let active_environment = cx
             .try_global::<preferences::Preferences>()
             .and_then(|preferences| preferences.active_environment.clone());
         let environments = cx.new(|_| Environments::new(environments, active_environment));
         let environment_panel = cx.new(|cx| EnvironmentPanel::new(environments.clone(), cx));
-        let environment_panel_subscription = cx.subscribe_in(
-            &environment_panel,
-            window,
-            |this, _, event: &EnvironmentPanelEvent, window, cx| {
-                this.main_view.update(cx, |view, cx| match event {
-                    EnvironmentPanelEvent::Open(name) => {
-                        view.open_environment(name.clone(), window, cx);
-                    }
-                    EnvironmentPanelEvent::Rename(name) => {
-                        view.rename_environment(name.clone(), window, cx)
-                    }
-                });
-            },
-        );
-
         let flow_panel = cx.new(|cx| FlowPanel::new(flows, cx));
-        let flow_panel_subscription = cx.subscribe_in(
-            &flow_panel,
-            window,
-            |this, _, event: &FlowPanelEvent, window, cx| match event {
-                FlowPanelEvent::Open(saved) => this.open_flow(saved, window, cx),
-                FlowPanelEvent::Renamed { path, name } => {
-                    this.main_view
-                        .update(cx, |view, cx| view.rename_flow(path, name.clone(), cx));
-                }
-                FlowPanelEvent::Deleted { path } => {
-                    this.main_view
-                        .update(cx, |view, cx| view.close_flow(path, cx));
-                }
-                FlowPanelEvent::Refreshed => {
-                    this.main_view
-                        .update(cx, |view, cx| view.follow_flows(window, cx));
-                }
-            },
-        );
 
         // The session file is in the app's data directory.
         let data_directory = session_path
@@ -236,32 +203,8 @@ impl Workspace {
                 cx,
             )
         });
-        let agent_panel_subscription = cx.subscribe_in(
-            &agent_panel,
-            window,
-            |this, _, event: &AgentPanelEvent, window, cx| match event {
-                AgentPanelEvent::FilesChanged => this.reload_saved(cx),
-                AgentPanelEvent::ShowCite(origin) => this
-                    .main_view
-                    .update(cx, |view, cx| view.show_cite(origin, window, cx)),
-                AgentPanelEvent::OpenMention(mention) => this.open_mention(mention, window, cx),
-            },
-        );
 
         let history = cx.new(|cx| HistoryPanel::new(history, window, cx));
-        let history_subscription = cx.subscribe_in(
-            &history,
-            window,
-            |this, _, event: &HistoryPanelEvent, window, cx| match event {
-                HistoryPanelEvent::Open { entry, record } => {
-                    this.main_view.update(cx, |view, cx| {
-                        view.open_history(entry, record.clone(), window, cx);
-                        view.prepare_active_tab(window, cx);
-                    });
-                }
-            },
-        );
-
         let main_view = cx.new(|cx| {
             MainView::new(
                 environments,
@@ -274,13 +217,94 @@ impl Workspace {
                 cx,
             )
         });
+        let main_split = cx.new(|_| ResizableState::default());
 
-        // The tab strip redraws as tabs open, close and are selected; edits
-        // inside a tab are reported apart, so they do not redraw it.
-        let tabs_subscriptions = [
+        let subscriptions = vec![
+            cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
+                CollectionPanelEvent::Open(path) => {
+                    this.open_in_tabs(window, cx, |view, w, cx| view.open_saved(path, w, cx));
+                }
+                CollectionPanelEvent::Run(path) => {
+                    this.open_in_tabs(window, cx, |view, _, cx| {
+                        view.open_runner(path, cx);
+                    });
+                }
+                CollectionPanelEvent::OpenUnsavedRequest(request) => {
+                    this.update_tabs(window, cx, |view, cx| {
+                        view.open_unsaved_request(request.clone(), cx)
+                    });
+                }
+                CollectionPanelEvent::EnvironmentsImported => {
+                    // Show the imported environments in the sidebar.
+                    this.sections[SidebarSection::Environments as usize].open = true;
+                    let environments = this.main_view.read(cx).environments.clone();
+                    environments.update(cx, |environments, cx| environments.refresh(cx));
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(
+                &environment_panel,
+                window,
+                |this, _, event: &EnvironmentPanelEvent, window, cx| {
+                    this.main_view.update(cx, |view, cx| match event {
+                        EnvironmentPanelEvent::Open(name) => {
+                            view.open_environment(name.clone(), window, cx);
+                        }
+                        EnvironmentPanelEvent::Rename(name) => {
+                            view.rename_environment(name.clone(), window, cx)
+                        }
+                    });
+                },
+            ),
+            cx.subscribe_in(
+                &flow_panel,
+                window,
+                |this, _, event: &FlowPanelEvent, window, cx| match event {
+                    FlowPanelEvent::Open(saved) => this.open_flow(saved, window, cx),
+                    FlowPanelEvent::Renamed { path, name } => {
+                        this.main_view
+                            .update(cx, |view, cx| view.rename_flow(path, name.clone(), cx));
+                    }
+                    FlowPanelEvent::Deleted { path } => {
+                        this.main_view
+                            .update(cx, |view, cx| view.close_flow(path, cx));
+                    }
+                    FlowPanelEvent::Refreshed => {
+                        this.main_view
+                            .update(cx, |view, cx| view.follow_flows(window, cx));
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &agent_panel,
+                window,
+                |this, _, event: &AgentPanelEvent, window, cx| match event {
+                    AgentPanelEvent::FilesChanged => {
+                        this.collections
+                            .update(cx, |collections, cx| collections.reload(cx));
+                        this.flow_panel.update(cx, |flows, cx| flows.refresh(cx));
+                    }
+                    AgentPanelEvent::ShowCite(origin) => this
+                        .main_view
+                        .update(cx, |view, cx| view.show_cite(origin, window, cx)),
+                    AgentPanelEvent::OpenMention(mention) => this.open_mention(mention, window, cx),
+                },
+            ),
+            cx.subscribe_in(
+                &history,
+                window,
+                |this, _, event: &HistoryPanelEvent, window, cx| match event {
+                    HistoryPanelEvent::Open { entry, record } => {
+                        this.open_in_tabs(window, cx, |view, w, cx| {
+                            view.open_history(entry, record.clone(), w, cx)
+                        });
+                    }
+                },
+            ),
+            // The tab strip redraws as tabs open, close and are selected; edits
+            // inside a tab are reported apart, so they do not redraw it.
             cx.observe_in(&main_view, window, |this, _, window, cx| {
                 this.checkpoint_session(window, cx);
-
                 // The next thread works where the active tab's collection is.
                 let directory = this.agent_directory(cx);
                 this.agent_panel
@@ -289,12 +313,14 @@ impl Workspace {
             cx.subscribe_in(&main_view, window, |this, _, _: &TabEdited, window, cx| {
                 this.checkpoint_session(window, cx)
             }),
-        ];
-
-        let git_subscriptions = [
             cx.subscribe_in(&git, window, |_, _, event: &GitEvent, window, cx| {
                 let GitEvent::Finished { action, errors } = event;
-                window.push_notification(git_notification(*action, errors), cx);
+                let notification = if errors.is_empty() {
+                    Notification::success(action.success_message())
+                } else {
+                    Notification::error(errors.join("\n")).title(action.error_title())
+                };
+                window.push_notification(notification, cx);
             }),
             // The sidebar counts each collection's changes.
             cx.observe(&git, |this, git, cx| {
@@ -307,13 +333,10 @@ impl Workspace {
                     this.git.update(cx, |git, cx| git.refresh_on_return(cx));
                 }
             }),
-        ];
-
-        let main_split = cx.new(|_| ResizableState::default());
-        let main_split_subscription =
             cx.subscribe(&main_split, |this, _, _: &ResizablePanelEvent, _| {
                 this.split_resized = true;
-            });
+            }),
+        ];
 
         // Start in the collections tree, or in the tabs while it is hidden,
         // folded or in place of the Git panel.
@@ -324,20 +347,24 @@ impl Workspace {
             main_view.update(cx, |view, cx| view.focus(window, cx));
         }
 
+        let sections = [
+            sidebar_state.collections,
+            sidebar_state.environments,
+            sidebar_state.flows,
+            sidebar_state.history,
+        ]
+        .map(|open| SectionState {
+            open,
+            header: cx.focus_handle(),
+        });
+
         let mut workspace = Self {
             top_panel: cx.new(|_| TopPanel),
             sidebar,
             environment_panel,
             flow_panel,
             history,
-            collections_open: sidebar_state.collections,
-            environments_open: sidebar_state.environments,
-            flows_open: sidebar_state.flows,
-            history_open: sidebar_state.history,
-            collections_header: cx.focus_handle(),
-            environments_header: cx.focus_handle(),
-            flows_header: cx.focus_handle(),
-            history_header: cx.focus_handle(),
+            sections,
             main_view,
             bottom_panel,
             git,
@@ -357,14 +384,7 @@ impl Workspace {
             session_writer: Arc::default(),
             sessions_captured: 0,
             checkpoint_scheduled: false,
-            _sidebar_subscription: sidebar_subscription,
-            _environment_panel_subscription: environment_panel_subscription,
-            _flow_panel_subscription: flow_panel_subscription,
-            _history_subscription: history_subscription,
-            _tabs_subscriptions: tabs_subscriptions,
-            _git_subscriptions: git_subscriptions,
-            _agent_panel_subscription: agent_panel_subscription,
-            _main_split_subscription: main_split_subscription,
+            _subscriptions: subscriptions,
             _settings_subscription: None,
         };
 
@@ -375,10 +395,21 @@ impl Workspace {
         workspace
     }
 
+    fn section_contains_focus(&self, section: SidebarSection, window: &Window, cx: &App) -> bool {
+        match section {
+            SidebarSection::Collections => self.sidebar.read(cx).contains_focus(window, cx),
+            SidebarSection::Environments => self
+                .environment_panel
+                .focus_handle(cx)
+                .contains_focused(window, cx),
+            SidebarSection::Flows => self.flow_panel.read(cx).contains_focus(window, cx),
+            SidebarSection::History => self.history.read(cx).contains_focus(window, cx),
+        }
+    }
+
     /// Save the window, sidebar and tabs for the next launch.
     fn save_session(&mut self, window: &Window, cx: &App) {
         let (number, session) = self.capture_session(window, cx);
-
         self.session_writer.save(number, &session);
     }
 
@@ -420,10 +451,10 @@ impl Workspace {
             window: SavedWindow::capture(window, cx),
             sidebar: SavedSidebar {
                 visible: *self.sidebar_visible.read(cx),
-                collections: self.collections_open,
-                environments: self.environments_open,
-                flows: self.flows_open,
-                history: self.history_open,
+                collections: self.sections[SidebarSection::Collections as usize].open,
+                environments: self.sections[SidebarSection::Environments as usize].open,
+                flows: self.sections[SidebarSection::Flows as usize].open,
+                history: self.sections[SidebarSection::History as usize].open,
                 git: self.git_panel.read(cx).open,
                 // JSON holds only UTF-8 paths. Folders with other names
                 // expand again, rather than failing the whole save.
@@ -443,11 +474,7 @@ impl Workspace {
         (self.sessions_captured, session)
     }
 
-    pub(crate) fn open_settings(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<Settings> {
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Settings> {
         if !self.settings_visible {
             self.previous_focus = window.focused(cx);
             self.settings_visible = true;
@@ -471,29 +498,36 @@ impl Workspace {
         };
 
         settings.update(cx, |settings, cx| settings.focus(window, cx));
-
         cx.notify();
 
         settings
     }
 
-    pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_settings_page(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx)
+            .update(cx, |settings, cx| settings.select_page(page, window, cx));
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.settings_visible {
             return;
         }
 
         self.settings_visible = false;
-
         if let Some(focus) = self.previous_focus.take() {
             window.focus(&focus, cx);
         } else {
             window.blur(cx);
         }
-
         cx.notify();
     }
 
-    pub(crate) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .command_palette
             .as_ref()
@@ -510,15 +544,8 @@ impl Workspace {
 
         if self.settings_visible {
             self.close_settings(window, cx);
-
-            // Commands are read from the rendered workspace. Next-frame
-            // callbacks run before that frame is drawn, so open the palette
-            // one frame later, once the workspace is drawn again.
-            cx.on_next_frame(window, |_, window, cx| {
-                cx.on_next_frame(window, |this, window, cx| {
-                    this.open_command_palette(window, cx)
-                });
-            });
+            // Commands are read from the rendered workspace, so open once it is drawn again.
+            after_next_render(window, cx, Self::open_command_palette);
             return;
         }
 
@@ -534,120 +561,71 @@ impl Workspace {
 
         let palette =
             CommandPalette::open(self.sidebar.clone(), self.main_view.clone(), window, cx);
-
         self.command_palette = Some(palette.downgrade());
     }
 
-    pub(crate) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = *self.sidebar_visible.read(cx);
         // A hidden sidebar is not drawn, so keys sent to it would miss the
         // workspace's shortcuts.
-        if *self.sidebar_visible.read(cx) && self.sidebar_contains_focus(window, cx) {
+        if visible && self.sidebar_contains_focus(window, cx) {
             self.main_view.update(cx, |view, cx| view.focus(window, cx));
         }
 
-        self.sidebar_visible.update(cx, |visible, cx| {
-            *visible = !*visible;
-
-            cx.notify();
-        });
-
+        set_flag(&self.sidebar_visible, !visible, cx);
         cx.notify();
     }
 
     fn sidebar_contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.git_panel.read(cx).focus.contains_focused(window, cx)
-            || [
-                &self.collections_header,
-                &self.environments_header,
-                &self.flows_header,
-                &self.history_header,
-            ]
-            .iter()
-            .any(|header| header.is_focused(window))
-            || self.sidebar.read(cx).contains_focus(window, cx)
-            || self
-                .environment_panel
-                .focus_handle(cx)
-                .contains_focused(window, cx)
-            || self.flow_panel.read(cx).contains_focus(window, cx)
-            || self.history.read(cx).contains_focus(window, cx)
+            || SidebarSection::ALL.into_iter().any(|section| {
+                self.sections[section as usize].header.is_focused(window)
+                    || self.section_contains_focus(section, window, cx)
+            })
     }
 
-    pub(crate) fn toggle_sidebar_section(
+    fn toggle_sidebar_section(
         &mut self,
         section: SidebarSection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match section {
-            SidebarSection::Collections => self.collections_open = !self.collections_open,
-            SidebarSection::Environments => self.environments_open = !self.environments_open,
-            SidebarSection::Flows => self.flows_open = !self.flows_open,
-            SidebarSection::History => self.history_open = !self.history_open,
-        }
-
+        let state = &mut self.sections[section as usize];
+        state.open = !state.open;
         self.release_section_focus(section, window, cx);
-
         cx.notify();
     }
 
     /// Keys must not go to the rows of a folded section. Its header can open
     /// it again.
     fn release_section_focus(&self, section: SidebarSection, window: &mut Window, cx: &mut App) {
-        let (open, contains_focus, header) = match section {
-            SidebarSection::Collections => (
-                self.collections_open,
-                self.sidebar.read(cx).contains_focus(window, cx),
-                &self.collections_header,
-            ),
-            SidebarSection::Environments => (
-                self.environments_open,
-                self.environment_panel
-                    .focus_handle(cx)
-                    .contains_focused(window, cx),
-                &self.environments_header,
-            ),
-            SidebarSection::Flows => (
-                self.flows_open,
-                self.flow_panel.read(cx).contains_focus(window, cx),
-                &self.flows_header,
-            ),
-            SidebarSection::History => (
-                self.history_open,
-                self.history.read(cx).contains_focus(window, cx),
-                &self.history_header,
-            ),
-        };
-
-        if !open && contains_focus {
-            window.focus(header, cx);
+        let state = &self.sections[section as usize];
+        if !state.open && self.section_contains_focus(section, window, cx) {
+            window.focus(&state.header, cx);
         }
     }
 
-    /// Show the collections tree, even when a shortcut runs with the sidebar
-    /// hidden.
-    fn reveal_collections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_visible.update(cx, |visible, cx| {
-            *visible = true;
-            cx.notify();
-        });
-        self.leave_git_panel(window, cx);
-        self.collections_open = true;
-        cx.notify();
-    }
-
-    /// Show the sidebar's sections again in place of the Git panel, taking
-    /// focus out of it first, so that a dialog closing later does not give
-    /// focus back to a field no longer drawn.
-    fn leave_git_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show a sidebar section in place of the Git panel, optionally opening
+    /// the sidebar too when the user must see what appears in it.
+    fn reveal_section(
+        &mut self,
+        section: SidebarSection,
+        show_sidebar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if show_sidebar {
+            set_flag(&self.sidebar_visible, true, cx);
+        }
         if self.git_panel.read(cx).open {
             self.show_git_panel(false, window, cx);
         }
+        self.sections[section as usize].open = true;
+        cx.notify();
     }
 
-    pub(crate) fn toggle_git_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_git_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = *self.sidebar_visible.read(cx) && self.git_panel.read(cx).open;
-
         self.show_git_panel(!shown, window, cx);
     }
 
@@ -657,10 +635,7 @@ impl Workspace {
         let focused = self.sidebar_contains_focus(window, cx);
 
         if open {
-            self.sidebar_visible.update(cx, |visible, cx| {
-                *visible = true;
-                cx.notify();
-            });
+            set_flag(&self.sidebar_visible, true, cx);
         }
         self.git_panel
             .update(cx, |panel, cx| panel.set_open(open, cx));
@@ -669,7 +644,7 @@ impl Workspace {
             if open {
                 let focus = self.git_panel.read(cx).focus.clone();
                 window.focus(&focus, cx);
-            } else if self.collections_open {
+            } else if self.sections[SidebarSection::Collections as usize].open {
                 window.focus(&self.sidebar.focus_handle(cx), cx);
             } else {
                 self.main_view.update(cx, |view, cx| view.focus(window, cx));
@@ -679,7 +654,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn toggle_agent_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_agent_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if *self.agent_panel_visible.read(cx) {
             // A hidden panel is not drawn, so keys sent to it would miss the
             // workspace's shortcuts.
@@ -690,10 +665,7 @@ impl Workspace {
             {
                 self.main_view.update(cx, |view, cx| view.focus(window, cx));
             }
-            self.agent_panel_visible.update(cx, |visible, cx| {
-                *visible = false;
-                cx.notify();
-            });
+            set_flag(&self.agent_panel_visible, false, cx);
             cx.notify();
             return;
         }
@@ -704,22 +676,16 @@ impl Workspace {
     /// Show the agent panel with its message box focused.
     fn show_agent_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = *self.agent_panel_visible.read(cx);
-        self.agent_panel_visible.update(cx, |visible, cx| {
-            *visible = true;
-            cx.notify();
-        });
+        set_flag(&self.agent_panel_visible, true, cx);
         self.prepare_agent(cx);
 
         let panel = self.agent_panel.clone();
         if shown {
             panel.update(cx, |panel, cx| panel.focus_composer(window, cx));
         } else {
-            // The panel is drawn from the next frame. Next-frame callbacks
-            // run before that frame is drawn, so focus one frame later.
-            cx.on_next_frame(window, move |_, window, cx| {
-                cx.on_next_frame(window, move |_, window, cx| {
-                    panel.update(cx, |panel, cx| panel.focus_composer(window, cx));
-                });
+            // The panel is drawn from the next frame.
+            after_next_render(window, cx, move |_, window, cx| {
+                panel.update(cx, |panel, cx| panel.focus_composer(window, cx));
             });
         }
         cx.notify();
@@ -782,40 +748,26 @@ impl Workspace {
     fn open_mention(&mut self, mention: &Mention, window: &mut Window, cx: &mut Context<Self>) {
         match mention.kind {
             MentionKind::Flow => {
-                let saved = self.flow_panel.read(cx).get(&mention.path).cloned();
-                if let Some(saved) = saved {
+                if let Some(saved) = self.flow_panel.read(cx).get(&mention.path).cloned() {
                     self.open_flow(&saved, window, cx);
                 }
             }
             MentionKind::Request { .. } | MentionKind::Collection => {
-                self.main_view.update(cx, |view, cx| {
-                    view.open_saved(&mention.path, window, cx);
-                    view.prepare_active_tab(window, cx);
+                self.open_in_tabs(window, cx, |view, w, cx| {
+                    view.open_saved(&mention.path, w, cx)
                 });
             }
         }
     }
 
-    /// Read saved requests and flows again, which the agent may have
-    /// changed. Tabs without unsaved changes follow.
-    fn reload_saved(&mut self, cx: &mut Context<Self>) {
-        self.collections
-            .update(cx, |collections, cx| collections.reload(cx));
-        self.flow_panel.update(cx, |flows, cx| flows.refresh(cx));
-    }
-
     fn create_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The new collection is named in the tree, so it must be visible.
-        self.reveal_collections(window, cx);
-
+        self.reveal_section(SidebarSection::Collections, true, window, cx);
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.create_collection(window, cx));
     }
 
     fn import_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The imported collection is revealed in the tree, so it must be visible.
-        self.reveal_collections(window, cx);
-
+        self.reveal_section(SidebarSection::Collections, true, window, cx);
         let environments = self
             .main_view
             .read(cx)
@@ -829,9 +781,7 @@ impl Workspace {
     }
 
     fn open_collection_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The opened collection is revealed in the tree, so it must be visible.
-        self.reveal_collections(window, cx);
-
+        self.reveal_section(SidebarSection::Collections, true, window, cx);
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.open_folder(window, cx));
     }
@@ -849,23 +799,14 @@ impl Workspace {
     }
 
     fn create_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.leave_git_panel(window, cx);
-        self.environments_open = true;
-        cx.notify();
-
+        self.reveal_section(SidebarSection::Environments, false, window, cx);
         self.main_view
             .update(cx, |view, cx| view.create_environment(window, cx));
     }
 
     /// Create a flow, open it, and name it in the sidebar.
     fn create_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_visible.update(cx, |visible, cx| {
-            *visible = true;
-            cx.notify();
-        });
-        self.leave_git_panel(window, cx);
-        self.flows_open = true;
-        cx.notify();
+        self.reveal_section(SidebarSection::Flows, true, window, cx);
 
         let Some(path) = self.flow_panel.update(cx, |flows, cx| flows.create(cx)) else {
             return;
@@ -880,34 +821,28 @@ impl Workspace {
     }
 
     fn open_flow(&mut self, saved: &SavedFlow, window: &mut Window, cx: &mut Context<Self>) {
-        self.main_view.update(cx, |view, cx| {
-            view.open_flow(saved.clone(), window, cx);
-            view.prepare_active_tab(window, cx);
+        self.open_in_tabs(window, cx, |view, w, cx| {
+            view.open_flow(saved.clone(), w, cx);
         });
     }
 
     fn clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The confirmation shows in the section, so it must be visible.
-        self.leave_git_panel(window, cx);
-        self.history_open = true;
-        cx.notify();
-
+        self.reveal_section(SidebarSection::History, false, window, cx);
         self.history
             .update(cx, |history, cx| history.request_clear(window, cx));
     }
 
     /// How far a section is open, from 0 when folded to 1 when open.
     fn section_progress(&self, section: SidebarSection, window: &mut Window, cx: &mut App) -> f32 {
-        let (id, open) = match section {
-            SidebarSection::Collections => ("collections-section", self.collections_open),
-            SidebarSection::Environments => ("environments-section", self.environments_open),
-            SidebarSection::Flows => ("flows-section", self.flows_open),
-            SidebarSection::History => ("history-section", self.history_open),
-        };
-
+        let (id, _, _) = section.meta();
         motion::transition(
             (id, "fold"),
-            if open { 1.0 } else { 0.0 },
+            if self.sections[section as usize].open {
+                1.0
+            } else {
+                0.0
+            },
             Transition::new(Duration::from_millis(200)).ease(ease_in_out_cubic),
             window,
             cx,
@@ -939,36 +874,50 @@ impl Workspace {
         count: usize,
         buttons: Vec<Button>,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let (id, label, open, focus) = match section {
-            SidebarSection::Collections => (
-                "collections-section",
-                "Collections",
-                self.collections_open,
-                &self.collections_header,
-            ),
-            SidebarSection::Environments => (
-                "environments-section",
-                "Environments",
-                self.environments_open,
-                &self.environments_header,
-            ),
-            SidebarSection::Flows => (
-                "flows-section",
-                "Flows",
-                self.flows_open,
-                &self.flows_header,
-            ),
-            SidebarSection::History => (
-                "history-section",
-                "History",
-                self.history_open,
-                &self.history_header,
-            ),
-        };
-        let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
+        let (id, label, _) = section.meta();
+        let state = &self.sections[section as usize];
+        let focus_visible = state.header.is_focused(window) && window.last_input_was_keyboard();
+
+        let toggle = gpui_kit::base::Button::new(id)
+            .debug_selector(move || id.into())
+            .track_focus(&state.header)
+            .accessibility_label(label)
+            .aria_expanded(state.open)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .justify_start()
+            .pl_2()
+            .gap_2()
+            .rounded(theme.radius_tokens().md)
+            .cursor_default()
+            .when(focus_visible, |this| this.focus_ring_style(window, cx))
+            // Clicking keeps focus where it is, like other buttons.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_sidebar_section(section, window, cx)
+            }))
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size_3p5()
+                    .flex_none()
+                    .rotate(percentage(progress / 4.)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(label.to_uppercase()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(count.to_string()),
+            );
 
         div().flex_none().h_8().w_full().px_2().child(
             h_flex()
@@ -976,45 +925,7 @@ impl Workspace {
                 .rounded(theme.radius_tokens().md)
                 .pr_1()
                 .hover(|style| style.bg(theme.sidebar_accent.opacity(0.55)))
-                .child(
-                    gpui_kit::base::Button::new(id)
-                        .debug_selector(move || id.into())
-                        .track_focus(focus)
-                        .accessibility_label(label)
-                        .aria_expanded(open)
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .justify_start()
-                        .pl_2()
-                        .gap_2()
-                        .rounded(theme.radius_tokens().md)
-                        .cursor_default()
-                        .when(focus_visible, |this| this.focus_ring_style(window, cx))
-                        // Clicking keeps focus where it is, like other buttons.
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.toggle_sidebar_section(section, window, cx)
-                        }))
-                        .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size_3p5()
-                                .flex_none()
-                                .rotate(percentage(progress / 4.)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(label.to_uppercase()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(count.to_string()),
-                        ),
-                )
+                .child(toggle)
                 .children(buttons.into_iter().map(|button| button.ghost().xsmall())),
         )
     }
@@ -1030,141 +941,136 @@ impl Workspace {
             return frame.child(self.git_panel.clone()).into_any_element();
         }
 
-        let collection_count = self.sidebar.read(cx).collection_count();
-        let environment_count = self.main_view.read(cx).environments.read(cx).names().len();
-        let flow_count = self.flow_panel.read(cx).count();
-        let history_count = self.history.read(cx).count();
-        let collections_progress = self.section_progress(SidebarSection::Collections, window, cx);
-        let environments_progress = self.section_progress(SidebarSection::Environments, window, cx);
-        let flows_progress = self.section_progress(SidebarSection::Flows, window, cx);
-        let history_progress = self.section_progress(SidebarSection::History, window, cx);
-
-        // A folding section's rows stay on screen, where a click can still
-        // focus them.
-        self.release_section_focus(SidebarSection::Collections, window, cx);
-        self.release_section_focus(SidebarSection::Environments, window, cx);
-        self.release_section_focus(SidebarSection::Flows, window, cx);
-        self.release_section_focus(SidebarSection::History, window, cx);
-
-        let new_collection = Button::new("new-collection")
-            .debug_selector(|| "new-collection".into())
-            .icon(IconName::Plus)
-            .tooltip_with_action("New Collection", &NewCollection, Some("Workspace"))
-            .on_click(cx.listener(|this, _, window, cx| this.create_collection(window, cx)));
-        let open_collection_folder = Button::new("open-collection-folder")
-            .debug_selector(|| "open-collection-folder".into())
-            .icon(IconName::FolderOpen)
-            .tooltip_with_action(
-                "Open Folder as Collection",
-                &OpenCollectionFolder,
-                Some("Workspace"),
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.open_collection_folder(window, cx)));
-        let import_collection = Button::new("import-collection")
-            .debug_selector(|| "import-collection".into())
-            .icon(Icon::default().path("icons/import.svg"))
-            .tooltip_with_action("Import Collection", &ImportCollection, Some("Workspace"))
-            .on_click(cx.listener(|this, _, window, cx| this.import_collection(window, cx)));
-        let new_environment = Button::new("new-environment")
-            .debug_selector(|| "new-environment".into())
-            .icon(IconName::Plus)
-            .tooltip("New Environment")
-            .on_click(cx.listener(|this, _, window, cx| this.create_environment(window, cx)));
-        let new_flow = Button::new("new-flow")
-            .debug_selector(|| "new-flow".into())
-            .icon(IconName::Plus)
-            .tooltip_with_action("New Flow", &NewFlow, Some("Workspace"))
-            .on_click(cx.listener(|this, _, window, cx| this.create_flow(window, cx)));
-        let clear_history = Button::new("clear-history")
-            .debug_selector(|| "clear-history".into())
-            .icon(Icon::default().path("icons/trash.svg"))
-            .tooltip("Clear History")
-            .disabled(history_count == 0)
-            .on_click(cx.listener(|this, _, window, cx| this.clear_history(window, cx)));
-
         let border = cx.theme().sidebar_border;
-        let divider = move || div().flex_none().mx_2().h(px(1.)).bg(border);
+        let mut panel = frame.pt_1();
 
-        // Open sections share the height, like the sections of an editor sidebar,
-        // and collections, the main one, get twice the share of the others.
-        // A folding section gives its share away and clips its rows. An open
-        // one does not clip, so focus rings at its edges stay whole.
-        let section_body = |progress: f32, share: f32, view: AnyView| {
-            div()
-                .w_full()
-                .flex_basis(relative(0.))
-                .flex_grow(progress * share)
-                .min_h_0()
-                .when(progress < 1.0, |this| this.overflow_hidden())
-                .child(view.cached(StyleRefinement::default().size_full()))
-        };
+        for (index, section) in SidebarSection::ALL.into_iter().enumerate() {
+            let progress = self.section_progress(section, window, cx);
+            // A folding section's rows stay on screen, where a click can still
+            // focus them.
+            self.release_section_focus(section, window, cx);
 
-        frame
-            .pt_1()
-            .child(self.section_header(
-                SidebarSection::Collections,
-                collections_progress,
-                collection_count,
-                vec![new_collection, open_collection_folder, import_collection],
-                window,
-                cx,
-            ))
-            .when(collections_progress > 0.0, |this| {
-                this.child(section_body(
-                    collections_progress,
-                    2.,
+            let btn =
+                |id: &'static str,
+                 icon: Icon,
+                 tip: &'static str,
+                 action: Option<&'static dyn Action>,
+                 handler: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                    Button::new(id)
+                        .debug_selector(move || id.into())
+                        .icon(icon)
+                        .map(|b| match action {
+                            Some(a) => b.tooltip_with_action(tip, a, Some("Workspace")),
+                            None => b.tooltip(tip),
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| handler(this, window, cx)))
+                };
+
+            let (count, view, buttons): (usize, AnyView, Vec<Button>) = match section {
+                SidebarSection::Collections => (
+                    self.sidebar.read(cx).collection_count(),
                     self.sidebar.clone().into(),
-                ))
-            })
-            .child(divider())
-            .child(self.section_header(
-                SidebarSection::Environments,
-                environments_progress,
-                environment_count,
-                vec![new_environment],
-                window,
-                cx,
-            ))
-            .when(environments_progress > 0.0, |this| {
-                this.child(section_body(
-                    environments_progress,
-                    1.,
+                    vec![
+                        btn(
+                            "new-collection",
+                            Icon::new(IconName::Plus),
+                            "New Collection",
+                            Some(&NewCollection),
+                            Self::create_collection,
+                        ),
+                        btn(
+                            "open-collection-folder",
+                            Icon::new(IconName::FolderOpen),
+                            "Open Folder as Collection",
+                            Some(&OpenCollectionFolder),
+                            Self::open_collection_folder,
+                        ),
+                        btn(
+                            "import-collection",
+                            Icon::default().path("icons/import.svg"),
+                            "Import Collection",
+                            Some(&ImportCollection),
+                            Self::import_collection,
+                        ),
+                    ],
+                ),
+                SidebarSection::Environments => (
+                    self.main_view.read(cx).environments.read(cx).names().len(),
                     self.environment_panel.clone().into(),
-                ))
-            })
-            .child(divider())
-            .child(self.section_header(
-                SidebarSection::Flows,
-                flows_progress,
-                flow_count,
-                vec![new_flow],
-                window,
-                cx,
-            ))
-            .when(flows_progress > 0.0, |this| {
-                this.child(section_body(
-                    flows_progress,
-                    1.,
+                    vec![btn(
+                        "new-environment",
+                        Icon::new(IconName::Plus),
+                        "New Environment",
+                        None,
+                        Self::create_environment,
+                    )],
+                ),
+                SidebarSection::Flows => (
+                    self.flow_panel.read(cx).count(),
                     self.flow_panel.clone().into(),
-                ))
-            })
-            .child(divider())
-            .child(self.section_header(
-                SidebarSection::History,
-                history_progress,
-                history_count,
-                vec![clear_history],
-                window,
-                cx,
-            ))
-            .when(history_progress > 0.0, |this| {
-                this.child(section_body(
-                    history_progress,
-                    1.,
-                    self.history.clone().into(),
-                ))
-            })
-            .into_any_element()
+                    vec![btn(
+                        "new-flow",
+                        Icon::new(IconName::Plus),
+                        "New Flow",
+                        Some(&NewFlow),
+                        Self::create_flow,
+                    )],
+                ),
+                SidebarSection::History => {
+                    let count = self.history.read(cx).count();
+                    (
+                        count,
+                        self.history.clone().into(),
+                        vec![
+                            btn(
+                                "clear-history",
+                                Icon::default().path("icons/trash.svg"),
+                                "Clear History",
+                                None,
+                                Self::clear_history,
+                            )
+                            .disabled(count == 0),
+                        ],
+                    )
+                }
+            };
+
+            if index > 0 {
+                panel = panel.child(div().flex_none().mx_2().h(px(1.)).bg(border));
+            }
+            panel = panel.child(self.section_header(section, progress, count, buttons, window, cx));
+
+            // Open sections share the height, like the sections of an editor sidebar,
+            // and collections, the main one, get twice the share of the others.
+            // A folding section gives its share away and clips its rows. An open
+            // one does not clip, so focus rings at its edges stay whole.
+            if progress > 0.0 {
+                let (_, _, share) = section.meta();
+                panel = panel.child(
+                    div()
+                        .w_full()
+                        .flex_basis(relative(0.))
+                        .flex_grow(progress * share)
+                        .min_h_0()
+                        .when(progress < 1.0, |this| this.overflow_hidden())
+                        .child(view.cached(StyleRefinement::default().size_full())),
+                );
+            }
+        }
+
+        panel.into_any_element()
+    }
+
+    fn open_in_tabs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut MainView, &mut Window, &mut Context<MainView>),
+    ) {
+        self.main_view.update(cx, |view, cx| {
+            open(view, window, cx);
+            view.prepare_active_tab(window, cx);
+        });
     }
 
     fn update_tabs(
@@ -1215,156 +1121,56 @@ fn mentionable(collections: &Collections, flows: &[SavedFlow]) -> Vec<Mention> {
     requests.chain(flows).chain(collections).collect()
 }
 
-/// Tells how a Git action went.
-fn git_notification(action: GitAction, errors: &[String]) -> Notification {
-    if !errors.is_empty() {
-        let title = match action {
-            GitAction::Init => "Couldn't start a repository",
-            GitAction::Commit => "Couldn't commit",
-            GitAction::Pull => "Couldn't pull",
-            GitAction::Push => "Couldn't push",
-            GitAction::Sync => "Couldn't sync",
-            GitAction::Publish => "Couldn't publish",
-        };
-
-        return Notification::error(errors.join("\n")).title(title);
-    }
-
-    Notification::success(match action {
-        GitAction::Init => "Git tracks your collections now.",
-        GitAction::Commit => "Committed the collections' changes.",
-        GitAction::Pull => "Pulled the latest changes.",
-        GitAction::Push => "Pushed your commits.",
-        GitAction::Sync => "Your collections are in sync.",
-        GitAction::Publish => "Published your collections.",
-    })
-}
-
-/// Handled outside the workspace's focus, so the status bar's button opens
-/// the page wherever focus is.
-fn on_open_cookies(workspace: &Entity<Workspace>, window: AnyWindowHandle, cx: &mut App) {
-    let workspace = workspace.downgrade();
-
-    cx.on_action(move |_: &OpenCookies, cx| {
-        let workspace = workspace.clone();
-
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = workspace.update(cx, |this, cx| {
-                    this.close_settings(window, cx);
-                    this.update_tabs(window, cx, MainView::open_cookies);
-                });
-            });
-        });
-    });
-}
-
-fn on_open_settings(workspace: &Entity<Workspace>, window: AnyWindowHandle, cx: &mut App) {
-    let workspace = workspace.downgrade();
-    let general_workspace = workspace.clone();
-
-    cx.on_action(move |_: &OpenGeneralSettings, cx| {
-        let workspace = general_workspace.clone();
-
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = workspace.update(cx, |this, cx| {
-                    this.open_settings(window, cx).update(cx, |settings, cx| {
-                        settings.select_page(SettingsPage::General, window, cx)
-                    });
-                });
-
-                window.activate_window();
-            });
-        });
-    });
-
-    let agent_workspace = workspace.clone();
-    cx.on_action(move |_: &OpenAgentSettings, cx| {
-        let workspace = agent_workspace.clone();
-
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = workspace.update(cx, |this, cx| {
-                    this.open_settings(window, cx).update(cx, |settings, cx| {
-                        settings.select_page(SettingsPage::Agents, window, cx)
-                    });
-                });
-            });
-        });
-    });
-
-    cx.on_action(move |_: &OpenSettings, cx| {
-        let workspace = workspace.clone();
-
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = workspace.update(cx, |this, cx| this.open_settings(window, cx));
-
-                window.activate_window();
-            });
-        });
-    });
-}
-
-pub(crate) fn on_toggle_command_palette(
+/// Handle an app-level action in `workspace` regardless of where focus is.
+fn on_window_action<A: Action>(
     workspace: &Entity<Workspace>,
     window: AnyWindowHandle,
+    activate: bool,
     cx: &mut App,
+    handler: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) {
     let workspace = workspace.downgrade();
+    let handler = Rc::new(handler);
 
-    cx.on_action(move |_: &ToggleCommandPalette, cx| {
+    cx.on_action(move |_: &A, cx| {
         let workspace = workspace.clone();
+        let handler = handler.clone();
 
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
-                let _ = workspace.update(cx, |this, cx| this.toggle_command_palette(window, cx));
+                let _ = workspace.update(cx, |this, cx| handler(this, window, cx));
+
+                if activate {
+                    window.activate_window();
+                }
             });
         });
     });
 }
 
-pub(crate) fn on_toggle_sidebar(
-    workspace: &Entity<Workspace>,
-    window: AnyWindowHandle,
-    cx: &mut App,
-) {
-    let workspace = workspace.downgrade();
-    let git_workspace = workspace.clone();
-
-    cx.on_action(move |_: &ToggleLeftSidebar, cx| {
-        let workspace = workspace.clone();
-
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = workspace.update(cx, |this, cx| this.toggle_sidebar(window, cx));
-            });
-        });
-    });
-
-    // The status bar's agent button works wherever focus is.
-    let agent_workspace = git_workspace.clone();
-    cx.on_action(move |_: &ToggleAgentPanel, cx| {
-        let workspace = agent_workspace.clone();
-
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = workspace.update(cx, |this, cx| this.toggle_agent_panel(window, cx));
-            });
-        });
-    });
-
-    // The status bar's Git item switches the sidebar wherever focus is.
-    cx.on_action(move |_: &ToggleGitPanel, cx| {
-        let workspace = git_workspace.clone();
-
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, cx| {
-                let _ = workspace.update(cx, |this, cx| this.toggle_git_panel(window, cx));
-            });
-        });
-    });
+macro_rules! bind_actions {
+    ($el:expr, $cx:expr; $($kind:ident $action:ty => $target:expr),* $(,)?) => {
+        $el $(.on_action(bind_actions!(@listener $cx, $kind, $action, $target)))*
+    };
+    (@listener $cx:expr, run, $action:ty, $method:expr) => {
+        $cx.listener(|this, _: &$action, window, cx| $method(this, window, cx))
+    };
+    (@listener $cx:expr, git, $action:ty, $git_action:expr) => {
+        $cx.listener(|this, _: &$action, window, cx| this.run_git($git_action, window, cx))
+    };
+    (@listener $cx:expr, view, $action:ty, $method:expr) => {
+        $cx.listener(|this, _: &$action, window, cx| {
+            this.main_view.update(cx, |view, cx| $method(view, window, cx));
+        })
+    };
+    (@listener $cx:expr, tab, $action:ty, $method:expr) => {
+        $cx.listener(|this, _: &$action, window, cx| this.update_tabs(window, cx, $method))
+    };
+    (@listener $cx:expr, select, $action:ty, $index:expr) => {
+        $cx.listener(|this, _: &$action, window, cx| {
+            this.update_tabs(window, cx, |view, cx| view.select_tab($index, cx));
+        })
+    };
 }
 
 impl Render for Workspace {
@@ -1381,32 +1187,28 @@ impl Render for Workspace {
                 .into_any_element();
         }
 
-        let sidebar_progress = motion::transition(
+        let panel_progress = |id, visible, window: &mut Window, cx: &mut App| {
+            motion::transition(
+                id,
+                if visible { 1.0 } else { 0.0 },
+                Transition::new(Duration::from_millis(150)).ease(ease_in_out_cubic),
+                window,
+                cx,
+            )
+        };
+        let sidebar_progress = panel_progress(
             "sidebar-visibility",
-            if *self.sidebar_visible.read(cx) {
-                1.0
-            } else {
-                0.0
-            },
-            Transition::new(Duration::from_millis(150)).ease(ease_in_out_cubic),
+            *self.sidebar_visible.read(cx),
             window,
             cx,
         );
-
         let agent_visible = *self.agent_panel_visible.read(cx);
-        let agent_progress = motion::transition(
-            "agent-panel-visibility",
-            if agent_visible { 1.0 } else { 0.0 },
-            Transition::new(Duration::from_millis(150)).ease(ease_in_out_cubic),
-            window,
-            cx,
-        );
+        let agent_progress = panel_progress("agent-panel-visibility", agent_visible, window, cx);
 
         let rem_size = window.rem_size();
         let sidebar_range = rems(14.).to_pixels(rem_size)..rems(30.).to_pixels(rem_size);
         let sidebar_width =
             self.side_panel_width(0, rems(19.).to_pixels(rem_size), sidebar_range.clone(), cx);
-
         let agent_range = rems(18.).to_pixels(rem_size)..rems(48.).to_pixels(rem_size);
         let agent_width =
             self.side_panel_width(2, rems(24.).to_pixels(rem_size), agent_range.clone(), cx);
@@ -1418,158 +1220,103 @@ impl Render for Workspace {
         let has_url = active_page.is_some_and(Page::is_request);
         let copyable = active_page.is_some_and(Page::can_copy_as_command);
 
-        let workspace = v_flex()
-            .size_full()
-            .key_context("Workspace")
-            .on_action(cx.listener(|this, cite: &CiteToAgent, window, cx| {
-                this.cite_to_agent(&cite.0, window, cx);
-            }))
+        let workspace = bind_actions!(
+            v_flex()
+                .size_full()
+                .key_context("Workspace")
+                .on_action(cx.listener(|this, cite: &CiteToAgent, window, cx| {
+                    this.cite_to_agent(&cite.0, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &FocusSidebarSearch, window, cx| {
+                    this.reveal_section(SidebarSection::Collections, true, window, cx);
+                    this.sidebar
+                        .update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
+                }))
+                .on_action(cx.listener(|this, _: &GitCommit, window, cx| {
+                    this.show_git_panel(true, window, cx);
+                    this.git_panel
+                        .update(cx, |panel, cx| panel.begin_commit(window, cx));
+                })),
+            cx;
             // A tab quotes what has focus in it. Elsewhere there is nothing
             // to cite, so the agent is shown.
-            .on_action(cx.listener(|this, _: &AddToAgent, window, cx| {
-                this.show_agent_panel(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusSidebarSearch, window, cx| {
-                this.reveal_collections(window, cx);
-
-                this.sidebar
-                    .update(cx, |sidebar, cx| sidebar.focus_search(window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &NewCollection, window, cx| {
-                this.create_collection(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ImportCollection, window, cx| {
-                this.import_collection(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &NewFlow, window, cx| {
-                this.create_flow(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenCollectionFolder, window, cx| {
-                this.open_collection_folder(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &GitCommit, window, cx| {
-                this.show_git_panel(true, window, cx);
-                this.git_panel
-                    .update(cx, |panel, cx| panel.begin_commit(window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &GitPull, window, cx| {
-                this.run_git(GitAction::Pull, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &GitPush, window, cx| {
-                this.run_git(GitAction::Push, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &GitSync, window, cx| {
-                this.run_git(GitAction::Sync, window, cx);
-            }))
-            .on_action(
-                cx.listener(|this, _: &OpenEnvironmentSelector, window, cx| {
-                    this.main_view
-                        .update(cx, |view, cx| view.open_environment_picker(window, cx));
-                }),
-            )
-            .on_action(cx.listener(|this, _: &SendRequest, window, cx| {
+            run AddToAgent => Self::show_agent_panel,
+            run NewCollection => Self::create_collection,
+            run ImportCollection => Self::import_collection,
+            run NewFlow => Self::create_flow,
+            run OpenCollectionFolder => Self::open_collection_folder,
+            git GitPull => GitAction::Pull,
+            git GitPush => GitAction::Push,
+            git GitSync => GitAction::Sync,
+            view OpenEnvironmentSelector => MainView::open_environment_picker,
+            view SendRequest => MainView::send_request,
+            view SaveRequest => MainView::save_active_request,
+            tab NewTab => MainView::new_tab,
+            tab NewGrpcTab => MainView::new_grpc_tab,
+            tab NewWebSocketTab => MainView::new_websocket_tab,
+            tab CloseTab => MainView::close_active_tab,
+            tab PreviousTab => |view, cx| view.cycle_tab(true, cx),
+            tab NextTab => |view, cx| view.cycle_tab(false, cx),
+            select SelectTab1 => 0,
+            select SelectTab2 => 1,
+            select SelectTab3 => 2,
+            select SelectTab4 => 3,
+            select SelectTab5 => 4,
+            select SelectTab6 => 5,
+            select SelectTab7 => 6,
+            select SelectTab8 => 7,
+            tab SelectLastTab => MainView::select_last_tab,
+        )
+        .when(has_url, |this| {
+            this.on_action(cx.listener(|this, _: &FocusUrl, window, cx| {
                 this.main_view
-                    .update(cx, |view, cx| view.send_request(window, cx));
+                    .update(cx, |view, cx| view.focus_url(window, cx));
             }))
-            .on_action(cx.listener(|this, _: &SaveRequest, window, cx| {
+        })
+        .when(copyable, |this| {
+            this.on_action(cx.listener(|this, _: &CopyAsCurl, window, cx| {
                 this.main_view
-                    .update(cx, |view, cx| view.save_active_request(window, cx));
+                    .update(cx, |view, cx| view.copy_as_command(window, cx));
             }))
-            .when(has_url, |this| {
-                this.on_action(cx.listener(|this, _: &FocusUrl, window, cx| {
-                    this.main_view
-                        .update(cx, |view, cx| view.focus_url(window, cx));
-                }))
-            })
-            .when(copyable, |this| {
-                this.on_action(cx.listener(|this, _: &CopyAsCurl, window, cx| {
-                    this.main_view
-                        .update(cx, |view, cx| view.copy_as_command(window, cx));
-                }))
-            })
-            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
-                this.update_tabs(window, cx, MainView::new_tab);
-            }))
-            .on_action(cx.listener(|this, _: &NewGrpcTab, window, cx| {
-                this.update_tabs(window, cx, MainView::new_grpc_tab);
-            }))
-            .on_action(cx.listener(|this, _: &NewWebSocketTab, window, cx| {
-                this.update_tabs(window, cx, MainView::new_websocket_tab);
-            }))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                this.update_tabs(window, cx, MainView::close_active_tab);
-            }))
-            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.cycle_tab(true, cx));
-            }))
-            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.cycle_tab(false, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.select_tab(0, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.select_tab(1, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectTab3, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.select_tab(2, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectTab4, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.select_tab(3, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.select_tab(4, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.select_tab(5, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectTab7, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.select_tab(6, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectTab8, window, cx| {
-                this.update_tabs(window, cx, |view, cx| view.select_tab(7, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SelectLastTab, window, cx| {
-                this.update_tabs(window, cx, MainView::select_last_tab);
-            }))
-            // Keep the cached frame aligned with the native title-bar inset.
-            .child(
-                self.top_panel
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h(px(34.)).flex_none()),
-            )
-            .child(
-                div().flex_1().min_h_0().overflow_hidden().child(
-                    h_resizable("main_split")
-                        .with_state(&self.main_split)
-                        .child(
-                            resizable_panel()
-                                .visible(sidebar_progress > 0.0)
-                                .flex_none()
-                                .ml(sidebar_width * (sidebar_progress - 1.0))
-                                .size(sidebar_width)
-                                .size_range(sidebar_range)
-                                .child(self.sidebar(window, cx)),
-                        )
-                        .child(self.main_view.clone().into_any_element())
-                        .child(
-                            resizable_panel()
-                                // Drawn from the frame it is shown, out of
-                                // sight, so its message box can take focus.
-                                .visible(agent_visible || agent_progress > 0.0)
-                                .flex_none()
-                                .mr(agent_width * (agent_progress - 1.0))
-                                .size(agent_width)
-                                .size_range(agent_range)
-                                .child(self.agent_panel.clone()),
-                        ),
-                ),
-            )
-            .child(
-                self.bottom_panel
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h_8().flex_none()),
-            );
+        })
+        // Keep the cached frame aligned with the native title-bar inset.
+        .child(
+            self.top_panel
+                .clone()
+                .cached(StyleRefinement::default().w_full().h(px(34.)).flex_none()),
+        )
+        .child(
+            div().flex_1().min_h_0().overflow_hidden().child(
+                h_resizable("main_split")
+                    .with_state(&self.main_split)
+                    .child(
+                        resizable_panel()
+                            .visible(sidebar_progress > 0.0)
+                            .flex_none()
+                            .ml(sidebar_width * (sidebar_progress - 1.0))
+                            .size(sidebar_width)
+                            .size_range(sidebar_range)
+                            .child(self.sidebar(window, cx)),
+                    )
+                    .child(self.main_view.clone().into_any_element())
+                    .child(
+                        resizable_panel()
+                            // Drawn from the frame it is shown, out of
+                            // sight, so its message box can take focus.
+                            .visible(agent_visible || agent_progress > 0.0)
+                            .flex_none()
+                            .mr(agent_width * (agent_progress - 1.0))
+                            .size(agent_width)
+                            .size_range(agent_range)
+                            .child(self.agent_panel.clone()),
+                    ),
+            ),
+        )
+        .child(
+            self.bottom_panel
+                .clone()
+                .cached(StyleRefinement::default().w_full().h_8().flex_none()),
+        );
 
         div()
             .size_full()
@@ -1582,24 +1329,21 @@ impl Render for Workspace {
 /// Save the session as the window closes, while its bounds can still be
 /// read, or when the app quits with the window open.
 fn save_session_on_close(workspace: &Entity<Workspace>, window: &Window, cx: &mut App) {
-    let closing = workspace.downgrade();
-    window.on_window_should_close(cx, move |window, cx| {
-        if let Some(workspace) = closing.upgrade() {
+    let save = |workspace: &WeakEntity<Workspace>, window: &Window, cx: &mut App| {
+        if let Some(workspace) = workspace.upgrade() {
             workspace.update(cx, |workspace, cx| workspace.save_session(window, cx));
         }
-
+    };
+    let closing = workspace.downgrade();
+    window.on_window_should_close(cx, move |window, cx| {
+        save(&closing, window, cx);
         true
     });
 
     let workspace = workspace.downgrade();
     let handle = window.window_handle();
     cx.on_app_quit(move |cx| {
-        let _ = handle.update(cx, |_, window, cx| {
-            if let Some(workspace) = workspace.upgrade() {
-                workspace.update(cx, |workspace, cx| workspace.save_session(window, cx));
-            }
-        });
-
+        let _ = handle.update(cx, |_, window, cx| save(&workspace, window, cx));
         async {}
     })
     .detach();
@@ -1638,10 +1382,34 @@ pub fn init(
         )
     });
     save_session_on_close(&workspace, window, cx);
-    on_toggle_sidebar(&workspace, window.window_handle(), cx);
-    on_open_settings(&workspace, window.window_handle(), cx);
-    on_open_cookies(&workspace, window.window_handle(), cx);
-    on_toggle_command_palette(&workspace, window.window_handle(), cx);
+
+    let handle = window.window_handle();
+    macro_rules! bind {
+        ($action:ty, $activate:expr, $handler:expr) => {
+            on_window_action::<$action>(&workspace, handle, $activate, cx, $handler)
+        };
+    }
+    bind!(ToggleLeftSidebar, false, Workspace::toggle_sidebar);
+    bind!(ToggleAgentPanel, false, Workspace::toggle_agent_panel);
+    bind!(ToggleGitPanel, false, Workspace::toggle_git_panel);
+    bind!(
+        ToggleCommandPalette,
+        false,
+        Workspace::toggle_command_palette
+    );
+    bind!(OpenCookies, false, |this, w, cx| {
+        this.close_settings(w, cx);
+        this.update_tabs(w, cx, MainView::open_cookies);
+    });
+    bind!(OpenGeneralSettings, true, |this, w, cx| {
+        this.open_settings_page(SettingsPage::General, w, cx)
+    });
+    bind!(OpenAgentSettings, false, |this, w, cx| {
+        this.open_settings_page(SettingsPage::Agents, w, cx)
+    });
+    bind!(OpenSettings, true, |this, w, cx| {
+        this.open_settings(w, cx);
+    });
 
     workspace.into()
 }

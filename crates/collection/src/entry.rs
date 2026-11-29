@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use request::Request;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 // Most entries are requests, so boxing them would not make trees smaller.
 #[allow(clippy::large_enum_variant)]
@@ -38,6 +39,18 @@ pub struct DirEntry {
 }
 
 impl FileEntry {
+    pub(crate) fn new(path: PathBuf, name: String, request: Request) -> Self {
+        Self {
+            raw_content: String::new(),
+            outside_changes: 0,
+            path,
+            id: Uuid::new_v4().to_string(),
+            name,
+            schema_version: 1,
+            request,
+        }
+    }
+
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, crate::CollectionLoadError> {
         crate::collection::load_file(path.as_ref())
     }

@@ -10,6 +10,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::actions::{OpenCollectionFolder, ToggleGitPanel};
 use crate::git_state::{GitAction, GitEvent, GitRepository, GitState};
+use crate::workspace::after_next_render;
 
 /// How many changes a repository lists before it only counts the rest, so
 /// that a bulk import does not make the panel draw thousands of rows.
@@ -74,36 +75,37 @@ impl GitPanel {
             .map(|known| known.repository.root().to_path_buf())
             .collect();
 
-        for root in &roots {
-            if !self.messages.contains_key(root) {
-                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message"));
-                let committed = root.clone();
-                let subscription = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        this.act(GitAction::Commit, committed.clone(), cx);
+        for (map, placeholder, action, require_value) in [
+            (
+                &mut self.messages,
+                "Commit message",
+                GitAction::Commit,
+                false,
+            ),
+            (
+                &mut self.remote_urls,
+                "git@github.com:you/collections.git",
+                GitAction::Publish,
+                true,
+            ),
+        ] {
+            for root in &roots {
+                if map.contains_key(root) {
+                    continue;
+                }
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                let target = root.clone();
+                let sub = cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && (!require_value || !input.read(cx).value().trim().is_empty())
+                    {
+                        this.act(action, target.clone(), cx);
                     }
                 });
-                self.messages.insert(root.clone(), (input, subscription));
+                map.insert(root.clone(), (input, sub));
             }
-            if !self.remote_urls.contains_key(root) {
-                let input = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("git@github.com:you/collections.git")
-                });
-                let published = root.clone();
-                let subscription =
-                    cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::PressEnter { .. })
-                            && !input.read(cx).value().trim().is_empty()
-                        {
-                            this.act(GitAction::Publish, published.clone(), cx);
-                        }
-                    });
-                self.remote_urls.insert(root.clone(), (input, subscription));
-            }
+            map.retain(|root, _| roots.contains(root));
         }
-
-        self.messages.retain(|root, _| roots.contains(root));
-        self.remote_urls.retain(|root, _| roots.contains(root));
     }
 
     pub(crate) fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -136,12 +138,9 @@ impl GitPanel {
             return;
         };
 
-        // The sidebar shows the panel from the next frame drawn. Next-frame
-        // callbacks run before that frame is drawn, so focus one frame later.
-        cx.on_next_frame(window, move |_, window, cx| {
-            cx.on_next_frame(window, move |_, window, cx| {
-                input.update(cx, |input, cx| input.focus(window, cx));
-            });
+        // The sidebar shows the panel from the next frame drawn.
+        after_next_render(window, cx, move |_, window, cx| {
+            input.update(cx, |input, cx| input.focus(window, cx));
         });
     }
 
@@ -181,70 +180,71 @@ impl GitPanel {
             .disabled(busy || interrupted || !enabled)
             .on_click(cx.listener(move |this, _, _, cx| this.act(action, root.clone(), cx)))
         };
+        let arrow = |label, action, icon, count: u32, enabled| {
+            action_button(label, action, enabled)
+                .ghost()
+                .xsmall()
+                .icon(icon)
+                .when(count > 0, |this| this.label(count.to_string()))
+                .accessibility_label(label)
+                .tooltip(label)
+        };
 
-        v_flex()
+        let header = h_flex()
             .gap_2()
             .child(
-                h_flex()
-                    .gap_2()
+                Icon::default()
+                    .path("icons/git-branch.svg")
+                    .size_4()
+                    .flex_none()
+                    .text_color(muted),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
                     .child(
-                        Icon::default()
-                            .path("icons/git-branch.svg")
-                            .size_4()
-                            .flex_none()
-                            .text_color(muted),
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_ellipsis()
+                            .child(known.repository.name()),
                     )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_ellipsis()
-                                    .child(known.repository.name()),
-                            )
-                            .when_some(status.and_then(branch), |this, branch| {
-                                this.child(
-                                    div()
-                                        .text_xs()
-                                        .text_ellipsis()
-                                        .text_color(muted)
-                                        .child(branch),
-                                )
-                            }),
-                    )
-                    // The commits to pull and push, which pull and push them.
-                    .when_some(status.filter(|_| remote), |this, status| {
+                    .when_some(status.and_then(branch), |this, branch| {
                         this.child(
-                            h_flex()
-                                .flex_none()
-                                .child(
-                                    action_button("Pull", GitAction::Pull, upstream)
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::ArrowDown)
-                                        .when(status.behind > 0, |this| {
-                                            this.label(status.behind.to_string())
-                                        })
-                                        .accessibility_label("Pull")
-                                        .tooltip("Pull"),
-                                )
-                                .child(
-                                    action_button("Push", GitAction::Push, true)
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::ArrowUp)
-                                        .when(status.ahead > 0, |this| {
-                                            this.label(status.ahead.to_string())
-                                        })
-                                        .accessibility_label("Push")
-                                        .tooltip("Push"),
-                                ),
+                            div()
+                                .text_xs()
+                                .text_ellipsis()
+                                .text_color(muted)
+                                .child(branch),
                         )
                     }),
             )
+            // The commits to pull and push, which pull and push them.
+            .when_some(status.filter(|_| remote), |this, status| {
+                this.child(
+                    h_flex()
+                        .flex_none()
+                        .child(arrow(
+                            "Pull",
+                            GitAction::Pull,
+                            IconName::ArrowDown,
+                            status.behind,
+                            upstream,
+                        ))
+                        .child(arrow(
+                            "Push",
+                            GitAction::Push,
+                            IconName::ArrowUp,
+                            status.ahead,
+                            true,
+                        )),
+                )
+            });
+
+        v_flex()
+            .gap_2()
+            .child(header)
             .map(|this| match &known.status {
                 None => this.child(note("Reading the status…", muted)),
                 Some(Err(error)) => this.child(warning(error.to_string(), cx)),
@@ -409,9 +409,76 @@ impl Render for GitPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let border = cx.theme().sidebar_border;
-        let empty = state.repositories.is_empty();
+        let count = state.repositories.len();
+        let empty = count == 0;
         let untracked_directory = state.untracked_directory;
-        let sections: Vec<_> = (0..state.repositories.len()).collect();
+
+        let header = h_flex()
+            .flex_none()
+            .h_8()
+            .pl_4()
+            .pr_3()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("GIT"),
+            )
+            .child(
+                Button::new("git-refresh")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::default().path("icons/refresh-cw.svg"))
+                    .accessibility_label("Refresh")
+                    .tooltip("Refresh")
+                    .disabled(state.running.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |state, cx| state.refresh_all(cx))
+                    })),
+            )
+            .child(
+                Button::new("git-close")
+                    .debug_selector(|| "git-close".into())
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .accessibility_label("Show collections")
+                    .tooltip_with_action("Show Collections", &ToggleGitPanel, None)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(ToggleGitPanel.boxed_clone(), cx)
+                    }),
+            );
+
+        let content = v_flex()
+            .px_4()
+            .pt_1()
+            .pb_4()
+            .gap_4()
+            .when(empty, |this| this.child(self.render_empty(cx)))
+            .children((0..count).map(|index| {
+                let known = &self.state.read(cx).repositories[index];
+                let section = self.render_repository(known, cx);
+
+                v_flex()
+                    .gap_4()
+                    .when(index > 0, |this| this.child(div().h(px(1.)).bg(border)))
+                    .child(section)
+            }))
+            // Other repositories can hold collections while
+            // those in the collections directory are in none.
+            .when(untracked_directory && !empty, |this| {
+                this.child(div().h(px(1.)).bg(border)).child(
+                    v_flex()
+                        .gap_2()
+                        .child(note(
+                            "The collections in your collections folder aren't in a repository.",
+                            cx.theme().muted_foreground,
+                        ))
+                        .child(self.track_button(cx).w_full()),
+                )
+            });
 
         v_flex()
             .debug_selector(|| "git-panel".into())
@@ -419,82 +486,14 @@ impl Render for GitPanel {
             .track_focus(&self.focus)
             .size_full()
             .pt_1()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h_8()
-                    .pl_4()
-                    .pr_3()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("GIT"),
-                    )
-                    .child(
-                        Button::new("git-refresh")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::default().path("icons/refresh-cw.svg"))
-                            .accessibility_label("Refresh")
-                            .tooltip("Refresh")
-                            .disabled(state.running.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.update(cx, |state, cx| state.refresh_all(cx))
-                            })),
-                    )
-                    .child(
-                        Button::new("git-close")
-                            .debug_selector(|| "git-close".into())
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .accessibility_label("Show collections")
-                            .tooltip_with_action("Show Collections", &ToggleGitPanel, None)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(ToggleGitPanel.boxed_clone(), cx)
-                            }),
-                    ),
-            )
+            .child(header)
             .child(
                 div()
                     .id("git-panel-repositories")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(
-                        v_flex()
-                            .px_4()
-                            .pt_1()
-                            .pb_4()
-                            .gap_4()
-                            .when(empty, |this| this.child(self.render_empty(cx)))
-                            .children(sections.into_iter().map(|index| {
-                                let known = &self.state.read(cx).repositories[index];
-                                let section = self.render_repository(known, cx);
-
-                                v_flex()
-                                    .gap_4()
-                                    .when(index > 0, |this| this.child(div().h(px(1.)).bg(border)))
-                                    .child(section)
-                            }))
-                            // Other repositories can hold collections while
-                            // those in the collections directory are in none.
-                            .when(untracked_directory && !empty, |this| {
-                                this.child(div().h(px(1.)).bg(border)).child(
-                                    v_flex()
-                                        .gap_2()
-                                        .child(note(
-                                            "The collections in your collections folder aren't \
-                                             in a repository.",
-                                            cx.theme().muted_foreground,
-                                        ))
-                                        .child(self.track_button(cx).w_full()),
-                                )
-                            }),
-                    ),
+                    .child(content),
             )
     }
 }

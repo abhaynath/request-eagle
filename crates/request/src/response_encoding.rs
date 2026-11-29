@@ -80,36 +80,33 @@ pub(crate) async fn decode_body(
 /// collect in order; more than the limit fails the response.
 pub(crate) struct Decoder(Layer);
 
+type BrotliWriter = brotli_decompressor::DecompressorWriter<Output>;
+type ZstdWriter = zstd::stream::zio::Writer<Output, zstd::stream::raw::Decoder<'static>>;
+
 enum Layer {
     Identity(Output),
     Gzip(Box<MultiGzDecoder<Output>>),
     Deflate(Box<Inflate>),
-    Brotli(Box<brotli_decompressor::DecompressorWriter<Output>>),
-    Zstd(Box<zstd::stream::zio::Writer<Output, zstd::stream::raw::Decoder<'static>>>),
+    Brotli(Box<BrotliWriter>),
+    Zstd(Box<ZstdWriter>),
 }
 
 impl Decoder {
     pub(crate) fn new(coding: Option<Coding>, limit_bytes: Option<u64>) -> Self {
         let output = Output {
-            decoded: Vec::new(),
             limit_bytes,
-            exceeded: false,
+            ..Default::default()
         };
 
         Self(match coding {
             None => Layer::Identity(output),
             Some(Coding::Gzip) => Layer::Gzip(Box::new(MultiGzDecoder::new(output))),
             Some(Coding::Deflate) => Layer::Deflate(Box::new(Inflate {
-                decompress: None,
-                start: Vec::new(),
-                unconfirmed: None,
-                ended: false,
                 output,
+                ..Default::default()
             })),
-            Some(Coding::Brotli) => Layer::Brotli(Box::new(
-                brotli_decompressor::DecompressorWriter::new(output, CHUNK),
-            )),
-            Some(Coding::Zstd) => Layer::Zstd(Box::new(zstd::stream::zio::Writer::new(
+            Some(Coding::Brotli) => Layer::Brotli(Box::new(BrotliWriter::new(output, CHUNK))),
+            Some(Coding::Zstd) => Layer::Zstd(Box::new(ZstdWriter::new(
                 output,
                 zstd::stream::raw::Decoder::new().expect("zstd decoder"),
             ))),
@@ -125,12 +122,11 @@ impl Decoder {
     pub(crate) fn decode(&mut self, chunk: &[u8]) -> Result<(), ExecutionError> {
         let result = match &mut self.0 {
             Layer::Identity(output) => output.write_all(chunk),
-            Layer::Gzip(decoder) => decoder.write_all(chunk).and_then(|()| decoder.flush()),
-            Layer::Deflate(inflate) => inflate.write(chunk),
-            Layer::Brotli(decoder) => decoder.write_all(chunk).and_then(|()| decoder.flush()),
-            Layer::Zstd(decoder) => decoder.write_all(chunk).and_then(|()| decoder.flush()),
+            Layer::Deflate(inflate) => inflate.write_chunk(chunk),
+            Layer::Gzip(decoder) => write_and_flush(&mut **decoder, chunk),
+            Layer::Brotli(decoder) => write_and_flush(&mut **decoder, chunk),
+            Layer::Zstd(decoder) => write_and_flush(&mut **decoder, chunk),
         };
-
         self.check(result)
     }
 
@@ -143,7 +139,6 @@ impl Decoder {
             Layer::Brotli(decoder) => decoder.close(),
             Layer::Zstd(decoder) => decoder.finish(),
         };
-
         self.check(result)
     }
 
@@ -153,18 +148,15 @@ impl Decoder {
     }
 
     pub(crate) fn into_decoded(mut self) -> Vec<u8> {
-        std::mem::take(&mut self.output_mut().decoded)
-    }
+        let output = match &mut self.0 {
+            Layer::Identity(output) => output,
+            Layer::Gzip(decoder) => decoder.get_mut(),
+            Layer::Deflate(inflate) => &mut inflate.output,
+            Layer::Brotli(decoder) => decoder.get_mut(),
+            Layer::Zstd(decoder) => decoder.writer_mut(),
+        };
 
-    fn check(&self, result: io::Result<()>) -> Result<(), ExecutionError> {
-        let output = self.output();
-
-        match (result, output.limit_bytes) {
-            (Err(_), Some(limit_bytes)) if output.exceeded => {
-                Err(ExecutionError::ResponseTooLarge { limit_bytes })
-            }
-            (result, _) => result.map_err(ExecutionError::DecodeBody),
-        }
+        std::mem::take(&mut output.decoded)
     }
 
     fn output(&self) -> &Output {
@@ -177,18 +169,25 @@ impl Decoder {
         }
     }
 
-    fn output_mut(&mut self) -> &mut Output {
-        match &mut self.0 {
-            Layer::Identity(output) => output,
-            Layer::Gzip(decoder) => decoder.get_mut(),
-            Layer::Deflate(inflate) => &mut inflate.output,
-            Layer::Brotli(decoder) => decoder.get_mut(),
-            Layer::Zstd(decoder) => decoder.writer_mut(),
+    fn check(&self, result: io::Result<()>) -> Result<(), ExecutionError> {
+        let output = self.output();
+
+        match (result, output.limit_bytes) {
+            (Err(_), Some(limit_bytes)) if output.exceeded => {
+                Err(ExecutionError::ResponseTooLarge { limit_bytes })
+            }
+            (result, _) => result.map_err(ExecutionError::DecodeBody),
         }
     }
 }
 
+fn write_and_flush(writer: &mut impl Write, chunk: &[u8]) -> io::Result<()> {
+    writer.write_all(chunk)?;
+    writer.flush()
+}
+
 /// Collects decoded bytes, refusing those past the limit.
+#[derive(Default)]
 struct Output {
     decoded: Vec<u8>,
     limit_bytes: Option<u64>,
@@ -215,6 +214,7 @@ impl Write for Output {
 
 /// The `deflate` coding. It names a zlib stream, but some servers send a raw
 /// deflate stream, which the first two bytes usually tell apart.
+#[derive(Default)]
 struct Inflate {
     decompress: Option<Decompress>,
     /// The first byte, while the second has not arrived.
@@ -228,7 +228,7 @@ struct Inflate {
 }
 
 impl Inflate {
-    fn write(&mut self, chunk: &[u8]) -> io::Result<()> {
+    fn write_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
         if self.ended {
             // Bytes after the end of the stream are not part of the body.
             return Ok(());
@@ -249,7 +249,7 @@ impl Inflate {
             self.unconfirmed = zlib.then(Vec::new);
 
             let start = std::mem::take(&mut self.start);
-            return self.write(&start);
+            return self.write_chunk(&start);
         }
 
         if let Some(unconfirmed) = &mut self.unconfirmed {

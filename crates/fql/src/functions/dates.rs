@@ -2,54 +2,28 @@
 //! `[Y0001]-[M01]-[D01]`, or, as Postman's FQL also accepts, Unicode
 //! patterns such as `yyyy-MM-dd`, told apart by whether they contain `[`.
 
+use std::fmt::Write as _;
+
 use chrono::{
     DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc,
 };
 
 use super::formatting::format_integer;
-use super::registry::{Args, Builtin};
-use super::strings::builtin;
+use super::registry::{Args, builtins};
 use crate::error::{Error, Result};
 use crate::value::Value;
 
-pub(super) static FUNCTIONS: &[Builtin] = &[
-    builtin(
-        "now",
-        "$now([picture[, timezone]])",
-        "The time the evaluation started, as an ISO 8601 timestamp",
-        0,
-        2,
-        false,
-        now,
-    ),
-    builtin(
-        "millis",
-        "$millis()",
-        "The time the evaluation started, in milliseconds since the Unix epoch",
-        0,
-        0,
-        false,
-        millis,
-    ),
-    builtin(
-        "fromMillis",
-        "$fromMillis(number[, picture[, timezone]])",
-        "Formats milliseconds since the Unix epoch as a timestamp",
-        1,
-        3,
-        true,
-        from_millis,
-    ),
-    builtin(
-        "toMillis",
-        "$toMillis(timestamp[, picture])",
-        "Reads a timestamp as milliseconds since the Unix epoch",
-        1,
-        2,
-        true,
-        to_millis,
-    ),
-];
+builtins! {
+    "now" "([picture[, timezone]])" [0..=2] => |args| {
+        format(args, args.evaluation.now.timestamp_millis() as f64, args.string(0)?, args.string(1)?)
+    }, "The time the evaluation started, as an ISO 8601 timestamp";
+    "millis" "()" [0] => |args| Ok(Value::Number(args.evaluation.now.timestamp_millis() as f64)),
+        "The time the evaluation started, in milliseconds since the Unix epoch";
+    "fromMillis" "(number[, picture[, timezone]])" [ctx "n", "s?", "s?"] => from_millis,
+        "Formats milliseconds since the Unix epoch as a timestamp";
+    "toMillis" "(timestamp[, picture])" [ctx "s", "s?"] => to_millis,
+        "Reads a timestamp as milliseconds since the Unix epoch";
+}
 
 /// ISO 8601 with milliseconds in UTC, `$now()`'s default.
 const ISO: &str = "[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01].[f001][Z01:01t]";
@@ -78,15 +52,6 @@ const DAYS: [&str; 7] = [
     "Sunday",
 ];
 
-fn now<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    let millis = args.evaluation.now.timestamp_millis();
-    format(args, millis as f64, args.string(0)?, args.string(1)?)
-}
-
-fn millis<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(Value::Number(args.evaluation.now.timestamp_millis() as f64))
-}
-
 fn from_millis<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     let Some(millis) = args.number(0)? else {
         return Ok(Value::Undefined);
@@ -114,15 +79,17 @@ fn format<'a>(
         .single()
         .ok_or_else(|| args.error("D3110", "The timestamp is out of range"))?;
 
+    let owned;
     let picture = match picture {
-        Some(picture) if picture.contains('[') => picture.to_owned(),
-        Some(picture) => from_unicode(picture),
-        None => ISO.to_owned(),
+        Some(picture) if picture.contains('[') => picture,
+        Some(picture) => {
+            owned = from_unicode(picture);
+            &owned
+        }
+        None => ISO,
     };
 
-    format_picture(&time, &picture)
-        .map(Value::string)
-        .map_err(|error| error.or_at(args.position))
+    format_picture(&time, picture).map(Value::string)
 }
 
 fn to_millis<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -131,13 +98,12 @@ fn to_millis<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     };
 
     let millis = match args.string(1)? {
-        Some(picture) if picture.contains('[') => parse_picture(text, picture),
-        Some(picture) => parse_picture(text, &from_unicode(picture)),
+        Some(picture) if picture.contains('[') => parse_picture(text, picture)?,
+        Some(picture) => parse_picture(text, &from_unicode(picture))?,
         None => parse_iso(text).ok_or_else(|| {
             Error::new("D3110", format!("The timestamp \"{text}\" is not ISO 8601"))
-        }),
-    }
-    .map_err(|error| error.or_at(args.position))?;
+        })?,
+    };
 
     Ok(Value::Number(millis as f64))
 }
@@ -165,48 +131,49 @@ fn parse_offset(text: &str) -> Option<FixedOffset> {
 /// Milliseconds of an ISO 8601 date or timestamp. One without an offset is UTC.
 pub(super) fn parse_iso(text: &str) -> Option<i64> {
     let text = text.trim();
-    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+    let dated = DateTime::parse_from_rfc3339(text).ok().or_else(|| {
+        [
+            "%Y-%m-%dT%H:%M:%S%.f%z",
+            "%Y-%m-%dT%H:%M%z",
+            "%Y-%m-%d %H:%M:%S%.f%z",
+        ]
+        .into_iter()
+        .find_map(|format| DateTime::parse_from_str(text, format).ok())
+    });
+    if let Some(time) = dated {
         return Some(time.timestamp_millis());
     }
-    for format in [
-        "%Y-%m-%dT%H:%M:%S%.f%z",
-        "%Y-%m-%dT%H:%M%z",
-        "%Y-%m-%d %H:%M:%S%.f%z",
-    ] {
-        if let Ok(time) = DateTime::parse_from_str(text, format) {
-            return Some(time.timestamp_millis());
-        }
-    }
-    for format in [
+
+    let naive = [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%d %H:%M",
-    ] {
-        if let Ok(time) = NaiveDateTime::parse_from_str(text, format) {
-            return Some(time.and_utc().timestamp_millis());
-        }
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-        return Some(date.and_time(NaiveTime::MIN).and_utc().timestamp_millis());
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(&format!("{text}-01"), "%Y-%m-%d") {
-        return Some(date.and_time(NaiveTime::MIN).and_utc().timestamp_millis());
-    }
-    if text.len() == 4
-        && let Ok(year) = text.parse()
-    {
-        return NaiveDate::from_ymd_opt(year, 1, 1)
-            .map(|date| date.and_time(NaiveTime::MIN).and_utc().timestamp_millis());
-    }
-
-    None
+    ]
+    .into_iter()
+    .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
+    .or_else(|| {
+        NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .ok()
+            .or_else(|| NaiveDate::parse_from_str(&format!("{text}-01"), "%Y-%m-%d").ok())
+            .or_else(|| {
+                (text.len() == 4)
+                    .then(|| {
+                        text.parse()
+                            .ok()
+                            .and_then(|year| NaiveDate::from_ymd_opt(year, 1, 1))
+                    })
+                    .flatten()
+            })
+            .map(|date| date.and_time(NaiveTime::MIN))
+    })?;
+    Some(naive.and_utc().timestamp_millis())
 }
 
 /// A Unicode date pattern, such as `dd/MM/yyyy HH:mm`, as an XPath picture.
 fn from_unicode(pattern: &str) -> String {
     let chars: Vec<char> = pattern.chars().collect();
-    let mut picture = String::new();
+    let mut picture = String::with_capacity(pattern.len());
     let mut index = 0;
 
     while index < chars.len() {
@@ -235,42 +202,42 @@ fn from_unicode(pattern: &str) -> String {
             .take_while(|&&next| next == ch)
             .count();
         index += run;
-        let component = match (ch, run) {
-            ('y', 2) => "[Y01]".to_owned(),
-            ('y', _) => format!("[Y{}]", "0".repeat(run.max(1) - 1) + "1"),
-            ('M', 1) => "[M]".to_owned(),
-            ('M', 2) => "[M01]".to_owned(),
-            ('M', 3) => "[MNn,*-3]".to_owned(),
-            ('M', _) => "[MNn]".to_owned(),
-            ('d', 1) => "[D]".to_owned(),
-            ('d', _) => "[D01]".to_owned(),
-            ('D', _) => "[d]".to_owned(),
-            ('E', 4..) => "[FNn]".to_owned(),
-            ('E', _) => "[FNn,*-3]".to_owned(),
-            ('H', 1) => "[H]".to_owned(),
-            ('H', _) => "[H01]".to_owned(),
-            ('h', 1) => "[h]".to_owned(),
-            ('h', _) => "[h01]".to_owned(),
-            ('m', 1) => "[m]".to_owned(),
-            ('m', _) => "[m01]".to_owned(),
-            ('s', 1) => "[s]".to_owned(),
-            ('s', _) => "[s01]".to_owned(),
-            ('S', run) => format!("[f{}]", "0".repeat(run - 1) + "1"),
-            ('a', _) => "[PN]".to_owned(),
-            ('Z', _) => "[Z0101]".to_owned(),
-            ('X', 1) => "[Z01t]".to_owned(),
-            ('X', 2) => "[Z0101t]".to_owned(),
-            ('X', _) => "[Z01:01t]".to_owned(),
-            ('x', _) => "[Z01:01]".to_owned(),
-            (ch, run) => {
-                let mut literal = String::new();
-                for _ in 0..run {
-                    push_literal(&mut literal, ch);
-                }
-                literal
+        if let Some(token) = match (ch, run) {
+            ('y', 2) => Some("[Y01]"),
+            ('M', 1) => Some("[M]"),
+            ('M', 2) => Some("[M01]"),
+            ('M', 3) => Some("[MNn,*-3]"),
+            ('M', _) => Some("[MNn]"),
+            ('d', 1) => Some("[D]"),
+            ('d', _) => Some("[D01]"),
+            ('D', _) => Some("[d]"),
+            ('E', 4..) => Some("[FNn]"),
+            ('E', _) => Some("[FNn,*-3]"),
+            ('H', 1) => Some("[H]"),
+            ('H', _) => Some("[H01]"),
+            ('h', 1) => Some("[h]"),
+            ('h', _) => Some("[h01]"),
+            ('m', 1) => Some("[m]"),
+            ('m', _) => Some("[m01]"),
+            ('s', 1) => Some("[s]"),
+            ('s', _) => Some("[s01]"),
+            ('a', _) => Some("[PN]"),
+            ('Z', _) => Some("[Z0101]"),
+            ('X', 1) => Some("[Z01t]"),
+            ('X', 2) => Some("[Z0101t]"),
+            ('X', _) => Some("[Z01:01t]"),
+            ('x', _) => Some("[Z01:01]"),
+            _ => None,
+        } {
+            picture.push_str(token);
+        } else if matches!(ch, 'y' | 'S') {
+            let letter = if ch == 'y' { 'Y' } else { 'f' };
+            let _ = write!(picture, "[{letter}{}1]", "0".repeat(run - 1));
+        } else {
+            for _ in 0..run {
+                push_literal(&mut picture, ch);
             }
-        };
-        picture.push_str(&component);
+        }
     }
 
     picture
@@ -358,13 +325,12 @@ fn component(body: &str) -> Result<Component> {
             format!("Unknown component specifier {letter} in date/time picture"),
         ));
     }
-    let rest: String = chars.collect();
-    let (modifiers, width) = match rest.split_once(',') {
-        Some((modifiers, width)) => (modifiers.to_owned(), Some(width.to_owned())),
-        None => (rest, None),
-    };
+    let rest = chars.as_str();
+    let (modifiers, width) = rest
+        .split_once(',')
+        .map_or((rest, None), |(m, w)| (m, Some(w)));
 
-    let mut presentation = modifiers.clone();
+    let mut presentation = modifiers.to_owned();
     let mut ordinal = false;
     let mut zulu = false;
     if letter == 'Z' || letter == 'z' {
@@ -381,7 +347,7 @@ fn component(body: &str) -> Result<Component> {
 
     let (min_width, max_width) = match width {
         Some(width) => {
-            let (min, max) = width.split_once('-').unwrap_or((&width, ""));
+            let (min, max) = width.split_once('-').unwrap_or((width, ""));
             let parse = |text: &str| {
                 (text != "*" && !text.is_empty())
                     .then(|| text.parse().ok())
@@ -404,14 +370,12 @@ fn component(body: &str) -> Result<Component> {
 
 fn format_picture(time: &DateTime<FixedOffset>, picture: &str) -> Result<String> {
     let mut output = String::new();
-
     for part in parse_parts(picture)? {
         match part {
             Part::Literal(text) => output.push_str(&text),
             Part::Component(component) => output.push_str(&format_component(time, &component)?),
         }
     }
-
     Ok(output)
 }
 
@@ -420,8 +384,8 @@ fn format_component(time: &DateTime<FixedOffset>, component: &Component) -> Resu
         let text = names[index];
         let text = match component.presentation.as_str() {
             "N" => text.to_uppercase(),
-            "n" => text.to_lowercase(),
-            _ => text.to_owned(),
+            "Nn" => text.to_owned(),
+            _ => text.to_lowercase(),
         };
         match component.max_width {
             Some(width) => text.chars().take(width).collect(),
@@ -437,16 +401,7 @@ fn format_component(time: &DateTime<FixedOffset>, component: &Component) -> Resu
         'D' => time.day() as i64,
         'd' => time.ordinal() as i64,
         'F' if is_name || component.presentation.is_empty() => {
-            let text = DAYS[time.weekday().num_days_from_monday() as usize];
-            let text = match component.presentation.as_str() {
-                "N" => text.to_uppercase(),
-                "Nn" => text.to_owned(),
-                _ => text.to_lowercase(),
-            };
-            return Ok(match component.max_width {
-                Some(width) => text.chars().take(width).collect(),
-                None => text,
-            });
+            return Ok(name(&DAYS, time.weekday().num_days_from_monday() as usize));
         }
         'F' => time.weekday().number_from_monday() as i64,
         'W' => time.iso_week().week() as i64,
@@ -543,22 +498,26 @@ fn format_component(time: &DateTime<FixedOffset>, component: &Component) -> Resu
     Ok(text)
 }
 
+fn take_while(chars: &[char], index: &mut usize, limit: usize, pred: fn(char) -> bool) -> String {
+    let text: String = chars[*index..]
+        .iter()
+        .copied()
+        .take(limit)
+        .take_while(|&ch| pred(ch))
+        .collect();
+    *index += text.chars().count();
+    text
+}
+
 /// Read a timestamp written to a picture.
 fn parse_picture(text: &str, picture: &str) -> Result<i64> {
     let parts = parse_parts(picture)?;
     let chars: Vec<char> = text.chars().collect();
     let mut index = 0;
 
-    let mut year = 1970;
-    let mut month = 1;
-    let mut day = 1;
-    let mut ordinal_day = None;
-    let mut hour = 0;
-    let mut minute = 0;
-    let mut second = 0;
-    let mut millis = 0;
-    let mut pm = None;
-    let mut offset = 0;
+    let (mut year, mut month, mut day, mut ordinal_day) = (1970, 1, 1, None);
+    let (mut hour, mut minute, mut second, mut millis) = (0, 0, 0, 0);
+    let (mut pm, mut offset) = (None, 0);
 
     let mismatch = || {
         Error::new(
@@ -588,52 +547,34 @@ fn parse_picture(text: &str, picture: &str) -> Result<i64> {
                     .count();
                 match component.letter {
                     'M' if matches!(component.presentation.as_str(), "N" | "n" | "Nn") => {
-                        let word: String = chars[index..]
-                            .iter()
-                            .take_while(|ch| ch.is_alphabetic())
-                            .collect();
-                        index += word.chars().count();
+                        let word = take_while(&chars, &mut index, usize::MAX, char::is_alphabetic)
+                            .to_lowercase();
                         month = MONTHS
                             .iter()
                             .position(|name| {
-                                name.to_lowercase().starts_with(&word.to_lowercase())
-                                    && !word.is_empty()
+                                !word.is_empty() && name.to_lowercase().starts_with(&word)
                             })
                             .ok_or_else(mismatch)? as u32
                             + 1;
                     }
                     'F' => {
-                        let word: String = chars[index..]
-                            .iter()
-                            .take_while(|ch| ch.is_alphanumeric())
-                            .collect();
-                        index += word.chars().count();
+                        take_while(&chars, &mut index, usize::MAX, char::is_alphanumeric);
                     }
                     'P' => {
-                        let word: String = chars[index..]
-                            .iter()
-                            .take_while(|ch| ch.is_alphabetic())
-                            .collect();
-                        index += word.chars().count();
+                        let word = take_while(&chars, &mut index, usize::MAX, char::is_alphabetic);
                         pm = Some(word.to_lowercase().starts_with('p'));
                     }
                     'Z' | 'z' => {
-                        let rest: String = chars[index..].iter().collect();
-                        let rest = rest.strip_prefix("GMT").unwrap_or(&rest);
-                        let skipped = chars.len() - index - rest.chars().count();
-                        if let Some(stripped) = rest.strip_prefix('Z') {
-                            let _ = stripped;
-                            index += skipped + 1;
+                        if chars[index..].starts_with(&['G', 'M', 'T']) {
+                            index += 3;
+                        }
+                        if chars.get(index) == Some(&'Z') {
+                            index += 1;
                         } else {
-                            let length = rest
-                                .chars()
-                                .take_while(|ch| {
-                                    ch.is_ascii_digit() || matches!(ch, '+' | '-' | ':')
-                                })
-                                .count();
-                            let zone: String = rest.chars().take(length).collect();
+                            let zone = take_while(&chars, &mut index, usize::MAX, |ch| {
+                                ch.is_ascii_digit() || matches!(ch, '+' | '-' | ':')
+                            });
                             offset = parse_offset(&zone).ok_or_else(mismatch)?.local_minus_utc();
-                            index += skipped + length;
                         }
                     }
                     letter => {
@@ -642,15 +583,10 @@ fn parse_picture(text: &str, picture: &str) -> Result<i64> {
                         } else {
                             usize::MAX
                         };
-                        let digits: String = chars[index..]
-                            .iter()
-                            .take_while(|ch| ch.is_ascii_digit())
-                            .take(take)
-                            .collect();
+                        let digits = take_while(&chars, &mut index, take, |ch| ch.is_ascii_digit());
                         if digits.is_empty() {
                             return Err(mismatch());
                         }
-                        index += digits.len();
                         let number: i64 = digits.parse().map_err(|_| mismatch())?;
                         match letter {
                             'Y' => {

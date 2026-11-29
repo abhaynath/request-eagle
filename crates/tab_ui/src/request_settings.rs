@@ -3,7 +3,12 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::{button::*, input::InputState, switch::Switch, *};
+use gpui_kit::component::{
+    button::*,
+    input::{Input, InputEvent, InputState},
+    switch::Switch,
+    *,
+};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use preferences::Preferences;
 use request::RequestPreferences;
@@ -99,6 +104,73 @@ pub(crate) fn timeout_input(
                 .unwrap_or_default(),
         )
         .validate(|value, _| value.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Create a timeout input wired to `on_change` and live-updated placeholder
+/// from Settings, appending its subscriptions to `subscriptions`.
+pub(crate) fn timeout_field<T: 'static>(
+    setting: Option<u64>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    subscriptions: &mut Vec<Subscription>,
+    on_change: impl Fn(&mut T, Option<u64>, &mut Context<T>) + 'static,
+) -> Entity<InputState> {
+    let timeout = cx.new(|cx| timeout_input(setting, window, cx));
+    subscriptions.push(
+        cx.subscribe(&timeout, move |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                on_change(this, timeout_value(input.read(cx)), cx);
+            }
+        }),
+    );
+    subscriptions.push(follow_preference(
+        &timeout,
+        |preferences| preferences.timeout_ms.to_string(),
+        window,
+        cx,
+    ));
+
+    timeout
+}
+
+/// A Settings row for a millisecond timeout input.
+pub(crate) fn timeout_row(
+    selector: &'static str,
+    title: &'static str,
+    description: &'static str,
+    timeout: &Entity<InputState>,
+    cx: &App,
+) -> Div {
+    row(
+        title,
+        description,
+        div().debug_selector(move || selector.into()).w_40().child(
+            Input::new(timeout).suffix(div().text_color(cx.theme().muted_foreground).child("ms")),
+        ),
+        cx,
+    )
+}
+
+/// A Settings row for overriding server TLS certificate verification.
+pub(crate) fn verify_certificates_row(
+    id: &'static str,
+    description: &'static str,
+    setting: Option<bool>,
+    on_change: impl Fn(&Option<bool>, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    row(
+        "Enable server certificate verification",
+        description,
+        override_switch(
+            id,
+            "Enable server certificate verification",
+            setting,
+            preferences(cx).ssl_certificate_verification,
+            on_change,
+        ),
+        cx,
+    )
 }
 
 /// Keeps the input's placeholder on the preference that an empty value

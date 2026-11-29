@@ -21,39 +21,48 @@ impl ErrorSummary {
     /// Summarize a saved failure message, such as one reopened from history.
     pub fn from_message(message: &str) -> Self {
         if let Some(duration) = message.strip_prefix("request timed out after ") {
-            let duration = duration.trim();
-            let hint = if duration.is_empty() {
-                "The server did not respond in time. Check that it is reachable, or increase Request timeout in Settings.".to_owned()
-            } else {
-                format!(
-                    "The server did not respond within {duration}. Check that it is reachable, or increase Request timeout in Settings."
-                )
-            };
-
-            return Self {
-                title: "Request timed out".into(),
-                hint,
-                details: Some(message.to_owned()),
-            };
+            return Self::timeout(Some(duration.trim()), message.to_owned());
         }
 
         if message.starts_with("HTTP transport failed")
             || message.starts_with("could not read the HTTP response body")
         {
-            let sanitized = strip_url_segment(message);
+            let lower = strip_url_segment(message).to_ascii_lowercase();
 
-            if let Some((title, hint)) = classify_proxy_message(&sanitized)
-                .or_else(|| classify_transport_message(&sanitized))
+            if let Some(kind) = match_patterns(&lower, PROXY_PATTERNS)
+                .or_else(|| classify_transport_message(&lower))
             {
-                return Self {
-                    title: title.into(),
-                    hint: hint.into(),
-                    details: Some(message.to_owned()),
-                };
+                return Self::classified(kind, message.to_owned());
             }
         }
 
         Self::fallback(message.to_owned())
+    }
+
+    fn classified(kind: FailureKind, details: String) -> Self {
+        let (title, hint) = kind.summary();
+
+        Self {
+            title: title.into(),
+            hint: hint.into(),
+            details: Some(details),
+        }
+    }
+
+    fn timeout(duration: Option<&str>, details: String) -> Self {
+        let (title, default_hint) = FailureKind::TimedOut.summary();
+        let hint = match duration.filter(|d| !d.is_empty()) {
+            Some(duration) => format!(
+                "The server did not respond within {duration}. Check that it is reachable, or increase Request timeout in Settings."
+            ),
+            None => default_hint.into(),
+        };
+
+        Self {
+            title: title.into(),
+            hint,
+            details: Some(details),
+        }
     }
 
     fn fallback(message: String) -> Self {
@@ -78,90 +87,71 @@ pub struct ExecutionFailure {
 pub enum ExecutionError {
     #[error("Request skipped: {reason}")]
     Skipped { reason: String },
-
     #[error("pre-request script failed: {message}")]
     Script { message: String },
-
     #[error("{0}")]
     Variables(String),
-
     /// The request's authorization could not be added.
     #[error("{0}")]
     Auth(String),
 
     #[error("request timed out after {timeout:?}")]
     Timeout { timeout: Duration },
-
     #[error("response body exceeds the {limit_bytes}-byte limit")]
     ResponseTooLarge { limit_bytes: u64 },
-
     #[error("maximum response size is too large")]
     InvalidResponseLimit,
 
     #[error("invalid proxy settings: {0}")]
     InvalidProxy(&'static str),
-
     #[error("could not initialize the HTTP client: {0}")]
     Client(#[source] reqwest::Error),
-
     /// A certificate from Settings could not be used.
     #[error("{0}")]
     Certificate(String),
 
     #[error("invalid request URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
-
     #[error("unsupported URL scheme: {0}; expected http or https")]
     UnsupportedScheme(String),
-
     #[error("unsupported URL scheme: {0}; expected ws or wss")]
     UnsupportedWebSocketScheme(String),
-
     #[error("the server did not accept the WebSocket connection: {status}")]
     WebSocketRejected {
         status: http_client::http::StatusCode,
     },
-
     #[error(
         "the server answered the WebSocket handshake with a Sec-WebSocket-Accept that does not match the request"
     )]
     WebSocketAccept,
-
     #[error("WebSocket connection failed: {0}")]
     WebSocket(#[source] tokio_tungstenite::tungstenite::Error),
 
     #[error("invalid HTTP request: {0}")]
     InvalidRequest(#[from] http_client::http::Error),
-
     #[error(
         "invalid Host header: expected a hostname and optional port (example.com:443). Use User-Agent for a client name/version"
     )]
     InvalidHost,
-
     #[error("multiple Host headers: keep only one, or remove them to use the URL's host")]
     MultipleHosts,
-
     #[error(
         "a custom Host that differs from the URL is not supported with forced HTTP/2. Choose Auto or HTTP/1.1 in request settings"
     )]
     Http2HostOverride,
-
     #[error("HTTP transport failed: {0:#}")]
     Transport(#[source] anyhow::Error),
 
     #[error("choose a file to send for {0}")]
     MissingFile(String),
-
     #[error("could not read {}: {source}", path.display())]
     BodyFile {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-
     #[error("could not read the HTTP response body: {0}")]
     ReadBody(#[source] io::Error),
-
     #[error("could not decode the gzip response body: {0}")]
     DecodeBody(#[source] io::Error),
 }
@@ -189,104 +179,198 @@ impl ExecutionError {
     /// separately when a transport error is classified.
     pub fn summary(&self) -> ErrorSummary {
         match self {
-            Self::Timeout { timeout } => ErrorSummary {
-                title: "Request timed out".into(),
-                hint: format!(
-                    "The server did not respond within {timeout:?}. Check that it is reachable, or increase Request timeout in Settings."
-                ),
-                details: Some(self.to_string()),
-            },
-            Self::Transport(error) => {
-                let raw = self.to_string();
-                let sanitized = strip_url_segment(&self.message_without_url());
-
-                match classify_error_chain(error.as_ref(), &sanitized) {
-                    Some((title, hint)) => ErrorSummary {
-                        title: title.into(),
-                        hint: hint.into(),
-                        details: Some(raw),
-                    },
-                    None => ErrorSummary::fallback(raw),
-                }
+            Self::Timeout { timeout } => {
+                ErrorSummary::timeout(Some(&format!("{timeout:?}")), self.to_string())
             }
-            Self::ReadBody(error) => {
-                let raw = self.to_string();
-                let sanitized = strip_url_segment(&raw);
-
-                match classify_error_chain(error, &sanitized) {
-                    Some((title, hint)) => ErrorSummary {
-                        title: title.into(),
-                        hint: hint.into(),
-                        details: Some(raw),
-                    },
-                    None => ErrorSummary::fallback(raw),
-                }
-            }
+            Self::Transport(error) => classify_summary(
+                error.as_ref(),
+                self.to_string(),
+                Some(self.message_without_url()),
+            ),
+            Self::ReadBody(error) => classify_summary(error, self.to_string(), None),
             _ => ErrorSummary::fallback(self.to_string()),
         }
     }
 }
 
-/// Inspect typed causes in an error chain first so classification works across
-/// operating systems and locales, then fall back to sanitized diagnostic text.
-fn classify_error_chain(
+fn classify_summary(
     root: &(dyn StdError + 'static),
-    sanitized: &str,
-) -> Option<(&'static str, &'static str)> {
-    if let Some(summary) = classify_proxy_message(sanitized) {
-        return Some(summary);
-    }
+    raw: String,
+    sanitized_source: Option<String>,
+) -> ErrorSummary {
+    let source = sanitized_source.as_deref().unwrap_or(&raw);
 
-    if let Some(tls) = error_chain(root).find_map(find_rustls_error) {
-        return Some(classify_rustls_error(tls));
+    match classify_error_chain(root, &strip_url_segment(source)) {
+        Some(kind) => ErrorSummary::classified(kind, raw),
+        None => ErrorSummary::fallback(raw),
     }
-
-    if error_chain(root).any(|error| {
-        error
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_timeout)
-            || error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|io| io.kind() == io::ErrorKind::TimedOut)
-    }) {
-        return Some((
-            "Request timed out",
-            "The server did not respond in time. Check that it is reachable, or increase Request timeout in Settings.",
-        ));
-    }
-
-    if let Some(summary) = error_chain(root)
-        .filter_map(|error| error.downcast_ref::<io::Error>())
-        .find_map(|io| classify_io_kind(io.kind()))
-    {
-        return Some(summary);
-    }
-
-    if let Some(summary) = classify_transport_message(sanitized) {
-        return Some(summary);
-    }
-
-    if error_chain(root).any(|error| {
-        error
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_connect)
-    }) {
-        return Some((
-            "Connection failed",
-            "Could not connect to the server. Check the URL, your network connection, and proxy settings.",
-        ));
-    }
-
-    None
 }
 
-fn error_chain<'a>(
+macro_rules! failure_kinds {
+    ($($variant:ident => ($title:literal, $hint:literal),)+) => {
+        #[derive(Clone, Copy)]
+        enum FailureKind { $($variant,)+ }
+
+        impl FailureKind {
+            fn summary(self) -> (&'static str, &'static str) {
+                match self {
+                    $(Self::$variant => ($title, $hint),)+
+                }
+            }
+        }
+    };
+}
+
+failure_kinds! {
+    TimedOut => ("Request timed out", "The server did not respond in time. Check that it is reachable, or increase Request timeout in Settings."),
+    CertificateExpired => ("Certificate expired", "The server's TLS certificate has expired. Renew the certificate on the server or check the system clock."),
+    CertificateNotValidYet => ("Certificate not valid yet", "The server's TLS certificate is not valid yet. Check the system clock or the certificate's validity dates."),
+    CertificateNameMismatch => ("Certificate name mismatch", "The server's TLS certificate does not match this hostname. Check the URL hostname or the server's certificate."),
+    CertificateRevoked => ("Certificate revoked", "The server's TLS certificate has been revoked. Replace the certificate on the server before connecting."),
+    CertificateNotTrusted => ("Certificate not trusted", "The server's TLS certificate is issued by an untrusted authority. Add its CA certificate in Settings, or turn off verification in this request's Settings tab."),
+    NoServerCertificate => ("No server certificate", "The server did not send a TLS certificate. Check the server's TLS configuration and URL."),
+    InvalidServerCertificate => ("Invalid server certificate", "The server's TLS certificate could not be verified. Check the server's certificate chain and TLS configuration."),
+    TlsInvalidResponse => ("TLS handshake failed", "The server did not return a valid TLS response. Check the URL scheme, port, and server TLS configuration."),
+    TlsHandshakeFailed => ("TLS handshake failed", "Could not complete a secure TLS handshake. Check the URL scheme, port, and TLS or client certificate settings."),
+    ConnectionRefused => ("Connection refused", "No service accepted the connection. Check that the server is running and that the host and port are right."),
+    ConnectionReset => ("Connection reset", "The server closed the connection unexpectedly. Check the server logs or try sending the request again."),
+    ConnectionClosed => ("Connection closed", "The server closed the connection before finishing the response. Check the server logs or whether it expects HTTPS."),
+    NetworkUnreachable => ("Network unreachable", "No network route to the server is available. Check your internet connection, VPN, or proxy settings."),
+    HostUnreachable => ("Host unreachable", "Could not reach the server. Check the host address, your network connection, or VPN settings."),
+    ProxyAuthRequired => ("Proxy authentication required", "The proxy rejected the connection because credentials are missing or invalid. Check Proxy in Settings."),
+    ProxyConnectionFailed => ("Proxy connection failed", "Could not tunnel through the proxy. Check your proxy address, port, and credentials in Settings."),
+    HostNotFound => ("Host not found", "Could not resolve the hostname. Check the spelling in the URL and your network or DNS settings."),
+    TooManyRedirects => ("Too many redirects", "The server redirected too many times. Check the URL, or turn off Follow redirects in request settings."),
+    ConnectionFailed => ("Connection failed", "Could not connect to the server. Check the URL, your network connection, and proxy settings."),
+}
+
+use FailureKind::*;
+
+const PROXY_PATTERNS: &[(&str, FailureKind)] = &[
+    ("proxy authentication required", ProxyAuthRequired),
+    ("unsuccessful tunnel", ProxyConnectionFailed),
+    ("unexpected eof while tunneling", ProxyConnectionFailed),
+    ("proxy headers too long for tunnel", ProxyConnectionFailed),
+];
+
+const TRANSPORT_BEFORE_PEER_CERT: &[(&str, FailureKind)] = &[
+    ("connection refused", ConnectionRefused),
+    ("actively refused", ConnectionRefused),
+    ("dns error", HostNotFound),
+    ("failed to lookup address", HostNotFound),
+    ("name or service not known", HostNotFound),
+    ("nodename nor servname", HostNotFound),
+    ("no such host", HostNotFound),
+    ("temporary failure in name resolution", HostNotFound),
+    ("timed out", TimedOut),
+    ("timeout elapsed", TimedOut),
+];
+
+const TRANSPORT_AFTER_PEER_CERT: &[(&str, FailureKind)] = &[
+    ("not valid for name", CertificateNameMismatch),
+    ("notvalidforname", CertificateNameMismatch),
+    ("certificate expired", CertificateExpired),
+    ("certificate not valid yet", CertificateNotValidYet),
+    ("unknownissuer", CertificateNotTrusted),
+    ("unknown issuer", CertificateNotTrusted),
+    ("self-signed certificate", CertificateNotTrusted),
+    ("self signed certificate", CertificateNotTrusted),
+    (
+        "unable to verify the first certificate",
+        CertificateNotTrusted,
+    ),
+    ("peer sent no certificates", NoServerCertificate),
+    (
+        "invalid certificate revocation list",
+        InvalidServerCertificate,
+    ),
+    ("certificate verify failed", InvalidServerCertificate),
+    ("invalidcontenttype", TlsInvalidResponse),
+    ("invalid content type", TlsInvalidResponse),
+    ("corrupt message", TlsHandshakeFailed),
+    ("fatal alert", TlsHandshakeFailed),
+    ("unexpected handshake", TlsHandshakeFailed),
+    ("handshake not complete", TlsHandshakeFailed),
+    ("peer is incompatible", TlsHandshakeFailed),
+    ("tls handshake", TlsHandshakeFailed),
+    ("ssl handshake", TlsHandshakeFailed),
+    ("network is unreachable", NetworkUnreachable),
+    ("network unreachable", NetworkUnreachable),
+    ("no route to host", HostUnreachable),
+    ("host is unreachable", HostUnreachable),
+    ("host unreachable", HostUnreachable),
+    ("connection reset", ConnectionReset),
+    ("forcibly closed", ConnectionReset),
+    ("connection aborted", ConnectionReset),
+    ("broken pipe", ConnectionReset),
+    (
+        "connection closed before message completed",
+        ConnectionClosed,
+    ),
+    ("incomplete message", ConnectionClosed),
+    ("unexpected eof", ConnectionClosed),
+    ("unexpected end of file", ConnectionClosed),
+    ("too many redirects", TooManyRedirects),
+    ("client error (connect)", ConnectionFailed),
+    ("tcp connect error", ConnectionFailed),
+];
+
+const PEER_CERT_PATTERNS: &[(&str, bool, FailureKind)] = &[
+    (
+        "certificate not valid for name",
+        false,
+        CertificateNameMismatch,
+    ),
+    ("notvalidforname", true, CertificateNameMismatch),
+    ("certificate expired", false, CertificateExpired),
+    ("expired", true, CertificateExpired),
+    ("certificate not valid yet", false, CertificateNotValidYet),
+    ("notvalidyet", true, CertificateNotValidYet),
+    ("revoked", true, CertificateRevoked),
+    ("unknownissuer", true, CertificateNotTrusted),
+];
+
+/// Inspect typed causes in an error chain first so classification works across
+/// operating systems and locales, then fall back to sanitized diagnostic text.
+fn classify_error_chain(root: &(dyn StdError + 'static), sanitized: &str) -> Option<FailureKind> {
+    let lower = sanitized.to_ascii_lowercase();
+    let has_reqwest = |pred: fn(&reqwest::Error) -> bool| {
+        error_chain(root).any(|error| error.downcast_ref::<reqwest::Error>().is_some_and(pred))
+    };
+
+    match_patterns(&lower, PROXY_PATTERNS)
+        .or_else(|| {
+            error_chain(root)
+                .find_map(find_rustls_error)
+                .map(classify_rustls_error)
+        })
+        .or_else(|| {
+            let timed_out = has_reqwest(reqwest::Error::is_timeout)
+                || error_chain(root).any(|error| {
+                    error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|io| io.kind() == io::ErrorKind::TimedOut)
+                });
+            timed_out.then_some(TimedOut)
+        })
+        .or_else(|| {
+            error_chain(root)
+                .filter_map(|error| error.downcast_ref::<io::Error>())
+                .find_map(|io| classify_io_kind(io.kind()))
+        })
+        .or_else(|| classify_transport_message(&lower))
+        .or_else(|| has_reqwest(reqwest::Error::is_connect).then_some(ConnectionFailed))
+}
+
+pub(crate) fn error_chain<'a>(
     root: &'a (dyn StdError + 'static),
 ) -> impl Iterator<Item = &'a (dyn StdError + 'static)> {
     std::iter::successors(Some(root), |error| (*error).source())
 }
 
-fn find_rustls_error<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a rustls::Error> {
+pub(crate) fn find_rustls_error<'a>(
+    error: &'a (dyn StdError + 'static),
+) -> Option<&'a rustls::Error> {
     error.downcast_ref::<rustls::Error>().or_else(|| {
         error
             .downcast_ref::<io::Error>()
@@ -295,311 +379,72 @@ fn find_rustls_error<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a rust
     })
 }
 
-fn classify_rustls_error(error: &rustls::Error) -> (&'static str, &'static str) {
+fn classify_rustls_error(error: &rustls::Error) -> FailureKind {
+    use rustls::{CertificateError as Cert, Error as Tls, InvalidMessage};
+
     match error {
-        rustls::Error::InvalidCertificate(
-            rustls::CertificateError::Expired | rustls::CertificateError::ExpiredContext { .. },
-        ) => (
-            "Certificate expired",
-            "The server's TLS certificate has expired. Renew the certificate on the server or check the system clock.",
-        ),
-        rustls::Error::InvalidCertificate(
-            rustls::CertificateError::NotValidYet
-            | rustls::CertificateError::NotValidYetContext { .. },
-        ) => (
-            "Certificate not valid yet",
-            "The server's TLS certificate is not valid yet. Check the system clock or the certificate's validity dates.",
-        ),
-        rustls::Error::InvalidCertificate(
-            rustls::CertificateError::NotValidForName
-            | rustls::CertificateError::NotValidForNameContext { .. },
-        ) => (
-            "Certificate name mismatch",
-            "The server's TLS certificate does not match this hostname. Check the URL hostname or the server's certificate.",
-        ),
-        rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked) => (
-            "Certificate revoked",
-            "The server's TLS certificate has been revoked. Replace the certificate on the server before connecting.",
-        ),
-        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer) => (
-            "Certificate not trusted",
-            "The server's TLS certificate is issued by an untrusted authority. Add its CA certificate in Settings, or turn off verification in this request's Settings tab.",
-        ),
-        rustls::Error::NoCertificatesPresented => (
-            "No server certificate",
-            "The server did not send a TLS certificate. Check the server's TLS configuration and URL.",
-        ),
-        rustls::Error::InvalidCertificate(_) | rustls::Error::InvalidCertRevocationList(_) => (
-            "Invalid server certificate",
-            "The server's TLS certificate could not be verified. Check the server's certificate chain and TLS configuration.",
-        ),
-        rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType) => (
-            "TLS handshake failed",
-            "The server did not return a valid TLS response. Check the URL scheme, port, and server TLS configuration.",
-        ),
-        _ => (
-            "TLS handshake failed",
-            "Could not complete a secure TLS handshake. Check the URL scheme, port, and TLS or client certificate settings.",
-        ),
+        Tls::InvalidCertificate(Cert::Expired | Cert::ExpiredContext { .. }) => CertificateExpired,
+        Tls::InvalidCertificate(Cert::NotValidYet | Cert::NotValidYetContext { .. }) => {
+            CertificateNotValidYet
+        }
+        Tls::InvalidCertificate(Cert::NotValidForName | Cert::NotValidForNameContext { .. }) => {
+            CertificateNameMismatch
+        }
+        Tls::InvalidCertificate(Cert::Revoked) => CertificateRevoked,
+        Tls::InvalidCertificate(Cert::UnknownIssuer) => CertificateNotTrusted,
+        Tls::NoCertificatesPresented => NoServerCertificate,
+        Tls::InvalidCertificate(_) | Tls::InvalidCertRevocationList(_) => InvalidServerCertificate,
+        Tls::InvalidMessage(InvalidMessage::InvalidContentType) => TlsInvalidResponse,
+        _ => TlsHandshakeFailed,
     }
 }
 
-fn classify_io_kind(kind: io::ErrorKind) -> Option<(&'static str, &'static str)> {
-    match kind {
-        io::ErrorKind::ConnectionRefused => Some((
-            "Connection refused",
-            "No service accepted the connection. Check that the server is running and that the host and port are right.",
-        )),
-        io::ErrorKind::ConnectionReset
-        | io::ErrorKind::ConnectionAborted
-        | io::ErrorKind::BrokenPipe => Some((
-            "Connection reset",
-            "The server closed the connection unexpectedly. Check the server logs or try sending the request again.",
-        )),
-        io::ErrorKind::UnexpectedEof => Some((
-            "Connection closed",
-            "The server closed the connection before finishing the response. Check the server logs or whether it expects HTTPS.",
-        )),
-        io::ErrorKind::NetworkUnreachable => Some((
-            "Network unreachable",
-            "No network route to the server is available. Check your internet connection, VPN, or proxy settings.",
-        )),
-        io::ErrorKind::HostUnreachable | io::ErrorKind::AddrNotAvailable => Some((
-            "Host unreachable",
-            "Could not reach the server. Check the host address, your network connection, or VPN settings.",
-        )),
-        _ => None,
-    }
+fn classify_io_kind(kind: io::ErrorKind) -> Option<FailureKind> {
+    use io::ErrorKind as Io;
+
+    Some(match kind {
+        Io::ConnectionRefused => ConnectionRefused,
+        Io::ConnectionReset | Io::ConnectionAborted | Io::BrokenPipe => ConnectionReset,
+        Io::UnexpectedEof => ConnectionClosed,
+        Io::NetworkUnreachable => NetworkUnreachable,
+        Io::HostUnreachable | Io::AddrNotAvailable => HostUnreachable,
+        _ => return None,
+    })
 }
 
-fn classify_proxy_message(sanitized: &str) -> Option<(&'static str, &'static str)> {
-    let lower = sanitized.to_ascii_lowercase();
-
-    if lower.contains("proxy authentication required") {
-        return Some((
-            "Proxy authentication required",
-            "The proxy rejected the connection because credentials are missing or invalid. Check Proxy in Settings.",
-        ));
-    }
-
-    if lower.contains("unsuccessful tunnel")
-        || lower.contains("unexpected eof while tunneling")
-        || lower.contains("proxy headers too long for tunnel")
-    {
-        return Some((
-            "Proxy connection failed",
-            "Could not tunnel through the proxy. Check your proxy address, port, and credentials in Settings.",
-        ));
-    }
-
-    None
+fn match_patterns(lower: &str, patterns: &[(&str, FailureKind)]) -> Option<FailureKind> {
+    patterns
+        .iter()
+        .find(|(needle, _)| lower.contains(needle))
+        .map(|(_, kind)| *kind)
 }
 
-fn classify_transport_message(sanitized: &str) -> Option<(&'static str, &'static str)> {
-    let lower = sanitized.to_ascii_lowercase();
-
-    if lower.contains("connection refused") || lower.contains("actively refused") {
-        return Some((
-            "Connection refused",
-            "No service accepted the connection. Check that the server is running and that the host and port are right.",
-        ));
-    }
-
-    if lower.contains("dns error")
-        || lower.contains("failed to lookup address")
-        || lower.contains("name or service not known")
-        || lower.contains("nodename nor servname")
-        || lower.contains("no such host")
-        || lower.contains("temporary failure in name resolution")
-    {
-        return Some((
-            "Host not found",
-            "Could not resolve the hostname. Check the spelling in the URL and your network or DNS settings.",
-        ));
-    }
-
-    if lower.contains("timed out") || lower.contains("timeout elapsed") {
-        return Some((
-            "Request timed out",
-            "The server did not respond in time. Check that it is reachable, or increase Request timeout in Settings.",
-        ));
+fn classify_transport_message(lower: &str) -> Option<FailureKind> {
+    if let Some(kind) = match_patterns(lower, TRANSPORT_BEFORE_PEER_CERT) {
+        return Some(kind);
     }
 
     if let Some((_, peer_cert)) = lower.split_once("invalid peer certificate:") {
         return Some(classify_peer_certificate_detail(peer_cert.trim_start()));
     }
 
-    if lower.contains("not valid for name") || lower.contains("notvalidforname") {
-        return Some((
-            "Certificate name mismatch",
-            "The server's TLS certificate does not match this hostname. Check the URL hostname or the server's certificate.",
-        ));
-    }
-
-    if lower.contains("certificate expired") {
-        return Some((
-            "Certificate expired",
-            "The server's TLS certificate has expired. Renew the certificate on the server or check the system clock.",
-        ));
-    }
-
-    if lower.contains("certificate not valid yet") {
-        return Some((
-            "Certificate not valid yet",
-            "The server's TLS certificate is not valid yet. Check the system clock or the certificate's validity dates.",
-        ));
-    }
-
-    if lower.contains("unknownissuer")
-        || lower.contains("unknown issuer")
-        || lower.contains("self-signed certificate")
-        || lower.contains("self signed certificate")
-        || lower.contains("unable to verify the first certificate")
-    {
-        return Some((
-            "Certificate not trusted",
-            "The server's TLS certificate is issued by an untrusted authority. Add its CA certificate in Settings, or turn off verification in this request's Settings tab.",
-        ));
-    }
-
-    if lower.contains("peer sent no certificates") {
-        return Some((
-            "No server certificate",
-            "The server did not send a TLS certificate. Check the server's TLS configuration and URL.",
-        ));
-    }
-
-    if lower.contains("invalid certificate revocation list")
-        || lower.contains("certificate verify failed")
-    {
-        return Some((
-            "Invalid server certificate",
-            "The server's TLS certificate could not be verified. Check the server's certificate chain and TLS configuration.",
-        ));
-    }
-
-    if lower.contains("invalidcontenttype") || lower.contains("invalid content type") {
-        return Some((
-            "TLS handshake failed",
-            "The server did not return a valid TLS response. Check the URL scheme, port, and server TLS configuration.",
-        ));
-    }
-
-    if lower.contains("corrupt message")
-        || lower.contains("fatal alert")
-        || lower.contains("unexpected handshake")
-        || lower.contains("handshake not complete")
-        || lower.contains("peer is incompatible")
-        || lower.contains("tls handshake")
-        || lower.contains("ssl handshake")
-    {
-        return Some((
-            "TLS handshake failed",
-            "Could not complete a secure TLS handshake. Check the URL scheme, port, and TLS or client certificate settings.",
-        ));
-    }
-
-    if lower.contains("network is unreachable") || lower.contains("network unreachable") {
-        return Some((
-            "Network unreachable",
-            "No network route to the server is available. Check your internet connection, VPN, or proxy settings.",
-        ));
-    }
-
-    if lower.contains("no route to host")
-        || lower.contains("host is unreachable")
-        || lower.contains("host unreachable")
-    {
-        return Some((
-            "Host unreachable",
-            "Could not reach the server. Check the host address, your network connection, or VPN settings.",
-        ));
-    }
-
-    if lower.contains("connection reset")
-        || lower.contains("forcibly closed")
-        || lower.contains("connection aborted")
-        || lower.contains("broken pipe")
-    {
-        return Some((
-            "Connection reset",
-            "The server closed the connection unexpectedly. Check the server logs or try sending the request again.",
-        ));
-    }
-
-    if lower.contains("connection closed before message completed")
-        || lower.contains("incomplete message")
-        || lower.contains("unexpected eof")
-        || lower.contains("unexpected end of file")
-    {
-        return Some((
-            "Connection closed",
-            "The server closed the connection before finishing the response. Check the server logs or whether it expects HTTPS.",
-        ));
-    }
-
-    if lower.contains("too many redirects") {
-        return Some((
-            "Too many redirects",
-            "The server redirected too many times. Check the URL, or turn off Follow redirects in request settings.",
-        ));
-    }
-
-    if lower.contains("client error (connect)") || lower.contains("tcp connect error") {
-        return Some((
-            "Connection failed",
-            "Could not connect to the server. Check the URL, your network connection, and proxy settings.",
-        ));
-    }
-
-    None
+    match_patterns(lower, TRANSPORT_AFTER_PEER_CERT)
 }
 
 /// Match the leading rustls `CertificateError` cause right after
 /// `invalid peer certificate:` so hostnames or context details cannot
 /// override the actual verification error.
-fn classify_peer_certificate_detail(detail: &str) -> (&'static str, &'static str) {
-    if detail.starts_with("certificate not valid for name")
-        || starts_with_token(detail, "notvalidforname")
-    {
-        return (
-            "Certificate name mismatch",
-            "The server's TLS certificate does not match this hostname. Check the URL hostname or the server's certificate.",
-        );
-    }
-
-    if detail.starts_with("certificate expired") || starts_with_token(detail, "expired") {
-        return (
-            "Certificate expired",
-            "The server's TLS certificate has expired. Renew the certificate on the server or check the system clock.",
-        );
-    }
-
-    if detail.starts_with("certificate not valid yet") || starts_with_token(detail, "notvalidyet") {
-        return (
-            "Certificate not valid yet",
-            "The server's TLS certificate is not valid yet. Check the system clock or the certificate's validity dates.",
-        );
-    }
-
-    if starts_with_token(detail, "revoked") {
-        return (
-            "Certificate revoked",
-            "The server's TLS certificate has been revoked. Replace the certificate on the server before connecting.",
-        );
-    }
-
-    if starts_with_token(detail, "unknownissuer") {
-        return (
-            "Certificate not trusted",
-            "The server's TLS certificate is issued by an untrusted authority. Add its CA certificate in Settings, or turn off verification in this request's Settings tab.",
-        );
-    }
-
-    (
-        "Invalid server certificate",
-        "The server's TLS certificate could not be verified. Check the server's certificate chain and TLS configuration.",
-    )
+fn classify_peer_certificate_detail(detail: &str) -> FailureKind {
+    PEER_CERT_PATTERNS
+        .iter()
+        .find(|(pattern, is_token, _)| {
+            if *is_token {
+                starts_with_token(detail, pattern)
+            } else {
+                detail.starts_with(pattern)
+            }
+        })
+        .map_or(InvalidServerCertificate, |(_, _, kind)| *kind)
 }
 
 fn starts_with_token(text: &str, token: &str) -> bool {

@@ -53,51 +53,40 @@ impl FlowLibrary {
     /// that cannot be read are left out and listed in `skipped`.
     pub fn load(directory: impl Into<PathBuf>) -> Self {
         let directory = directory.into();
-        let mut library = Self {
-            directory,
-            flows: Vec::new(),
-            skipped: Vec::new(),
-        };
+        let mut flows = Vec::new();
+        let mut skipped = Vec::new();
+        let mut skip = |path, error: String| skipped.push(SkippedFlow { path, error });
 
-        let entries = match fs::read_dir(&library.directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return library,
-            Err(error) => {
-                library.skipped.push(SkippedFlow {
-                    path: library.directory.clone(),
-                    error: error.to_string(),
-                });
-                return library;
-            }
-        };
+        match fs::read_dir(&directory) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = match entry {
+                        Ok(entry) => entry.path(),
+                        Err(error) => {
+                            skip(directory.clone(), error.to_string());
+                            continue;
+                        }
+                    };
 
-        for entry in entries {
-            let path = match entry {
-                Ok(entry) => entry.path(),
-                Err(error) => {
-                    library.skipped.push(SkippedFlow {
-                        path: library.directory.clone(),
-                        error: error.to_string(),
-                    });
-                    continue;
+                    if !is_toml(&path) || !path.is_file() {
+                        continue;
+                    }
+
+                    match read(&path) {
+                        Ok(flow) => flows.push(flow),
+                        Err(error) => skip(path, error.to_string()),
+                    }
                 }
-            };
-
-            if path.extension().and_then(|extension| extension.to_str()) != Some(EXTENSION)
-                || !path.is_file()
-            {
-                continue;
             }
-
-            match read(&path) {
-                Ok(flow) => library.flows.push(flow),
-                Err(error) => library.skipped.push(SkippedFlow {
-                    path,
-                    error: error.to_string(),
-                }),
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => skip(directory.clone(), error.to_string()),
         }
 
+        let mut library = Self {
+            directory,
+            flows,
+            skipped,
+        };
         library.sort();
         library
     }
@@ -122,62 +111,44 @@ impl FlowLibrary {
     /// Saves a new flow named `name`, or `name 2`, `name 3` and so on when a
     /// flow's file already has that name. Returns its path.
     pub fn create(&mut self, name: &str, flow: Flow) -> Result<PathBuf, FlowLibraryError> {
-        let base = name.trim();
-        if !valid_name(base) {
-            return Err(FlowLibraryError::InvalidName);
-        }
-
+        let base = trim_name(name)?;
         fs::create_dir_all(&self.directory)?;
-        let id = Uuid::new_v4().to_string();
+
         let file_base = base.replace(['/', '\\', ':'], "-");
         let file_base = match file_base.trim_start_matches('.') {
             "" => "Flow",
             file_base => file_base,
         };
 
-        for number in 1.. {
-            let (name, file_name) = if number == 1 {
-                (base.to_owned(), file_base.to_owned())
-            } else {
-                (format!("{base} {number}"), format!("{file_base} {number}"))
-            };
-            let saved = SavedFlow {
-                path: self.directory.join(format!("{file_name}.{EXTENSION}")),
-                outside_changes: 0,
-                id: id.clone(),
-                name,
-                schema_version: 1,
-                flow: flow.clone(),
-            };
-            let content = toml::to_string_pretty(&saved)?;
-
-            let mut file = match fs::File::create_new(&saved.path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            };
-
-            if let Err(error) = file.write_all(content.as_bytes()) {
-                drop(file);
-                let _ = fs::remove_file(&saved.path);
-                return Err(error.into());
-            }
-
-            let path = saved.path.clone();
-            self.flows.push(saved);
-            self.sort();
-            return Ok(path);
+        let (number, path, mut file) = claim_free_name(&self.directory, file_base, |path| {
+            fs::File::create_new(path)
+        })?;
+        let saved = SavedFlow {
+            path: path.clone(),
+            outside_changes: 0,
+            id: Uuid::new_v4().to_string(),
+            name: numbered(base, number),
+            schema_version: 1,
+            flow,
+        };
+        let written = toml::to_string_pretty(&saved)
+            .map_err(FlowLibraryError::from)
+            .and_then(|content| Ok(file.write_all(content.as_bytes())?));
+        if let Err(error) = written {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error);
         }
 
-        unreachable!()
+        self.flows.push(saved);
+        self.sort();
+        Ok(path)
     }
 
     /// Saves a copy of a flow next to it.
     pub fn duplicate(&mut self, path: &Path) -> Result<PathBuf, FlowLibraryError> {
         let saved = self.get(path).ok_or(FlowLibraryError::NotFound)?;
-        let name = format!("{} Copy", saved.name);
-        let flow = saved.flow.clone();
-
+        let (name, flow) = (format!("{} Copy", saved.name), saved.flow.clone());
         self.create(&name, flow)
     }
 
@@ -243,14 +214,10 @@ impl FlowLibrary {
         expected_id: &str,
         name: &str,
     ) -> Result<(), FlowLibraryError> {
-        let name = name.trim();
-        if !valid_name(name) {
-            return Err(FlowLibraryError::InvalidName);
-        }
-
+        let name = trim_name(name)?;
         let (saved, mut latest) = self.latest(path, expected_id)?;
         latest.name = name.to_owned();
-        write_atomically(path, toml::to_string_pretty(&latest)?.as_bytes())?;
+        write_atomically(path, &latest)?;
         take_latest(saved, latest);
         self.sort();
 
@@ -290,7 +257,7 @@ impl FlowLibrary {
 
         updated.flow = flow;
         updated.outside_changes = saved.outside_changes;
-        write_atomically(path, toml::to_string_pretty(&updated)?.as_bytes())?;
+        write_atomically(path, &updated)?;
         *saved = updated;
 
         Ok(())
@@ -340,7 +307,7 @@ pub fn move_flows_out_of_collections<'a>(
     let mut lock = None;
 
     for path in skipped {
-        if path.extension().and_then(|extension| extension.to_str()) != Some(EXTENSION) {
+        if !is_toml(path) {
             continue;
         }
 
@@ -361,10 +328,10 @@ pub fn move_flows_out_of_collections<'a>(
         // The app and CLI commands starting together move flows one at a
         // time. Without the lock, flows stay to move on the next start.
         if lock.is_none() {
-            match lock_moves(directory) {
-                Ok(file) => lock = Some(file),
-                Err(_) => break,
-            }
+            let Ok(file) = lock_moves(directory) else {
+                break;
+            };
+            lock = Some(file);
         }
 
         let stem = path
@@ -401,13 +368,23 @@ fn lock_moves(directory: &Path) -> io::Result<fs::File> {
 /// saved meanwhile, or moved by another start at the same time, keeps
 /// exactly one copy.
 pub(crate) fn move_flow(from: &Path, directory: &Path, stem: &str) -> io::Result<PathBuf> {
-    let to = match link_to_free_name(from, directory, stem) {
+    let link = |source: &Path| {
+        claim_free_name(directory, stem, |to| fs::hard_link(source, to)).map(|(_, to, ())| to)
+    };
+    let to = match link(from) {
         Ok(to) => to,
         Err(_) => {
-            let temporary = directory.join(format!(".request-eagle-{}.tmp", Uuid::new_v4()));
+            let temporary = directory.join(temp_name());
             let published = fs::copy(from, &temporary).and_then(|_| {
-                link_to_free_name(&temporary, directory, stem)
-                    .or_else(|_| rename_to_free_name(&temporary, directory, stem))
+                link(&temporary).or_else(|_| {
+                    // Unlike a link, a rename would replace a file created after the
+                    // check, so it is only for drives without links, while moves are locked.
+                    let to = free_names(directory, stem)
+                        .find(|to| !to.exists())
+                        .expect("names never run out");
+                    fs::rename(&temporary, &to)?;
+                    Ok(to)
+                })
             });
             let _ = fs::remove_file(&temporary);
             published?
@@ -422,20 +399,23 @@ pub(crate) fn move_flow(from: &Path, directory: &Path, stem: &str) -> io::Result
     } else {
         Err(io::Error::other("The flow changed while it was moved."))
     };
-    if let Err(error) = removed {
+    removed.inspect_err(|_| {
         let _ = fs::remove_file(&to);
-        return Err(error);
-    }
+    })?;
 
     Ok(to)
 }
 
-/// Links `from` as `stem.toml` in `directory`, or `stem 2.toml` and so on
-/// when the name is taken.
-fn link_to_free_name(from: &Path, directory: &Path, stem: &str) -> io::Result<PathBuf> {
-    for to in free_names(directory, stem) {
-        match fs::hard_link(from, &to) {
-            Ok(()) => return Ok(to),
+/// Tries `stem.toml`, `stem 2.toml`, `stem 3.toml` and so on in `directory`
+/// until `try_path` succeeds or fails with an error other than `AlreadyExists`.
+fn claim_free_name<T>(
+    directory: &Path,
+    stem: &str,
+    mut try_path: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(usize, PathBuf, T)> {
+    for (number, path) in (1..).zip(free_names(directory, stem)) {
+        match try_path(&path) {
+            Ok(value) => return Ok((number, path, value)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -444,24 +424,26 @@ fn link_to_free_name(from: &Path, directory: &Path, stem: &str) -> io::Result<Pa
     unreachable!()
 }
 
-/// Renames `from`, a file in `directory`, to the first name that no file
-/// has. Unlike a link, a rename would replace a file created after the
-/// check, so it is only for drives without links, while moves are locked.
-fn rename_to_free_name(from: &Path, directory: &Path, stem: &str) -> io::Result<PathBuf> {
-    let to = free_names(directory, stem)
-        .find(|to| !to.exists())
-        .expect("names never run out");
-    fs::rename(from, &to)?;
-
-    Ok(to)
+fn numbered(base: &str, number: usize) -> String {
+    if number == 1 {
+        base.to_owned()
+    } else {
+        format!("{base} {number}")
+    }
 }
 
 /// `stem.toml`, `stem 2.toml`, `stem 3.toml` and so on in `directory`.
 fn free_names(directory: &Path, stem: &str) -> impl Iterator<Item = PathBuf> {
-    (1..).map(move |number| match number {
-        1 => directory.join(format!("{stem}.{EXTENSION}")),
-        number => directory.join(format!("{stem} {number}.{EXTENSION}")),
-    })
+    (1..).map(move |number| directory.join(format!("{}.{EXTENSION}", numbered(stem, number))))
+}
+
+fn is_toml(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == EXTENSION)
+}
+
+fn temp_name() -> String {
+    format!(".request-eagle-{}.tmp", Uuid::new_v4())
 }
 
 fn read(path: &Path) -> Result<SavedFlow, FlowLibraryError> {
@@ -495,26 +477,29 @@ fn flow_changed(known: &SavedFlow, latest: &SavedFlow) -> bool {
 
 /// Replaces the file whole, so a write that fails midway leaves the previous
 /// flow.
-fn write_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
-    let temporary = path.with_file_name(format!(".request-eagle-{}.tmp", Uuid::new_v4()));
-    let result = (|| {
+fn write_atomically(path: &Path, saved: &SavedFlow) -> Result<(), FlowLibraryError> {
+    let content = toml::to_string_pretty(saved)?;
+    let temporary = path.with_file_name(temp_name());
+    let write = || -> io::Result<()> {
         let mut file = fs::File::create_new(&temporary)?;
-        file.write_all(content)?;
+        file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
-
         fs::rename(&temporary, path)
-    })();
+    };
 
-    if result.is_err() {
+    write().inspect_err(|_| {
         let _ = fs::remove_file(&temporary);
-    }
-
-    result
+    })?;
+    Ok(())
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.chars().any(char::is_control)
+fn trim_name(name: &str) -> Result<&str, FlowLibraryError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(FlowLibraryError::InvalidName);
+    }
+    Ok(name)
 }
 
 #[derive(Debug, Error)]

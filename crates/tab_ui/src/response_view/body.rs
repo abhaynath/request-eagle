@@ -3,23 +3,21 @@ use std::sync::Once;
 use gpui_kit::component::{
     button::*,
     highlighter::{LanguageConfig, LanguageRegistry},
-    input::{Editor, EditorState},
-    menu::{DropdownMenu, PopupMenuItem},
+    input::EditorState,
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::{
-    content::{Preview, ResponseContent},
-    hex::{HEX_LIMIT, hex_dump},
+    content::{HEX_LIMIT, Preview, ResponseContent, hex_dump},
     html::HtmlPreview,
     image::ImagePreview,
-    metadata::size_label,
     pdf::PdfPreview,
     search::BodySearch,
     view::{ResponseState, ResponseView},
     virtual_body::VirtualBody,
 };
+use crate::ui;
 
 /// How the response body is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +133,16 @@ impl Body {
             },
         }
     }
+
+    fn view(&self) -> AnyView {
+        match self {
+            Self::Raw { view, .. } => AnyView::from(view.clone()),
+            Self::Pretty(editor) => AnyView::from(editor.clone()),
+            Self::Html(preview) => AnyView::from(preview.clone()),
+            Self::Image(preview) => AnyView::from(preview.clone()),
+            Self::Pdf(preview) => AnyView::from(preview.clone()),
+        }
+    }
 }
 
 /// Cache the editor independently so selecting response details does not lay
@@ -143,19 +151,9 @@ pub(crate) struct ResponseBodyEditor(pub(crate) Entity<EditorState>);
 
 impl Render for ResponseBodyEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        Editor::new(&self.0)
+        ui::code_editor(&self.0, cx)
             .context_menu(|menu, _, _| crate::cite::field_menu(menu, false, true))
-            .h_full()
             .readonly(true)
-            .appearance(false)
-            .bordered(false)
-            .bg(cx
-                .theme()
-                .highlight_theme
-                .style
-                .editor_background
-                .unwrap_or_else(|| cx.theme().input_background()))
-            .text_sm()
             .aria_label("Response body")
     }
 }
@@ -180,6 +178,23 @@ impl ResponseView {
             _ => None,
         };
         let view = cx.entity().downgrade();
+        let format_button = if modes.len() > 1 {
+            ui::dropdown_button("response-format", mode.label())
+                .debug_selector(|| "response-format".into())
+        } else {
+            toolbar_button("response-format")
+                .disabled(true)
+                .label(mode.label())
+        };
+
+        let muted_fg = cx.theme().muted_foreground;
+        let muted = |selector: &'static str, text: SharedString| {
+            div()
+                .debug_selector(move || selector.into())
+                .text_xs()
+                .text_color(muted_fg)
+                .child(text)
+        };
 
         v_flex()
             .flex_1()
@@ -198,82 +213,47 @@ impl ResponseView {
                     .flex_none()
                     .h_8()
                     .gap_2()
-                    .child(
-                        Button::new("response-format")
-                            .debug_selector(|| "response-format".into())
-                            .disabled(modes.len() < 2)
-                            .ghost()
-                            .small()
-                            .label(mode.label())
-                            .when(modes.len() > 1, |button| button.icon(IconName::ChevronDown))
-                            .dropdown_menu(move |menu, _, _| {
-                                modes.iter().fold(menu, |menu, &option| {
-                                    let view = view.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(option.label())
-                                            .checked(option == mode)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = view.update(cx, |view, cx| {
-                                                    view.show(option, window, cx)
-                                                });
-                                            }),
-                                    )
-                                })
-                            }),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "response-kind".into())
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(match pages {
-                                Some(1) => "PDF · 1 page".into(),
-                                Some(pages) => format!("PDF · {pages} pages").into(),
-                                None => SharedString::from(content.label()),
-                            }),
-                    )
+                    .child(ui::choice_menu(
+                        format_button,
+                        modes
+                            .into_iter()
+                            .map(|option| (option, option.label().into()))
+                            .collect(),
+                        Some(mode),
+                        move |option, window, cx| {
+                            let _ = view.update(cx, |view, cx| view.show(option, window, cx));
+                        },
+                    ))
+                    .child(muted(
+                        "response-kind",
+                        match pages {
+                            Some(1) => "PDF · 1 page".into(),
+                            Some(pages) => format!("PDF · {pages} pages").into(),
+                            None => SharedString::from(content.label()),
+                        },
+                    ))
                     .when(content.raw_only && text, |row| {
-                        row.child(
-                            div()
-                                .debug_selector(|| "response-raw-only".into())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Large response · Raw only"),
-                        )
+                        row.child(muted(
+                            "response-raw-only",
+                            "Large response · Raw only".into(),
+                        ))
                     })
                     .when(mode == BodyMode::Hex && size > HEX_LIMIT, |row| {
-                        row.child(
-                            div()
-                                .debug_selector(|| "response-hex-limit".into())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "First {} of {} · Save to keep all of it",
-                                    size_label(HEX_LIMIT),
-                                    size_label(size)
-                                )),
-                        )
+                        row.child(muted(
+                            "response-hex-limit",
+                            format!(
+                                "First {} of {} · Save to keep all of it",
+                                ui::size_label(HEX_LIMIT),
+                                ui::size_label(size)
+                            )
+                            .into(),
+                        ))
                     })
                     .child(div().flex_1())
                     .when_some(self.saved.as_ref(), |row, saved| {
                         row.child(match saved {
-                            Ok(path) => {
-                                let path = path.clone();
-
-                                Button::new("response-saved")
-                                    .debug_selector(|| "response-saved".into())
-                                    .ghost()
-                                    .small()
-                                    .min_w_0()
-                                    .max_w(rems(16.))
-                                    .label(format!(
-                                        "Saved {}",
-                                        path.file_name().unwrap_or_default().to_string_lossy()
-                                    ))
-                                    .tooltip("Show in folder")
-                                    .on_click(move |_, _, cx| cx.reveal_path(&path))
-                                    .into_any_element()
-                            }
+                            Ok(path) => ui::saved_file_button("response-saved", path.clone())
+                                .into_any_element(),
                             Err(error) => div()
                                 .debug_selector(|| "response-save-error".into())
                                 .min_w_0()
@@ -286,36 +266,12 @@ impl ResponseView {
                     })
                     .when(text, |row| {
                         row.child(
-                            Button::new("response-wrap")
-                                .debug_selector(|| "response-wrap".into())
-                                .ghost()
-                                .small()
+                            toolbar_button("response-wrap")
                                 .label("Wrap")
                                 .selected(self.wrap)
                                 .accessibility_label("Toggle response line wrapping")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.wrap = !this.wrap;
-                                    match &this.state {
-                                        ResponseState::Received {
-                                            body: Body::Raw { view, .. },
-                                            ..
-                                        } => {
-                                            view.update(cx, |view, cx| {
-                                                view.set_wrap(this.wrap, cx)
-                                            });
-                                        }
-                                        ResponseState::Received {
-                                            body: Body::Pretty(editor),
-                                            ..
-                                        } => {
-                                            let editor = editor.read(cx).0.clone();
-                                            editor.update(cx, |editor, cx| {
-                                                editor.set_soft_wrap(this.wrap, window, cx)
-                                            });
-                                        }
-                                        _ => {}
-                                    }
-                                    cx.notify();
+                                    this.toggle_wrap(window, cx);
                                 })),
                         )
                     })
@@ -333,10 +289,7 @@ impl ResponseView {
                     })
                     .when(!content.binary || image.is_some(), |row| {
                         row.child(
-                            Button::new("response-copy")
-                                .debug_selector(|| "response-copy".into())
-                                .ghost()
-                                .small()
+                            toolbar_button("response-copy")
                                 .icon(IconName::Copy)
                                 .accessibility_label(if image.is_some() {
                                     "Copy image"
@@ -358,10 +311,7 @@ impl ResponseView {
                     })
                     .when(self.citable && (text || content.preview.is_some()), |row| {
                         row.child(
-                            Button::new("response-add-to-agent")
-                                .debug_selector(|| "response-add-to-agent".into())
-                                .ghost()
-                                .small()
+                            toolbar_button("response-add-to-agent")
                                 .icon(Icon::default().path("icons/sparkles.svg"))
                                 .accessibility_label("Add to Agent")
                                 .tooltip_with_action(
@@ -375,10 +325,7 @@ impl ResponseView {
                         )
                     })
                     .child(
-                        Button::new("response-save")
-                            .debug_selector(|| "response-save".into())
-                            .ghost()
-                            .small()
+                        toolbar_button("response-save")
                             .icon(Icon::default().path("icons/download.svg"))
                             .accessibility_label("Save response to a file")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -399,23 +346,7 @@ impl ResponseView {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(match body {
-                        Body::Raw { view, .. } => AnyView::from(view.clone())
-                            .cached(StyleRefinement::default().size_full())
-                            .into_any_element(),
-                        Body::Pretty(editor) => AnyView::from(editor.clone())
-                            .cached(StyleRefinement::default().size_full())
-                            .into_any_element(),
-                        Body::Html(preview) => AnyView::from(preview.clone())
-                            .cached(StyleRefinement::default().size_full())
-                            .into_any_element(),
-                        Body::Image(preview) => AnyView::from(preview.clone())
-                            .cached(StyleRefinement::default().size_full())
-                            .into_any_element(),
-                        Body::Pdf(preview) => AnyView::from(preview.clone())
-                            .cached(StyleRefinement::default().size_full())
-                            .into_any_element(),
-                    }),
+                    .child(body.view().cached(StyleRefinement::default().size_full())),
             )
             .into_any_element()
     }
@@ -438,6 +369,32 @@ impl ResponseView {
         self.mode = mode;
         cx.notify();
     }
+
+    fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wrap = !self.wrap;
+        match &self.state {
+            ResponseState::Received {
+                body: Body::Raw { view, .. },
+                ..
+            } => view.update(cx, |view, cx| view.set_wrap(self.wrap, cx)),
+            ResponseState::Received {
+                body: Body::Pretty(editor),
+                ..
+            } => {
+                let editor = editor.read(cx).0.clone();
+                editor.update(cx, |editor, cx| editor.set_soft_wrap(self.wrap, window, cx));
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+}
+
+fn toolbar_button(id: &'static str) -> Button {
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .ghost()
+        .small()
 }
 
 /// GPUI Kit has no XML grammar of its own.

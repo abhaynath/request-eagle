@@ -1,19 +1,16 @@
-use crate::{
-    variable_input::{VariableInput, VariableTarget, with_variables},
-    variables::VariableScope,
-};
+use super::controls::VariableField;
+use crate::{ui, variable_input::with_variables, variables::VariableScope};
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputState},
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 struct PathVariableRow {
     name: SharedString,
-    value: Entity<InputState>,
+    value: VariableField,
     description: Entity<InputState>,
-    completion: Entity<VariableInput>,
     _subscription: Subscription,
 }
 
@@ -96,35 +93,20 @@ impl PathVariables {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PathVariableRow {
-        let value = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Value")
-                .default_value(value.to_owned())
-        });
+        let value = VariableField::new("Value", value.to_owned(), self.scope.clone(), window, cx);
         let description = cx.new(|cx| InputState::new(window, cx).placeholder("Description"));
-        let completion = cx.new(|cx| {
-            VariableInput::new(
-                VariableTarget::Input(value.clone()),
-                self.scope.clone(),
-                window,
-                cx,
-            )
-        });
         let changed = name.to_owned();
-        let subscription = cx.subscribe(&value, move |_, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.emit(PathVariableChanged {
-                    name: changed.clone(),
-                    value: input.read(cx).value().to_string(),
-                });
-            }
+        let subscription = value.on_change_in(window, cx, move |_, value, _, cx| {
+            cx.emit(PathVariableChanged {
+                name: changed.clone(),
+                value: value.to_string(),
+            });
         });
 
         PathVariableRow {
             name: name.to_owned().into(),
             value,
             description,
-            completion,
             _subscription: subscription,
         }
     }
@@ -132,42 +114,12 @@ impl PathVariables {
 
 impl Render for PathVariables {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
+        ui::kv_frame(cx)
             .debug_selector(|| "path-variables-table".into())
-            .w_full()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius_tokens().lg)
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .h_8()
-                    .bg(cx.theme().table_head)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(cx.theme().muted_foreground)
-                    // Line the columns up with the Query Params table above.
-                    .child(div().w_9().flex_none())
-                    .children(["Key", "Value", "Description"].map(|label| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .px_2()
-                            .when(label != "Description", |cell| cell.border_r_1())
-                            .border_color(cx.theme().border)
-                            .flex()
-                            .items_center()
-                            .child(label)
-                    })),
-            )
+            // Line the columns up with the Query Params table above.
+            .child(ui::kv_header(true, &["Key", "Value", "Description"], cx))
             .children(self.rows.iter().enumerate().map(|(index, row)| {
-                h_flex()
-                    .id(("path-variable", row.value.entity_id()))
-                    .h_8()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .hover(|row| row.bg(cx.theme().table_hover))
+                ui::kv_row(("path-variable", row.value.input.entity_id()), cx)
                     .child(div().w_9().flex_none())
                     .child(
                         div()
@@ -190,31 +142,31 @@ impl Render for PathVariables {
                             ),
                     )
                     .children(
-                        [("value", &row.value), ("description", &row.description)].map(
-                            |(column, input)| {
-                                let field = Input::new(input)
-                                    .small()
-                                    .appearance(false)
-                                    .aria_label(format!("Path variable {} {column}", row.name));
+                        [
+                            ("value", &row.value.input),
+                            ("description", &row.description),
+                        ]
+                        .map(|(column, input)| {
+                            let field = Input::new(input)
+                                .small()
+                                .appearance(false)
+                                .aria_label(format!("Path variable {} {column}", row.name));
 
-                                div()
-                                    .debug_selector(move || {
-                                        format!("path-variables-{column}-{index}")
-                                    })
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .when(column == "value", |cell| cell.border_r_1())
-                                    .border_color(cx.theme().border)
-                                    .child(if column == "value" {
-                                        with_variables(&row.completion, field).into_any_element()
-                                    } else {
-                                        field.into_any_element()
-                                    })
-                            },
-                        ),
+                            div()
+                                .debug_selector(move || format!("path-variables-{column}-{index}"))
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .when(column == "value", |cell| cell.border_r_1())
+                                .border_color(cx.theme().border)
+                                .child(if column == "value" {
+                                    with_variables(&row.value.completion, field).into_any_element()
+                                } else {
+                                    field.into_any_element()
+                                })
+                        }),
                     )
             }))
     }

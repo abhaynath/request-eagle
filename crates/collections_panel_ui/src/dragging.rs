@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use collection::MovePlacement;
 use gpui_kit::{component::*, *};
@@ -14,12 +14,13 @@ pub(super) struct DraggedItem {
 
 impl Render for DraggedItem {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         div()
             .px_3()
             .py_1()
-            .rounded(cx.theme().radius_tokens().md)
-            .bg(cx.theme().sidebar_accent)
-            .text_color(cx.theme().sidebar_foreground)
+            .rounded(theme.radius_tokens().md)
+            .bg(theme.sidebar_accent)
+            .text_color(theme.sidebar_foreground)
             .text_sm()
             .child(self.label.clone())
     }
@@ -53,7 +54,42 @@ impl CollectionPanel {
         }
     }
 
-    pub(super) fn drop_placement(
+    pub(super) fn drop_on_row(
+        &mut self,
+        index: usize,
+        drag: &DraggedItem,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.owner != cx.entity_id() {
+            return;
+        }
+        // A quick drag may arrive without a separate hover event.
+        let Some(placement) = self.drop_placement(index, drag, bounds, window.mouse_position())
+        else {
+            return;
+        };
+
+        self.drop_target = None;
+        let target = self.tree.items[index].path.clone();
+        let Some(destination) = self.edit_collections(
+            "Could not move item",
+            |collections, cx| collections.move_entry(&drag.path, &target, placement, cx),
+            cx,
+        ) else {
+            return;
+        };
+
+        self.clear_transient_state();
+        self.reveal(&destination, Some((&drag.path, &destination)), window, cx);
+        if let Some(row) = self.selected_row() {
+            self.select_row(row, cx);
+        }
+        window.focus(&self.focus, cx);
+    }
+
+    fn drop_placement(
         &self,
         index: usize,
         drag: &DraggedItem,
@@ -62,21 +98,14 @@ impl CollectionPanel {
     ) -> Option<MovePlacement> {
         let item = &self.tree.items[index];
         let y = position.y - bounds.top();
-        // Dropping on an empty branch's placeholder moves into the branch.
-        let placement = if matches!(item.kind, ItemKind::Collection | ItemKind::Empty) {
-            MovePlacement::Inside
-        } else if item.is_branch() {
-            if y < bounds.size.height / 4. {
-                MovePlacement::Before
-            } else if y > bounds.size.height * 0.75 {
-                MovePlacement::After
-            } else {
-                MovePlacement::Inside
-            }
-        } else if y < bounds.size.height / 2. {
-            MovePlacement::Before
-        } else {
-            MovePlacement::After
+        let placement = match item.kind {
+            // Dropping on an empty branch's placeholder moves into the branch.
+            ItemKind::Collection | ItemKind::Empty => MovePlacement::Inside,
+            ItemKind::Folder if y < bounds.size.height / 4. => MovePlacement::Before,
+            ItemKind::Folder if y > bounds.size.height * 0.75 => MovePlacement::After,
+            ItemKind::Folder => MovePlacement::Inside,
+            ItemKind::Request(_) if y < bounds.size.height / 2. => MovePlacement::Before,
+            ItemKind::Request(_) => MovePlacement::After,
         };
         let parent = if placement == MovePlacement::Inside {
             item.path.as_path()
@@ -84,33 +113,5 @@ impl CollectionPanel {
             item.path.parent().unwrap()
         };
         (drag.path != item.path && !parent.starts_with(&drag.path)).then_some(placement)
-    }
-
-    pub(super) fn move_item(
-        &mut self,
-        source: &Path,
-        target: usize,
-        placement: MovePlacement,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.drop_target = None;
-        let target = self.tree.items[target].path.clone();
-        match self.collections.update(cx, |collections, cx| {
-            collections.move_entry(source, &target, placement, cx)
-        }) {
-            Ok(destination) => {
-                self.rename = None;
-                self.pending_delete = None;
-                self.error = None;
-                self.reveal(&destination, Some((source, &destination)), window, cx);
-                if let Some(row) = self.selected_row() {
-                    self.select_row(row, cx);
-                }
-                window.focus(&self.focus, cx);
-            }
-            Err(error) => self.error = Some(format!("Could not move item: {error}")),
-        }
-        cx.notify();
     }
 }

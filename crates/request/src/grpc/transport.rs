@@ -183,14 +183,9 @@ async fn handshake(
 
 /// Whether a TLS handshake failed because the server answered without TLS.
 fn answered_without_tls(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source()).any(|error| {
-        let tls_error = error
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-            .and_then(|error| error.downcast_ref::<rustls::Error>());
-
+    crate::error::error_chain(error).any(|error| {
         matches!(
-            tls_error,
+            crate::error::find_rustls_error(error),
             Some(rustls::Error::InvalidMessage(
                 rustls::InvalidMessage::InvalidContentType
             ))
@@ -200,18 +195,16 @@ fn answered_without_tls(error: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Include each source, since transport errors wrap the useful cause.
 pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
+    let mut message = String::new();
 
-    while let Some(cause) = source {
+    for cause in crate::error::error_chain(error) {
         let cause = cause.to_string();
-
-        if !message.contains(&cause) {
+        if message.is_empty() {
+            message = cause;
+        } else if !message.contains(&cause) {
             message.push_str(": ");
             message.push_str(&cause);
         }
-
-        source = source.and_then(std::error::Error::source);
     }
 
     message

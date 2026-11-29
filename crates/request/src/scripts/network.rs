@@ -91,27 +91,24 @@ impl<'js> Network<'js> {
                 let body = input.body.map(bytes::Bytes::from);
                 let started = Instant::now();
                 let sent = send(&http, &mut request, body, None);
-                let response = with_timeout(timeout, None, sent)
-                    .await
-                    .map_err(|error| match error {
-                        ExecutionError::Timeout { timeout } => {
-                            format!("Script HTTP request timed out after {timeout:?}")
-                        }
-                        error => error.to_string(),
-                    });
+                let response =
+                    with_timeout(timeout, None, sent)
+                        .await
+                        .map_err(|error| match error {
+                            ExecutionError::Timeout { timeout } => {
+                                format!("Script HTTP request timed out after {timeout:?}")
+                            }
+                            error => error.to_string(),
+                        });
                 let result = response.and_then(|(response, _, _)| {
                     let total = response_bytes.get().saturating_add(response.body.len());
                     response_bytes.set(total);
                     if total > TOTAL_RESPONSE_BYTES {
                         return Err("Script HTTP responses exceed the 16 MiB phase limit".into());
                     }
-                    Ok(json!({
-                    "code": response.status.as_u16(),
-                    "status": response.status.canonical_reason().unwrap_or(""),
-                    "responseTime": started.elapsed().as_secs_f64() * 1000.,
-                    "headers": response.headers.iter().map(|(key, value)| (key.as_str(), String::from_utf8_lossy(value.as_bytes()))).collect::<Vec<_>>(),
-                    "body": String::from_utf8_lossy(&response.body),
-                    }).to_string())
+                    let mut value = super::runtime::response_json(&response, started.elapsed());
+                    value["body"] = json!(String::from_utf8_lossy(&response.body));
+                    Ok(value.to_string())
                 });
                 (resolve, reject, result)
             }));

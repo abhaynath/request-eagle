@@ -206,6 +206,25 @@ impl HttpRequest {
 
         Ok(Some(bytes))
     }
+
+    /// Transform every text field of the request that may hold `{{variables}}`
+    /// (except `path_variables`, which callers handle specially).
+    pub(crate) fn map_texts<E>(
+        &mut self,
+        mut map: impl FnMut(&str) -> Result<String, E>,
+    ) -> Result<(), E> {
+        self.path = map(&self.path)?;
+        for field in self.headers.iter_mut().chain(self.query.iter_mut()) {
+            field.key = map(&field.key)?;
+            field.value = map(&field.value)?;
+        }
+        self.auth.resolve_with(&mut map)?;
+        if let Some(body) = &mut self.body {
+            body.map_texts(false, &mut map)?;
+        }
+
+        Ok(())
+    }
 }
 
 impl From<HttpRequest> for Request {
@@ -268,6 +287,7 @@ impl From<WebSocketRequest> for Request {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Method {
     #[default]
@@ -294,9 +314,34 @@ impl Method {
     }
 }
 
+impl std::str::FromStr for Method {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const ALL: [Method; 7] = [
+            Method::Get,
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Head,
+            Method::Options,
+        ];
+
+        ALL.into_iter()
+            .find(|method| method.as_str().eq_ignore_ascii_case(text))
+            .ok_or_else(|| format!("unsupported HTTP method: {text}"))
+    }
+}
+
 /// A row of a request's parameters, headers or gRPC metadata. A row that is
 /// switched off stays with the request but is not sent.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "FieldSchema")
+)]
 #[serde(from = "SavedField", into = "SavedField")]
 pub struct Field {
     pub key: String,
@@ -323,6 +368,11 @@ impl Field {
             .map(|field| (field.key.as_str(), field.value.as_str()))
     }
 
+    /// Whether an enabled row has a key matching `name` ASCII case-insensitively.
+    pub fn has_ignore_ascii_case(fields: &[Self], name: &str) -> bool {
+        Self::enabled(fields).any(|(key, _)| key.eq_ignore_ascii_case(name))
+    }
+
     /// The rows that are sent, as the pairs a URL's query or a form holds.
     pub fn pairs(fields: &[Self]) -> Vec<(String, String)> {
         Self::enabled(fields)
@@ -340,6 +390,7 @@ impl<K: Into<String>, V: Into<String>> From<(K, V)> for Field {
 /// Enabled rows without a description keep the `[key, value]` form that
 /// earlier versions wrote.
 #[derive(Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 enum SavedField {
     Pair(String, String),
@@ -347,8 +398,10 @@ enum SavedField {
         key: String,
         value: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
         disabled: bool,
         #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[cfg_attr(feature = "schema", schemars(extend("default" = "")))]
         description: String,
     },
 }

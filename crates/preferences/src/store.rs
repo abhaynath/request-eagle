@@ -1,40 +1,34 @@
-use crate::credentials::{CredentialStore, NativeCredentialStore, ProxyCredentials, Secret};
-use crate::file::{persist, read_document};
-use crate::{ClientCertificate, Preferences, ProxyPreferences};
-
-use anyhow::{Context as _, Result, anyhow, bail};
-use gpui_kit::{App, Global, Task};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
+
+use anyhow::{Context as _, Result, bail};
+use gpui_kit::{App, AsyncApp, Global, Task};
 use uuid::Uuid;
+
+use crate::credentials::{
+    self, ProxyCredentials, Secret, decode_proxy_credentials, encode_proxy_credentials,
+    read_passphrase,
+};
+use crate::file::{
+    apply_passphrase, has_proxy_credentials, persist, prepare_certificate, read_document,
+};
+use crate::{ClientCertificate, Preferences, ProxyMode, ProxyPreferences};
+
+const PROXY_RECOVERY_HINT: &str = ". Enter them again in Settings > Proxy.";
 
 impl Global for Preferences {}
 
+#[derive(Default)]
 struct Storage {
     path: Option<PathBuf>,
     load_error: Option<String>,
     credential_error: Option<String>,
     legacy_credentials: bool,
-    credentials: Rc<dyn CredentialStore>,
     proxy_writes: Rc<async_lock::Mutex<()>>,
     proxy_revision: u64,
-}
-
-impl Default for Storage {
-    fn default() -> Self {
-        Self {
-            path: None,
-            load_error: None,
-            credential_error: None,
-            legacy_credentials: false,
-            credentials: Rc::new(NativeCredentialStore),
-            proxy_writes: Rc::default(),
-            proxy_revision: 0,
-        }
-    }
 }
 
 impl Global for Storage {}
@@ -77,8 +71,7 @@ pub fn load(directory: impl AsRef<Path>, cx: &mut App) -> Task<Result<()>> {
             return Task::ready(Err(error));
         }
     };
-    let proxy = &preferences.request.proxy;
-    let legacy = !proxy.username.is_empty() || !proxy.password.is_empty();
+    let legacy = has_proxy_credentials(&preferences.request.proxy);
     let id = preferences.proxy_credentials_id.clone();
     let passphrases = preferences
         .request
@@ -92,32 +85,32 @@ pub fn load(directory: impl AsRef<Path>, cx: &mut App) -> Task<Result<()>> {
 
     cx.spawn(async move |cx| {
         // A certificate whose passphrase is unavailable explains it when used.
-        for id in passphrases {
-            let task = cx.update(|cx| {
-                let credentials = &cx.global::<Storage>().credentials;
-                credentials.read(Secret::CertificatePassphrase, &id, cx)
-            });
-            let passphrase = task
-                .await
-                .ok()
-                .flatten()
-                .and_then(|passphrase| String::from_utf8(passphrase).ok());
+        if !passphrases.is_empty() {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut loaded = Vec::with_capacity(passphrases.len());
+                    for id in passphrases {
+                        let passphrase = read_passphrase(&id).await;
+                        loaded.push((id, passphrase));
+                    }
+                    loaded
+                })
+                .await;
 
             cx.update(|cx| {
-                let mut preferences = cx.global::<Preferences>().clone();
-                let certificate = preferences
-                    .request
-                    .client_certificates
-                    .iter_mut()
-                    .find(|certificate| certificate.id == id);
-
-                if let Some(certificate) = certificate {
-                    match passphrase {
-                        Some(passphrase) => certificate.passphrase = passphrase,
-                        None => certificate.passphrase_unavailable = true,
+                mutate_preferences(cx, |preferences| {
+                    for (id, passphrase) in loaded {
+                        if let Some(certificate) = preferences
+                            .request
+                            .client_certificates
+                            .iter_mut()
+                            .find(|certificate| certificate.id == id)
+                        {
+                            apply_passphrase(certificate, passphrase);
+                        }
                     }
-                    cx.set_global(preferences);
-                }
+                });
             });
         }
 
@@ -127,23 +120,14 @@ pub fn load(directory: impl AsRef<Path>, cx: &mut App) -> Task<Result<()>> {
                 cx.update(|cx| update_proxy(cx.global::<Preferences>().request.proxy.clone(), cx));
             task.await
         } else if let Some(id) = id {
-            let task = cx.update(|cx| {
-                cx.global::<Storage>()
-                    .credentials
-                    .read(Secret::ProxyCredentials, &id, cx)
-            });
-            match decode_credentials(task.await) {
-                Ok(credentials) => {
-                    cx.update(|cx| {
-                        let mut preferences = cx.global::<Preferences>().clone();
+            read_proxy_credentials(id, cx).await.map(|credentials| {
+                cx.update(|cx| {
+                    mutate_preferences(cx, |preferences| {
                         preferences.request.proxy.username = credentials.username;
                         preferences.request.proxy.password = credentials.password;
-                        cx.set_global(preferences);
                     });
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
+                });
+            })
         } else {
             Ok(())
         };
@@ -151,9 +135,9 @@ pub fn load(directory: impl AsRef<Path>, cx: &mut App) -> Task<Result<()>> {
         if let Err(error) = &result {
             cx.update(|cx| {
                 cx.global_mut::<Storage>().credential_error = Some(error.to_string());
-                let mut preferences = cx.global::<Preferences>().clone();
-                preferences.request.proxy.credentials_unavailable = true;
-                cx.set_global(preferences);
+                mutate_preferences(cx, |preferences| {
+                    preferences.request.proxy.credentials_unavailable = true;
+                });
             });
         }
 
@@ -165,19 +149,13 @@ pub fn load(directory: impl AsRef<Path>, cx: &mut App) -> Task<Result<()>> {
 /// update_proxy so that keyring access never blocks the UI thread.
 pub fn update(cx: &mut App, change: impl FnOnce(&mut Preferences)) -> Result<()> {
     init(cx);
-    check_load_error(cx)?;
+    check_writable(cx)?;
 
     let previous = cx.global::<Preferences>();
     let mut preferences = previous.clone();
     change(&mut preferences);
 
     if let Some(path) = &cx.global::<Storage>().path {
-        if cx.global::<Storage>().legacy_credentials {
-            bail!(
-                "Unlock your credential store and retry in Settings > Proxy before saving preferences."
-            );
-        }
-
         if preferences.request.proxy != previous.request.proxy {
             bail!("Proxy settings must be saved through the credential store.");
         }
@@ -216,13 +194,12 @@ pub fn update_proxy(mut proxy: ProxyPreferences, cx: &mut App) -> Task<Result<()
         }
 
         let result: Result<()> = async {
-            let (previous, path, credentials, legacy) = cx.update(|cx| {
+            let (previous, path, legacy) = cx.update(|cx| {
                 check_load_error(cx)?;
                 let storage = cx.global::<Storage>();
                 Ok::<_, anyhow::Error>((
                     cx.global::<Preferences>().clone(),
                     storage.path.clone(),
-                    storage.credentials.clone(),
                     storage.legacy_credentials,
                 ))
             })?;
@@ -240,11 +217,9 @@ pub fn update_proxy(mut proxy: ProxyPreferences, cx: &mut App) -> Task<Result<()
                 proxy.credentials_unavailable = false;
                 changed = false;
             } else if old_proxy.credentials_unavailable && !changed && !legacy {
-                if proxy.mode == crate::ProxyMode::Custom && proxy.authentication {
-                    if let Some(id) = &previous.proxy_credentials_id {
-                        let task =
-                            cx.update(|cx| credentials.read(Secret::ProxyCredentials, id, cx));
-                        let restored = decode_credentials(task.await)?;
+                if proxy.mode == ProxyMode::Custom && proxy.authentication {
+                    if let Some(id) = previous.proxy_credentials_id.clone() {
+                        let restored = read_proxy_credentials(id, cx).await?;
                         proxy.username = restored.username;
                         proxy.password = restored.password;
                     }
@@ -255,7 +230,7 @@ pub fn update_proxy(mut proxy: ProxyPreferences, cx: &mut App) -> Task<Result<()
             } else {
                 proxy.credentials_unavailable = false;
             }
-            proxy.validate().map_err(|error| anyhow!(error))?;
+            proxy.validate().map_err(anyhow::Error::msg)?;
 
             if proxy == previous.request.proxy && !legacy {
                 return Ok(());
@@ -263,31 +238,21 @@ pub fn update_proxy(mut proxy: ProxyPreferences, cx: &mut App) -> Task<Result<()
 
             // Restoration above reuses the same entry.
             changed |= legacy;
+            let staged = (changed && path.is_some() && has_proxy_credentials(&proxy))
+                .then(|| Uuid::new_v4().to_string());
             let new_id = if changed && path.is_some() {
-                if proxy.username.is_empty() && proxy.password.is_empty() {
-                    None
-                } else {
-                    Some(Uuid::new_v4().to_string())
-                }
+                staged.clone()
             } else {
                 previous.proxy_credentials_id.clone()
             };
-            let staged = changed && path.is_some() && new_id.is_some();
 
-            if staged {
-                let secret = serde_json::to_vec(&ProxyCredentials {
-                    username: proxy.username.clone(),
-                    password: proxy.password.clone(),
-                })?;
-                let task = cx.update(|cx| {
-                    credentials.write(
-                        Secret::ProxyCredentials,
-                        new_id.as_ref().unwrap(),
-                        &secret,
-                        cx,
-                    )
-                });
-                task.await?;
+            if let Some(id) = staged.clone() {
+                let secret = encode_proxy_credentials(&proxy)?;
+                cx.background_executor()
+                    .spawn(async move {
+                        credentials::write(Secret::ProxyCredentials, &id, &secret).await
+                    })
+                    .await?;
             }
 
             let saved = cx.update(|cx| {
@@ -309,30 +274,25 @@ pub fn update_proxy(mut proxy: ProxyPreferences, cx: &mut App) -> Task<Result<()
                 Ok(())
             });
 
-            if saved.is_err() && staged {
-                let _ = cx
-                    .update(|cx| {
-                        credentials.delete(Secret::ProxyCredentials, new_id.as_ref().unwrap(), cx)
-                    })
-                    .await;
-            } else if saved.is_ok()
-                && previous.proxy_credentials_id != new_id
-                && let Some(id) = &previous.proxy_credentials_id
+            if saved.is_err() {
+                if let Some(id) = staged {
+                    let _ = delete_secret(Secret::ProxyCredentials, id, cx).await;
+                }
+            } else if previous.proxy_credentials_id != new_id
+                && let Some(id) = previous.proxy_credentials_id
+                && delete_secret(Secret::ProxyCredentials, id, cx)
+                    .await
+                    .is_err()
             {
                 // The new reference is already durable. Cleanup failures must
                 // not roll it back; any orphan remains encrypted in the keyring.
-                if cx
-                    .update(|cx| credentials.delete(Secret::ProxyCredentials, id, cx))
-                    .await
-                    .is_err()
-                {
-                    eprintln!("Could not remove an unused encrypted proxy credential entry");
-                }
+                eprintln!("Could not remove an unused encrypted proxy credential entry");
             }
 
             saved
         }
         .await;
+
         cx.update(|cx| {
             if let Err(error) = &result {
                 cx.global_mut::<Storage>().credential_error = Some(error.to_string());
@@ -354,52 +314,34 @@ pub fn update_proxy(mut proxy: ProxyPreferences, cx: &mut App) -> Task<Result<()
 
 /// Check a client certificate's files, then save it under a new ID. Its
 /// passphrase goes to the OS credential store before the preferences refer to it.
-pub fn add_client_certificate(
-    mut certificate: ClientCertificate,
-    cx: &mut App,
-) -> Task<Result<()>> {
+pub fn add_client_certificate(certificate: ClientCertificate, cx: &mut App) -> Task<Result<()>> {
     init(cx);
 
-    let checked = check_writable(cx)
-        .and_then(|()| certificate.validate().map_err(|error| anyhow!(error)))
-        .and_then(|()| Ok(certificate.files.clone().absolute()?));
-    match checked {
-        Ok(files) => certificate.files = files,
+    let certificate = match check_writable(cx).and_then(|()| prepare_certificate(certificate)) {
+        Ok(certificate) => certificate,
         Err(error) => return Task::ready(Err(error)),
-    }
+    };
 
-    certificate.id = Uuid::new_v4().to_string();
-    certificate.host = certificate.host.trim().to_owned();
-    certificate.has_passphrase = !certificate.passphrase.is_empty();
-    certificate.passphrase_unavailable = false;
-
-    let storage = cx.global::<Storage>();
-    let path = storage.path.clone();
-    let credentials = storage.credentials.clone();
+    let path = cx.global::<Storage>().path.clone();
     let staged = certificate.has_passphrase && path.is_some();
 
     cx.spawn(async move |cx| {
         // Reading and decrypting the files must not block the UI.
-        let (certificate, checked) = cx
+        let certificate = cx
             .background_executor()
             .spawn(async move {
-                let checked = certificate.check();
-                (certificate, checked)
+                certificate.check().map_err(anyhow::Error::msg)?;
+                if staged {
+                    credentials::write(
+                        Secret::CertificatePassphrase,
+                        &certificate.id,
+                        certificate.passphrase.as_bytes(),
+                    )
+                    .await?;
+                }
+                Ok::<_, anyhow::Error>(certificate)
             })
-            .await;
-        checked.map_err(|error| anyhow!(error))?;
-
-        if staged {
-            let write = cx.update(|cx| {
-                credentials.write(
-                    Secret::CertificatePassphrase,
-                    &certificate.id,
-                    certificate.passphrase.as_bytes(),
-                    cx,
-                )
-            });
-            write.await?;
-        }
+            .await?;
 
         let id = certificate.id.clone();
         let saved = cx.update(|cx| {
@@ -418,9 +360,7 @@ pub fn add_client_certificate(
         });
 
         if saved.is_err() && staged {
-            let _ = cx
-                .update(|cx| credentials.delete(Secret::CertificatePassphrase, &id, cx))
-                .await;
+            let _ = delete_secret(Secret::CertificatePassphrase, id, cx).await;
         }
 
         saved
@@ -442,20 +382,20 @@ pub fn remove_client_certificate(id: &str, cx: &mut App) -> Result<()> {
         return Ok(());
     };
     let removed = certificates.remove(index);
-    let storage = cx.global::<Storage>();
 
-    if let Some(path) = &storage.path {
+    if let Some(path) = &cx.global::<Storage>().path {
         persist(path, &preferences)?;
 
         if removed.has_passphrase {
             // The preferences no longer refer to it, so a failure leaves only
             // an unused encrypted entry.
-            let delete = storage
-                .credentials
-                .delete(Secret::CertificatePassphrase, id, cx);
+            let id = id.to_owned();
             cx.background_executor()
                 .spawn(async move {
-                    if delete.await.is_err() {
+                    if credentials::delete(Secret::CertificatePassphrase, &id)
+                        .await
+                        .is_err()
+                    {
                         eprintln!("Could not remove an unused certificate passphrase entry");
                     }
                 })
@@ -470,15 +410,13 @@ pub fn remove_client_certificate(id: &str, cx: &mut App) -> Result<()> {
 /// The values of an agent's environment variables, by name, from the OS
 /// credential store.
 pub fn agent_environment(provider: &str, cx: &App) -> Task<Result<BTreeMap<String, String>>> {
-    let Some(storage) = cx.try_global::<Storage>() else {
+    if cx.try_global::<Storage>().is_none() {
         return Task::ready(Ok(BTreeMap::new()));
-    };
-    let read = storage
-        .credentials
-        .read(Secret::AgentEnvironment, provider, cx);
+    }
 
+    let provider = provider.to_owned();
     cx.background_executor().spawn(async move {
-        match read.await? {
+        match credentials::read(Secret::AgentEnvironment, &provider).await? {
             Some(secret) => serde_json::from_slice(&secret)
                 .context("The agent's saved environment variables could not be decoded"),
             None => Ok(BTreeMap::new()),
@@ -498,15 +436,21 @@ pub fn update_agent_environment(
         return Task::ready(Err(error));
     }
 
-    let credentials = cx.global::<Storage>().credentials.clone();
-    let write = if variables.is_empty() {
-        credentials.delete(Secret::AgentEnvironment, provider, cx)
+    let secret = if variables.is_empty() {
+        None
     } else {
         match serde_json::to_vec(&variables) {
-            Ok(secret) => credentials.write(Secret::AgentEnvironment, provider, &secret, cx),
+            Ok(secret) => Some(secret),
             Err(error) => return Task::ready(Err(error.into())),
         }
     };
+    let target = provider.to_owned();
+    let write = cx.background_executor().spawn(async move {
+        match secret {
+            Some(secret) => credentials::write(Secret::AgentEnvironment, &target, &secret).await,
+            None => credentials::delete(Secret::AgentEnvironment, &target).await,
+        }
+    });
     let provider = provider.to_owned();
 
     cx.spawn(async move |cx| {
@@ -522,6 +466,24 @@ pub fn update_agent_environment(
             })
         })
     })
+}
+
+fn mutate_preferences(cx: &mut App, change: impl FnOnce(&mut Preferences)) {
+    let mut preferences = cx.global::<Preferences>().clone();
+    change(&mut preferences);
+    cx.set_global(preferences);
+}
+
+fn read_proxy_credentials(id: String, cx: &AsyncApp) -> Task<Result<ProxyCredentials>> {
+    cx.background_executor().spawn(async move {
+        let secret = credentials::read(Secret::ProxyCredentials, &id).await?;
+        decode_proxy_credentials(secret, PROXY_RECOVERY_HINT)
+    })
+}
+
+fn delete_secret(secret: Secret, id: String, cx: &AsyncApp) -> Task<Result<()>> {
+    cx.background_executor()
+        .spawn(async move { credentials::delete(secret, &id).await })
 }
 
 /// Whether preferences can be saved now. Legacy proxy credentials must reach
@@ -543,13 +505,4 @@ fn check_load_error(cx: &App) -> Result<()> {
         bail!("{error}. Fix the preferences file and reload before saving changes.");
     }
     Ok(())
-}
-
-fn decode_credentials(result: Result<Option<Vec<u8>>>) -> Result<ProxyCredentials> {
-    let secret = result?.context("Saved proxy credentials are missing from the keyring. Enter them again in Settings > Proxy.")?;
-    serde_json::from_slice(&secret).map_err(|_| {
-        anyhow!(
-            "Saved proxy credentials could not be decoded. Enter them again in Settings > Proxy."
-        )
-    })
 }

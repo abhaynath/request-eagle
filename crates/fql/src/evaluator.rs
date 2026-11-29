@@ -4,6 +4,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    cmp::Ordering,
     collections::HashMap,
     rc::{Rc, Weak},
 };
@@ -11,10 +12,10 @@ use std::{
 use indexmap::IndexMap;
 use typed_arena::Arena;
 
-use crate::ast::{Group, Kind, Lambda, Node, Operator};
+use crate::ast::{Kind, Lambda, Node, Operator};
 use crate::error::{Error, Result};
 use crate::functions;
-use crate::value::{Frame, Function, Items, Object, Tuple, Value, equal, format_number};
+use crate::value::{Frame, Function, Items, Object, Text, Tuple, Value, equal, format_number};
 
 /// How deeply evaluation may nest, which stops a recursive function that
 /// never returns. Tail calls do not count.
@@ -162,6 +163,18 @@ impl<'a> Evaluation<'a> {
         })
     }
 
+    fn evaluate_item(
+        &self,
+        node: &'a Node,
+        item: &Value<'a>,
+        env: &Rc<Frame<'a>>,
+    ) -> Result<Value<'a>> {
+        match item {
+            Value::Tuple(tuple) => self.evaluate(node, &tuple.context, &tuple_frame(env, tuple)),
+            item => self.evaluate(node, item, env),
+        }
+    }
+
     fn evaluate_node(
         &self,
         node: &'a Node,
@@ -171,25 +184,37 @@ impl<'a> Evaluation<'a> {
         self.enter(node.position)?;
         let result = self.evaluate_kind(node, input, env);
         self.leave();
-        let mut result = result.map_err(|error| error.or_at(node.position))?;
-
-        for predicate in &node.predicates {
-            result = self.filter(predicate, result, env)?;
-        }
+        let mut result = self.apply_filters(
+            &node.predicates,
+            result.map_err(|error| error.or_at(node.position))?,
+            env,
+        )?;
         if !matches!(node.kind, Kind::Path { .. })
-            && let Some(group) = &node.group
+            && let Some(pairs) = &node.group
         {
-            result = self.group(group, result, env)?;
+            result = self.group(pairs, result, env)?;
         }
 
         if node.keep_array
-            && let Value::Array(array) = &mut result
+            && let Some(array) = result.array_mut()
             && array.sequence
         {
             array.keep_singleton = true;
         }
 
         Ok(result.collapse())
+    }
+
+    fn apply_filters(
+        &self,
+        predicates: &'a [Node],
+        mut value: Value<'a>,
+        env: &Rc<Frame<'a>>,
+    ) -> Result<Value<'a>> {
+        for predicate in predicates {
+            value = self.filter(predicate, value, env)?;
+        }
+        Ok(value)
     }
 
     fn evaluate_kind(
@@ -204,17 +229,12 @@ impl<'a> Evaluation<'a> {
                 keep_singleton,
             } => self.path(node, steps, *keep_singleton, input, env)?,
             Kind::Name(name) => lookup(input, name),
-            Kind::String(text) => Value::String(crate::value::Text::Borrowed(text)),
+            Kind::String(text) => Value::String(Text::Borrowed(text)),
             Kind::Number(number) => Value::Number(*number),
             Kind::Bool(value) => Value::Bool(*value),
             Kind::Null => Value::Null,
             Kind::Variable(name) => match name.as_str() {
-                "" => match input {
-                    Value::Array(array) if array.outer_wrapper => {
-                        array.get(0).unwrap_or(Value::Undefined)
-                    }
-                    input => input.clone(),
-                },
+                "" => input.unwrap_outer(),
                 name => env
                     .lookup(name)
                     .or_else(|| {
@@ -242,8 +262,7 @@ impl<'a> Evaluation<'a> {
                 for item in items {
                     match &item.kind {
                         Kind::Range(start, end) => {
-                            let range = self.range(start, end, input, env)?;
-                            values.extend(range);
+                            values.extend(self.range(start, end, input, env)?)
                         }
                         // A nested array constructor stays one item.
                         Kind::Array(_) => {
@@ -252,19 +271,16 @@ impl<'a> Evaluation<'a> {
                                 values.push(value);
                             }
                         }
-                        _ => {
-                            let value = self.evaluate(item, input, env)?;
-                            match value {
-                                Value::Undefined => {}
-                                Value::Array(array) => values.extend(array.iter()),
-                                value => values.push(value),
-                            }
-                        }
+                        _ => match self.evaluate(item, input, env)? {
+                            Value::Undefined => {}
+                            Value::Array(array) => values.extend(array.iter()),
+                            value => values.push(value),
+                        },
                     }
                 }
                 let mut array = Value::array(values);
                 if node.cons_array
-                    && let Value::Array(array) = &mut array
+                    && let Some(array) = array.array_mut()
                 {
                     array.cons = true;
                 }
@@ -280,8 +296,7 @@ impl<'a> Evaluation<'a> {
                 then,
                 otherwise,
             } => {
-                let condition = self.evaluate(condition, input, env)?;
-                if condition.truthy() == Some(true) {
+                if self.evaluate(condition, input, env)?.is_truthy() {
                     self.evaluate(then, input, env)?
                 } else if let Some(otherwise) = otherwise {
                     self.evaluate(otherwise, input, env)?
@@ -291,13 +306,11 @@ impl<'a> Evaluation<'a> {
             }
             Kind::Block(expressions) => {
                 let frame = Frame::child(env);
-                let mut result = Ok(Value::Undefined);
-                for expression in expressions {
-                    result = self.evaluate(expression, input, &frame);
-                    if result.is_err() {
-                        break;
-                    }
-                }
+                let result = expressions
+                    .iter()
+                    .try_fold(Value::Undefined, |_, expression| {
+                        self.evaluate(expression, input, &frame)
+                    });
                 self.close(frame);
                 result?
             }
@@ -306,11 +319,8 @@ impl<'a> Evaluation<'a> {
                 env.assign(name, value.clone());
                 value
             }
-            Kind::Call {
-                procedure,
-                arguments,
-            } => self.call(procedure, arguments, input, env, None, node.position)?,
-            Kind::Placeholder => Value::Undefined,
+            Kind::Call { .. } => self.call(node, None, None, input, env)?,
+            Kind::Placeholder | Kind::IndexBind(_) => Value::Undefined,
             Kind::Lambda(definition) => Value::function(Function::Lambda {
                 definition,
                 environment: env.clone(),
@@ -318,7 +328,6 @@ impl<'a> Evaluation<'a> {
             }),
             Kind::Apply { lhs, rhs } => self.apply_operator(lhs, rhs, input, env, node.position)?,
             Kind::Sort(terms) => self.sort(terms, input.items(), env, node.position)?,
-            Kind::IndexBind(_) => Value::Undefined,
             Kind::Transform { .. } => Value::function(Function::Transform {
                 node,
                 environment: env.clone(),
@@ -350,21 +359,13 @@ impl<'a> Evaluation<'a> {
                 if !matches!(&function, Value::Function(function) if matches!(**function, Function::Lambda { .. }))
                 {
                     return self
-                        .call_with(
-                            function,
-                            procedure,
-                            arguments,
-                            input,
-                            env,
-                            None,
-                            node.position,
-                        )
+                        .call(node, Some(function), None, input, env)
                         .map(Outcome::Value);
                 }
-                let mut values = Vec::with_capacity(arguments.len());
-                for argument in arguments {
-                    values.push(self.evaluate(argument, input, env)?);
-                }
+                let values = arguments
+                    .iter()
+                    .map(|argument| self.evaluate(argument, input, env))
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(Outcome::TailCall(function, values))
             }
             Kind::Condition {
@@ -372,8 +373,7 @@ impl<'a> Evaluation<'a> {
                 then,
                 otherwise,
             } => {
-                let condition = self.evaluate(condition, input, env)?;
-                if condition.truthy() == Some(true) {
+                if self.evaluate(condition, input, env)?.is_truthy() {
                     self.evaluate_tail(then, input, env)
                 } else if let Some(otherwise) = otherwise {
                     self.evaluate_tail(otherwise, input, env)
@@ -428,8 +428,7 @@ impl<'a> Evaluation<'a> {
             }
 
             if let Some(current) = tuples.take() {
-                let next = self.tuple_step(step, current, env)?;
-                tuples = Some(next);
+                tuples = Some(self.tuple_step(step, current, env)?);
                 continue;
             }
 
@@ -451,10 +450,10 @@ impl<'a> Evaluation<'a> {
         }
 
         if let Some(tuples) = tuples {
-            result = Value::sequence(tuples.iter().map(|tuple| tuple.context.clone()).collect());
-            if let Some(group) = &node.group {
-                return self.group_tuples(group, tuples, env);
+            if let Some(pairs) = &node.group {
+                return self.group_tuples(pairs, tuples, env);
             }
+            result = Value::sequence(tuples.iter().map(|tuple| tuple.context.clone()).collect());
         }
 
         if keep_singleton {
@@ -466,13 +465,13 @@ impl<'a> Evaluation<'a> {
                 Value::Array(array) => Value::Array(array),
                 value => Value::sequence(vec![value]),
             };
-            if let Value::Array(array) = &mut result {
+            if let Some(array) = result.array_mut() {
                 array.keep_singleton = true;
             }
         }
 
-        if let Some(group) = &node.group {
-            result = self.group(group, result, env)?;
+        if let Some(pairs) = &node.group {
+            result = self.group(pairs, result, env)?;
         }
 
         Ok(result)
@@ -486,19 +485,14 @@ impl<'a> Evaluation<'a> {
         last: bool,
     ) -> Result<Value<'a>> {
         if let Kind::Sort(terms) = &step.kind {
-            let mut result = self.sort(terms, items.to_vec(), env, step.position)?;
-            for stage in &step.stages {
-                result = self.filter(stage, result, env)?;
-            }
-            return Ok(result);
+            let result = self.sort(terms, items.to_vec(), env, step.position)?;
+            return self.apply_filters(&step.stages, result, env);
         }
 
         let mut results = Vec::with_capacity(items.len());
         for item in items {
-            let mut value = self.evaluate(step, item, env)?;
-            for stage in &step.stages {
-                value = self.filter(stage, value, env)?;
-            }
+            let value = self.evaluate(step, item, env)?;
+            let value = self.apply_filters(&step.stages, value, env)?;
             if !value.is_undefined() {
                 results.push(value);
             }
@@ -536,22 +530,9 @@ impl<'a> Evaluation<'a> {
                 env,
                 step.position,
             )?;
-            let mut result: Vec<Rc<Tuple<'a>>> = sorted
-                .items()
-                .into_iter()
-                .filter_map(|item| match item {
-                    Value::Tuple(tuple) => Some(tuple),
-                    _ => None,
-                })
-                .collect();
+            let mut result = into_tuples(sorted);
             if let Some(index) = &step.index {
-                result = result
-                    .into_iter()
-                    .enumerate()
-                    .map(|(position, tuple)| {
-                        with_binding(&tuple, index, Value::Number(position as f64))
-                    })
-                    .collect();
+                result = bind_index(&result, index);
             }
             return self.tuple_stages(step, result, env);
         }
@@ -589,23 +570,10 @@ impl<'a> Evaluation<'a> {
     ) -> Result<Vec<Rc<Tuple<'a>>>> {
         for stage in &step.stages {
             tuples = match &stage.kind {
-                Kind::IndexBind(name) => tuples
-                    .iter()
-                    .enumerate()
-                    .map(|(position, tuple)| {
-                        with_binding(tuple, name, Value::Number(position as f64))
-                    })
-                    .collect(),
+                Kind::IndexBind(name) => bind_index(&tuples, name),
                 _ => {
                     let filtered = self.filter(stage, tuple_sequence(&tuples), env)?;
-                    filtered
-                        .items()
-                        .into_iter()
-                        .filter_map(|item| match item {
-                            Value::Tuple(tuple) => Some(tuple),
-                            _ => None,
-                        })
-                        .collect()
+                    into_tuples(filtered)
                 }
             };
         }
@@ -621,62 +589,49 @@ impl<'a> Evaluation<'a> {
         input: Value<'a>,
         env: &Rc<Frame<'a>>,
     ) -> Result<Value<'a>> {
-        let tuple_stream = matches!(&input, Value::Array(array) if array.tuple_stream);
+        let tuple_stream = input.is_tuple_stream();
         let items = input.items();
 
         if let Kind::Number(number) = predicate.kind
             && predicate.is_plain()
         {
-            let index = resolve_index(number, items.len());
-            return Ok(match index.and_then(|index| items.get(index)) {
-                Some(Value::Array(array)) => Value::Array(array.clone()),
-                Some(item) => Value::sequence(vec![item.clone()]),
-                None => Value::sequence(Vec::new()),
-            });
+            return Ok(
+                match resolve_index(number, items.len()).and_then(|index| items.get(index)) {
+                    Some(Value::Array(array)) => Value::Array(array.clone()),
+                    Some(item) => Value::sequence(vec![item.clone()]),
+                    None => Value::sequence(Vec::new()),
+                },
+            );
         }
 
         let mut results = Vec::new();
         for (position, item) in items.iter().enumerate() {
-            let value = match item {
-                Value::Tuple(tuple) => {
-                    let frame = tuple_frame(env, tuple);
-                    self.evaluate(predicate, &tuple.context, &frame)?
-                }
-                item => self.evaluate(predicate, item, env)?,
-            };
+            let value = self.evaluate_item(predicate, item, env)?;
 
-            let indexes: Option<Vec<f64>> = match &value {
-                Value::Number(number) => Some(vec![*number]),
+            let matched = match &value {
+                Value::Number(number) => resolve_index(*number, items.len()) == Some(position),
                 Value::Array(array)
                     if !array.is_empty()
                         && array.iter().all(|item| matches!(item, Value::Number(_))) =>
                 {
-                    Some(array.iter().filter_map(|item| item.as_number()).collect())
+                    array.iter().any(|index| {
+                        index.as_number().is_some_and(|index| {
+                            resolve_index(index, items.len()) == Some(position)
+                        })
+                    })
                 }
-                _ => None,
+                _ => value.is_truthy(),
             };
-            match indexes {
-                Some(indexes) => {
-                    if indexes
-                        .iter()
-                        .any(|&index| resolve_index(index, items.len()) == Some(position))
-                    {
-                        results.push(item.clone());
-                    }
-                }
-                None => {
-                    if value.truthy() == Some(true) {
-                        results.push(item.clone());
-                    }
-                }
+            if matched {
+                results.push(item.clone());
             }
         }
 
-        let mut result = Value::sequence(results);
-        if tuple_stream && let Value::Array(array) = &mut result {
-            array.tuple_stream = true;
-        }
-        Ok(result)
+        Ok(if tuple_stream {
+            Value::tuple_stream(results)
+        } else {
+            Value::sequence(results)
+        })
     }
 
     fn range(
@@ -718,39 +673,32 @@ impl<'a> Evaluation<'a> {
             .collect())
     }
 
-    fn group(&self, group: &'a Group, input: Value<'a>, env: &Rc<Frame<'a>>) -> Result<Value<'a>> {
-        if let Value::Array(array) = &input
-            && array.tuple_stream
-        {
-            let tuples = array
-                .iter()
-                .filter_map(|item| match item {
-                    Value::Tuple(tuple) => Some(tuple),
-                    _ => None,
-                })
-                .collect();
-            return self.group_tuples(group, tuples, env);
-        }
-
-        self.group_pairs(&group.pairs, input, env)
-    }
-
-    fn group_pairs(
+    fn group(
         &self,
         pairs: &'a [(Node, Node)],
         input: Value<'a>,
         env: &Rc<Frame<'a>>,
     ) -> Result<Value<'a>> {
-        let mut items = input.items();
-        // An empty input still builds a literal object.
-        if items.is_empty() {
-            items.push(Value::Undefined);
+        if input.is_tuple_stream() {
+            return self.group_tuples(pairs, into_tuples(input), env);
         }
 
-        let mut groups: IndexMap<String, (Vec<Value<'a>>, usize)> = IndexMap::new();
+        self.group_pairs(pairs, input, env)
+    }
+
+    fn collect_groups<T: Clone>(
+        &self,
+        pairs: &'a [(Node, Node)],
+        items: &[T],
+        env: &Rc<Frame<'a>>,
+        mut item_scope: impl FnMut(&T) -> (&Value<'a>, Option<Rc<Frame<'a>>>),
+    ) -> Result<IndexMap<String, (Vec<T>, usize)>> {
+        let mut groups: IndexMap<String, (Vec<T>, usize)> = IndexMap::new();
         for item in items {
+            let (context, owned_frame) = item_scope(item);
+            let frame = owned_frame.as_ref().unwrap_or(env);
             for (index, (key, _)) in pairs.iter().enumerate() {
-                let key_value = self.evaluate(key, &item, env)?;
+                let key_value = self.evaluate(key, context, frame)?;
                 let key_text = match &key_value {
                     Value::Undefined => continue,
                     Value::String(text) => text.as_str().to_owned(),
@@ -767,17 +715,15 @@ impl<'a> Evaluation<'a> {
                 };
 
                 match groups.get_mut(&key_text) {
-                    Some((data, pair)) => {
-                        if *pair != index {
-                            return Err(Error::at(
-                                "D1009",
-                                key.position,
-                                format!(
-                                    "Multiple key definitions evaluate to same key: \"{key_text}\""
-                                ),
-                            ));
-                        }
-                        data.push(item.clone());
+                    Some((data, pair)) if *pair == index => data.push(item.clone()),
+                    Some(_) => {
+                        return Err(Error::at(
+                            "D1009",
+                            key.position,
+                            format!(
+                                "Multiple key definitions evaluate to same key: \"{key_text}\""
+                            ),
+                        ));
                     }
                     None => {
                         groups.insert(key_text, (vec![item.clone()], index));
@@ -786,6 +732,22 @@ impl<'a> Evaluation<'a> {
             }
         }
 
+        Ok(groups)
+    }
+
+    fn group_pairs(
+        &self,
+        pairs: &'a [(Node, Node)],
+        input: Value<'a>,
+        env: &Rc<Frame<'a>>,
+    ) -> Result<Value<'a>> {
+        let mut items = input.items();
+        // An empty input still builds a literal object.
+        if items.is_empty() {
+            items.push(Value::Undefined);
+        }
+
+        let groups = self.collect_groups(pairs, &items, env, |item| (item, None))?;
         let mut object = IndexMap::with_capacity(groups.len());
         for (key, (data, index)) in groups {
             let context = if data.len() == 1 {
@@ -804,81 +766,37 @@ impl<'a> Evaluation<'a> {
 
     fn group_tuples(
         &self,
-        group: &'a Group,
+        pairs: &'a [(Node, Node)],
         tuples: Vec<Rc<Tuple<'a>>>,
         env: &Rc<Frame<'a>>,
     ) -> Result<Value<'a>> {
-        let mut groups: IndexMap<String, (Vec<Rc<Tuple<'a>>>, usize)> = IndexMap::new();
-        for tuple in &tuples {
-            let frame = tuple_frame(env, tuple);
-            for (index, (key, _)) in group.pairs.iter().enumerate() {
-                let key_value = self.evaluate(key, &tuple.context, &frame)?;
-                let key_text = match &key_value {
-                    Value::Undefined => continue,
-                    Value::String(text) => text.as_str().to_owned(),
-                    _ => {
-                        return Err(Error::at(
-                            "T1003",
-                            key.position,
-                            "Key in object structure must evaluate to a string",
-                        ));
-                    }
-                };
-                match groups.get_mut(&key_text) {
-                    Some((data, pair)) => {
-                        if *pair != index {
-                            return Err(Error::at(
-                                "D1009",
-                                key.position,
-                                format!(
-                                    "Multiple key definitions evaluate to same key: \"{key_text}\""
-                                ),
-                            ));
-                        }
-                        data.push(tuple.clone());
-                    }
-                    None => {
-                        groups.insert(key_text, (vec![tuple.clone()], index));
-                    }
-                }
-            }
-        }
+        let groups = self.collect_groups(pairs, &tuples, env, |tuple| {
+            (&tuple.context, Some(tuple_frame(env, tuple)))
+        })?;
 
-        let mut object = IndexMap::new();
+        let mut object = IndexMap::with_capacity(groups.len());
         for (key, (data, index)) in groups {
             // The group's variables hold every value they took in it.
             let frame = Frame::child(env);
-            let mut names: Vec<&str> = Vec::new();
+            let mut bound: IndexMap<&str, Vec<Value<'a>>> = IndexMap::new();
             for tuple in &data {
-                for (name, _) in &tuple.bindings {
-                    if !names.contains(&name.as_str()) {
-                        names.push(name);
-                    }
+                let mut latest: IndexMap<&str, &Value<'a>> = IndexMap::new();
+                for (name, value) in &tuple.bindings {
+                    latest.insert(name, value);
+                }
+                for (name, value) in latest {
+                    bound.entry(name).or_default().push(value.clone());
                 }
             }
-            for name in names {
-                let values: Vec<Value<'a>> = data
-                    .iter()
-                    .filter_map(|tuple| {
-                        tuple.bindings.iter().rev().find(|(bound, _)| bound == name)
-                    })
-                    .map(|(_, value)| value.clone())
-                    .collect();
-                frame.bind(
-                    name,
-                    if values.len() == 1 {
-                        values[0].clone()
-                    } else {
-                        Value::sequence(values)
-                    },
-                );
+            for (name, values) in bound {
+                frame.bind(name, Value::sequence(values).collapse());
             }
-            let context = if data.len() == 1 {
-                data[0].context.clone()
-            } else {
-                Value::sequence(data.iter().map(|tuple| tuple.context.clone()).collect())
-            };
-            let value = self.evaluate(&group.pairs[index].1, &context, &frame)?;
+
+            let context = Value::sequence(data.iter().map(|tuple| tuple.context.clone()).collect())
+                .collapse();
+            let value = self.evaluate(&pairs[index].1, &context, &frame);
+            self.close(frame);
+            let value = value?;
             if !value.is_undefined() {
                 object.insert(key, value);
             }
@@ -901,14 +819,12 @@ impl<'a> Evaluation<'a> {
         match operator {
             Operator::And => {
                 return Ok(Value::Bool(
-                    left.truthy() == Some(true)
-                        && self.evaluate(rhs, input, env)?.truthy() == Some(true),
+                    left.is_truthy() && self.evaluate(rhs, input, env)?.is_truthy(),
                 ));
             }
             Operator::Or => {
                 return Ok(Value::Bool(
-                    left.truthy() == Some(true)
-                        || self.evaluate(rhs, input, env)?.truthy() == Some(true),
+                    left.is_truthy() || self.evaluate(rhs, input, env)?.is_truthy(),
                 ));
             }
             Operator::Coalesce => {
@@ -919,7 +835,7 @@ impl<'a> Evaluation<'a> {
                 };
             }
             Operator::Default => {
-                return if left.truthy() == Some(true) {
+                return if left.is_truthy() {
                     Ok(left)
                 } else {
                     self.evaluate(rhs, input, env)
@@ -968,11 +884,10 @@ impl<'a> Evaluation<'a> {
                 }
                 Ok(Value::Number(result))
             }
-            Operator::Equal => Ok(Value::Bool(
-                !left.is_undefined() && !right.is_undefined() && equal(&left, &right),
-            )),
-            Operator::NotEqual => Ok(Value::Bool(
-                !left.is_undefined() && !right.is_undefined() && !equal(&left, &right),
+            Operator::Equal | Operator::NotEqual => Ok(Value::Bool(
+                !left.is_undefined()
+                    && !right.is_undefined()
+                    && (equal(&left, &right) == (operator == Operator::Equal)),
             )),
             Operator::Less
             | Operator::LessOrEqual
@@ -1013,15 +928,14 @@ impl<'a> Evaluation<'a> {
                         ));
                     }
                 };
-                let Some(ordering) = ordering else {
-                    return Ok(Value::Bool(false));
-                };
-                Ok(Value::Bool(match operator {
-                    Operator::Less => ordering.is_lt(),
-                    Operator::LessOrEqual => ordering.is_le(),
-                    Operator::Greater => ordering.is_gt(),
-                    _ => ordering.is_ge(),
-                }))
+                Ok(Value::Bool(ordering.is_some_and(
+                    |ordering| match operator {
+                        Operator::Less => ordering.is_lt(),
+                        Operator::LessOrEqual => ordering.is_le(),
+                        Operator::Greater => ordering.is_gt(),
+                        _ => ordering.is_ge(),
+                    },
+                )))
             }
             Operator::Concat => {
                 let text = |value: &Value<'a>| -> Result<String> {
@@ -1034,18 +948,16 @@ impl<'a> Evaluation<'a> {
                 Ok(Value::string(text(&left)? + &text(&right)?))
             }
             Operator::In => {
-                if left.is_undefined() || right.is_undefined() {
-                    return Ok(Value::Bool(false));
-                }
-                // Membership compares like JavaScript's ===: objects and
-                // arrays are never members.
-                let scalar = |a: &Value<'a>, b: &Value<'a>| match (a, b) {
-                    (Value::Array(_) | Value::Object(_), _)
-                    | (_, Value::Array(_) | Value::Object(_)) => false,
-                    (a, b) => equal(a, b),
-                };
+                // Membership compares like JavaScript's ===: objects and arrays are never members.
+                let is_scalar = |v: &Value| !matches!(v, Value::Array(_) | Value::Object(_));
                 Ok(Value::Bool(
-                    right.items().iter().any(|item| scalar(item, &left)),
+                    !left.is_undefined()
+                        && !right.is_undefined()
+                        && is_scalar(&left)
+                        && right
+                            .items()
+                            .iter()
+                            .any(|item| is_scalar(item) && equal(item, &left)),
                 ))
             }
             _ => unreachable!("handled above"),
@@ -1054,36 +966,27 @@ impl<'a> Evaluation<'a> {
 
     fn call(
         &self,
-        procedure: &'a Node,
-        arguments: &'a [Node],
+        node: &'a Node,
+        evaluated: Option<Value<'a>>,
+        first: Option<Value<'a>>,
         input: &Value<'a>,
         env: &Rc<Frame<'a>>,
-        first: Option<Value<'a>>,
-        position: usize,
     ) -> Result<Value<'a>> {
-        let function = self.evaluate(procedure, input, env)?;
-        self.call_with(function, procedure, arguments, input, env, first, position)
-    }
+        let Kind::Call {
+            procedure,
+            arguments,
+        } = &node.kind
+        else {
+            unreachable!("call expects a Call node");
+        };
+        let position = node.position;
+        let function = match evaluated {
+            Some(function) => function,
+            None => self.evaluate(procedure, input, env)?,
+        };
 
-    #[allow(clippy::too_many_arguments)]
-    fn call_with(
-        &self,
-        function: Value<'a>,
-        procedure: &'a Node,
-        arguments: &'a [Node],
-        input: &Value<'a>,
-        env: &Rc<Frame<'a>>,
-        first: Option<Value<'a>>,
-        position: usize,
-    ) -> Result<Value<'a>> {
         if function.is_undefined()
-            && let Kind::Path { steps, .. } = &procedure.kind
-            && let [
-                Node {
-                    kind: Kind::Name(name),
-                    ..
-                },
-            ] = steps.as_slice()
+            && let Some(name) = procedure.single_name()
             && (functions::find(name).is_some() || env.lookup(name).is_some())
         {
             return Err(Error::at(
@@ -1093,9 +996,6 @@ impl<'a> Evaluation<'a> {
             ));
         }
 
-        let partial = arguments
-            .iter()
-            .any(|argument| matches!(argument.kind, Kind::Placeholder));
         let mut values: Vec<Option<Value<'a>>> = first.map(Some).into_iter().collect();
         for argument in arguments {
             values.push(match argument.kind {
@@ -1104,7 +1004,7 @@ impl<'a> Evaluation<'a> {
             });
         }
 
-        if partial {
+        if values.iter().any(Option::is_none) {
             if !function.is_function() {
                 return Err(Error::at(
                     "T1008",
@@ -1118,11 +1018,13 @@ impl<'a> Evaluation<'a> {
             }));
         }
 
-        let values = values
-            .into_iter()
-            .map(|value| value.unwrap_or(Value::Undefined))
-            .collect();
-        self.apply_in(env, &function, values, input, position)
+        self.apply_in(
+            env,
+            &function,
+            values.into_iter().flatten().collect(),
+            input,
+            position,
+        )
     }
 
     /// `lhs ~> rhs`: call `rhs` with `lhs` first, or chain two functions.
@@ -1136,13 +1038,8 @@ impl<'a> Evaluation<'a> {
     ) -> Result<Value<'a>> {
         let left = self.evaluate(lhs, input, env)?;
 
-        if let Kind::Call {
-            procedure,
-            arguments,
-        } = &rhs.kind
-            && rhs.is_plain()
-        {
-            return self.call(procedure, arguments, input, env, Some(left), rhs.position);
+        if matches!(rhs.kind, Kind::Call { .. }) && rhs.is_plain() {
+            return self.call(rhs, None, Some(left), input, env);
         }
 
         let function = self.evaluate(rhs, input, env)?;
@@ -1303,12 +1200,7 @@ impl<'a> Evaluation<'a> {
         for item in items {
             let mut keys = Vec::with_capacity(terms.len());
             for (term, _) in terms {
-                let key = match &item {
-                    Value::Tuple(tuple) => {
-                        self.evaluate(term, &tuple.context, &tuple_frame(env, tuple))?
-                    }
-                    item => self.evaluate(term, item, env)?,
-                };
+                let key = self.evaluate_item(term, &item, env)?;
                 if !matches!(key, Value::Undefined | Value::Number(_) | Value::String(_)) {
                     return Err(Error::at(
                         "T2008",
@@ -1326,11 +1218,11 @@ impl<'a> Evaluation<'a> {
         keyed.sort_by(|(a, _), (b, _)| {
             for (index, (_, descending)) in terms.iter().enumerate() {
                 let ordering = match (&a[index], &b[index]) {
-                    (Value::Undefined, Value::Undefined) => std::cmp::Ordering::Equal,
-                    (Value::Undefined, _) => return std::cmp::Ordering::Greater,
-                    (_, Value::Undefined) => return std::cmp::Ordering::Less,
+                    (Value::Undefined, Value::Undefined) => Ordering::Equal,
+                    (Value::Undefined, _) => return Ordering::Greater,
+                    (_, Value::Undefined) => return Ordering::Less,
                     (Value::Number(a), Value::Number(b)) => {
-                        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                        a.partial_cmp(b).unwrap_or(Ordering::Equal)
                     }
                     (Value::String(a), Value::String(b)) => a.as_str().cmp(b.as_str()),
                     _ => {
@@ -1341,7 +1233,7 @@ impl<'a> Evaluation<'a> {
                                 "Type mismatch when comparing values in order-by clause",
                             )
                         });
-                        std::cmp::Ordering::Equal
+                        Ordering::Equal
                     }
                 };
                 let ordering = if *descending {
@@ -1353,17 +1245,18 @@ impl<'a> Evaluation<'a> {
                     return ordering;
                 }
             }
-            std::cmp::Ordering::Equal
+            Ordering::Equal
         });
         if let Some(error) = error {
             return Err(error);
         }
 
-        let mut result = Value::sequence(keyed.into_iter().map(|(_, item)| item).collect());
-        if tuple_stream && let Value::Array(array) = &mut result {
-            array.tuple_stream = true;
-        }
-        Ok(result)
+        let sorted = keyed.into_iter().map(|(_, item)| item).collect();
+        Ok(if tuple_stream {
+            Value::tuple_stream(sorted)
+        } else {
+            Value::sequence(sorted)
+        })
     }
 
     /// `| pattern | update, delete |` on a copy of `value`: each object the
@@ -1409,26 +1302,23 @@ impl<'a> Evaluation<'a> {
                     ));
                 }
             };
-            let mut deletions = Vec::new();
-            if let Some(delete) = delete {
-                match self.evaluate(delete, &matched, env)? {
-                    Value::Undefined => {}
-                    value => {
-                        for item in value.items() {
-                            match item.as_str() {
-                                Some(name) => deletions.push(name.to_owned()),
-                                None => {
-                                    return Err(Error::at(
-                                        "T2012",
-                                        delete.position,
-                                        "The delete clause of the transform expression must evaluate to a string or array of strings",
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let deletions = match delete {
+                Some(delete) => self
+                    .evaluate(delete, &matched, env)?
+                    .items()
+                    .into_iter()
+                    .map(|item| {
+                        item.as_str().map(str::to_owned).ok_or_else(|| {
+                            Error::at(
+                                "T2012",
+                                delete.position,
+                                "The delete clause of the transform expression must evaluate to a string or array of strings",
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                None => Vec::new(),
+            };
             changes
                 .entry(Rc::as_ptr(object))
                 .or_default()
@@ -1512,15 +1402,8 @@ pub(crate) fn lookup<'a>(input: &Value<'a>, key: &str) -> Value<'a> {
 }
 
 fn wildcard<'a>(input: &Value<'a>) -> Value<'a> {
-    let input = match input {
-        Value::Array(array) if array.outer_wrapper && !array.is_empty() => {
-            array.get(0).unwrap_or(Value::Undefined)
-        }
-        input => input.clone(),
-    };
-
     let mut results = Vec::new();
-    if let Value::Object(object) = &input {
+    if let Value::Object(object) = input.unwrap_outer() {
         for (_, value) in object.entries() {
             match value {
                 Value::Array(_) => flatten(&value, &mut results),
@@ -1533,11 +1416,7 @@ fn wildcard<'a>(input: &Value<'a>) -> Value<'a> {
 
 fn flatten<'a>(value: &Value<'a>, results: &mut Vec<Value<'a>>) {
     match value {
-        Value::Array(array) => {
-            for item in array.iter() {
-                flatten(&item, results);
-            }
-        }
+        Value::Array(array) => array.iter().for_each(|item| flatten(&item, results)),
         value => results.push(value.clone()),
     }
 }
@@ -1545,11 +1424,7 @@ fn flatten<'a>(value: &Value<'a>, results: &mut Vec<Value<'a>>) {
 fn descendants<'a>(input: &Value<'a>) -> Value<'a> {
     fn visit<'a>(value: &Value<'a>, results: &mut Vec<Value<'a>>) {
         match value {
-            Value::Array(array) => {
-                for item in array.iter() {
-                    visit(&item, results);
-                }
-            }
+            Value::Array(array) => array.iter().for_each(|item| visit(&item, results)),
             Value::Object(object) => {
                 results.push(value.clone());
                 for (_, child) in object.entries() {
@@ -1583,6 +1458,17 @@ fn resolve_index(index: f64, length: usize) -> Option<usize> {
     (index >= 0. && index < length as f64).then_some(index as usize)
 }
 
+fn into_tuples<'a>(value: Value<'a>) -> Vec<Rc<Tuple<'a>>> {
+    value
+        .items()
+        .into_iter()
+        .filter_map(|item| match item {
+            Value::Tuple(tuple) => Some(tuple),
+            _ => None,
+        })
+        .collect()
+}
+
 fn tuple_frame<'a>(env: &Rc<Frame<'a>>, tuple: &Tuple<'a>) -> Rc<Frame<'a>> {
     let frame = Frame::child(env);
     for (name, value) in &tuple.bindings {
@@ -1592,11 +1478,15 @@ fn tuple_frame<'a>(env: &Rc<Frame<'a>>, tuple: &Tuple<'a>) -> Rc<Frame<'a>> {
 }
 
 fn tuple_sequence<'a>(tuples: &[Rc<Tuple<'a>>]) -> Value<'a> {
-    let mut sequence = Value::sequence(tuples.iter().cloned().map(Value::Tuple).collect());
-    if let Value::Array(array) = &mut sequence {
-        array.tuple_stream = true;
-    }
-    sequence
+    Value::tuple_stream(tuples.iter().cloned().map(Value::Tuple).collect())
+}
+
+fn bind_index<'a>(tuples: &[Rc<Tuple<'a>>], name: &str) -> Vec<Rc<Tuple<'a>>> {
+    tuples
+        .iter()
+        .enumerate()
+        .map(|(position, tuple)| with_binding(tuple, name, Value::Number(position as f64)))
+        .collect()
 }
 
 fn with_binding<'a>(tuple: &Tuple<'a>, name: &str, value: Value<'a>) -> Rc<Tuple<'a>> {

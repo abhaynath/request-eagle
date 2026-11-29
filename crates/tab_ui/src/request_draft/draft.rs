@@ -1,30 +1,27 @@
 use std::collections::{HashMap, HashSet};
 
+use super::controls::{VariableEditor, VariableField, draft_address};
 use super::execution::Exchange;
 use super::fields::{FieldsChanged, RequestFields, SendCookiesChanged};
 use super::json_body::JsonBody;
 use super::path_variables::{PathVariableChanged, PathVariables};
+use crate::cite::{self, AddToAgent, CiteOrigin, CiteSource, Quote};
 use crate::code_snippet::{self, SnippetDraft, SnippetPanel};
+use crate::draft::{self, CachedView};
 use crate::response_view::{ResponseContent, ResponseView};
 use crate::{
     Environments, RequestSent,
     auth_editor::{AuthChanged, AuthEditor, AuthTarget, Inherited},
     script_editor::{ScriptEditor, ScriptTarget, ScriptsChanged},
     storage::Storage,
-    variable_input::{VariableInput, VariableTarget},
     variables::VariableScope,
 };
 use collection::SavedLocation;
 use environment::EnvironmentSessions;
-use gpui_kit::component::resizable::{ResizableState, resizable_panel, v_resizable};
-use gpui_kit::component::{
-    input::{EditorState, InputEvent, InputState},
-    notification::Notification,
-    scroll::ScrollableElement as _,
-    *,
-};
+use gpui_kit::component::resizable::ResizableState;
+use gpui_kit::component::{input::InputState, notification::Notification, *};
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use request::{Auth, Field, HttpRequest, Method, ScriptPhase};
+use request::{Auth, Body, Field, HttpRequest, Method, RawLanguage, ScriptPhase};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestSection {
@@ -41,7 +38,7 @@ pub struct RequestDraft {
     pub storage: Storage,
     pub request: HttpRequest,
     saved_request: HttpRequest,
-    pub(crate) url: Option<Entity<InputState>>,
+    pub(crate) url: Option<VariableField>,
     /// Whether Send found no URL to send. The URL says so until it is edited.
     pub(super) url_missing: bool,
     pub(crate) section: RequestSection,
@@ -61,19 +58,16 @@ pub struct RequestDraft {
     /// inherits it. Read again when the tab is shown.
     pub(super) inherited: Option<Inherited>,
     /// The editors of each body type, kept while another type is chosen.
-    pub(super) body: Option<Entity<EditorState>>,
+    pub(super) body: Option<VariableEditor>,
     pub(super) form: Option<Entity<RequestFields>>,
     pub(super) parts: Option<Entity<RequestFields>>,
     pub(super) body_file: Option<Entity<InputState>>,
-    pub(super) body_vim: Option<Entity<crate::vim::Vim>>,
     pub(super) body_json: JsonBody,
     pub(super) body_task: Option<Task<()>>,
     pub(crate) scripts: Option<Entity<ScriptEditor>>,
     pub(super) timeout: Option<Entity<InputState>>,
     pub(super) variables: Entity<VariableScope>,
     pub(super) variable_sessions: EnvironmentSessions,
-    pub(super) url_completion: Option<Entity<VariableInput>>,
-    pub(super) body_completion: Option<Entity<VariableInput>>,
     pub(super) response: Entity<ResponseView>,
     split: Entity<ResizableState>,
     /// The request as a cURL command, beside it while open.
@@ -82,8 +76,8 @@ pub struct RequestDraft {
     /// The executor of the last request, which the next one reuses while the
     /// preferences stay the same.
     pub(super) executor: Option<(request::RequestPreferences, request::RequestExecutor)>,
-    address: Entity<RequestAddress>,
-    configuration: Entity<RequestConfiguration>,
+    address: Entity<CachedView<Self>>,
+    configuration: Entity<CachedView<Self>>,
     pub(super) _subscriptions: Vec<Subscription>,
 }
 
@@ -134,27 +128,13 @@ impl RequestDraft {
         environments: Option<Entity<Environments>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let environment_path = storage.location().map(SavedLocation::environment_path);
-        // Switching the active environment changes which references resolve.
-        let mut subscriptions: Vec<_> = environments
-            .iter()
-            .map(|environments| {
-                cx.observe(environments, |this: &mut Self, _, cx| {
-                    this.variables.update(cx, |scope, cx| scope.changed(cx));
-                })
-            })
-            .collect();
+        let (variables, env_sub) = draft::variable_scope(&storage, &sessions, environments, cx);
+        let mut subscriptions: Vec<_> = env_sub.into_iter().collect();
         // Other tabs, the cookies page and settings change the cookies shown
         // among the generated headers.
         subscriptions.push(cx.observe_global::<crate::Cookies>(Self::refresh_generated_headers));
         subscriptions
             .push(cx.observe_global::<preferences::Preferences>(Self::refresh_generated_headers));
-        let variables = cx.new(|_| VariableScope {
-            session: sessions.for_path(environment_path.as_deref()),
-            path: environment_path,
-            environments,
-            names: None,
-        });
 
         // Unlike the editors, these views do not install window listeners or
         // notify while they are created, so unvisited tabs can own them.
@@ -170,8 +150,8 @@ impl RequestDraft {
                 })
         });
         let split = cx.new(|_| ResizableState::default());
-        let address = cx.new(|_| RequestAddress(owner.clone()));
-        let configuration = cx.new(|_| RequestConfiguration(owner));
+        let address = CachedView::new(owner.clone(), Self::render_address, cx);
+        let configuration = CachedView::new(owner, Self::render_configuration, cx);
         request.inline_query();
 
         Self {
@@ -193,15 +173,12 @@ impl RequestDraft {
             form: None,
             parts: None,
             body_file: None,
-            body_vim: None,
             body_json: JsonBody::Empty,
             body_task: None,
             scripts: None,
             timeout: None,
             variables,
             variable_sessions: sessions,
-            url_completion: None,
-            body_completion: None,
             response,
             split,
             code_snippet: SnippetPanel::default(),
@@ -227,29 +204,21 @@ impl RequestDraft {
     /// The authorization the request sends: its own, or its collection's
     /// while it inherits it.
     pub(super) fn effective_auth(&self) -> Auth {
-        match (&self.request.auth, &self.inherited) {
-            (Auth::Inherit, Some(inherited)) => inherited.auth.clone(),
-            (auth, _) => auth.clone(),
-        }
+        draft::effective_auth(&self.request.auth, self.inherited.as_ref())
     }
 
     /// Read the collection's authorization again, which another tab may
     /// have changed.
     fn refresh_inherited(&mut self, cx: &mut Context<Self>) {
-        let inherited = self.storage.location().map(|location| Inherited {
-            name: location.collection_name().into(),
-            auth: self.variables.read(cx).collection_auth(),
-        });
-        if inherited == self.inherited {
-            return;
+        if draft::update_inherited(
+            &mut self.inherited,
+            &self.storage,
+            &self.variables,
+            self.auth.as_ref(),
+            cx,
+        ) {
+            self.refresh_generated_headers(cx);
         }
-
-        self.inherited = inherited;
-        if let Some(auth) = &self.auth {
-            let inherited = self.inherited.clone();
-            auth.update(cx, |auth, cx| auth.set_inherited(inherited, cx));
-        }
-        self.refresh_generated_headers(cx);
     }
 
     pub(super) fn auth_editor(&mut self, cx: &mut Context<Self>) -> Entity<AuthEditor> {
@@ -303,12 +272,8 @@ impl RequestDraft {
     /// Follow the saved request to its current file and name.
     pub fn set_location(&mut self, location: SavedLocation, cx: &mut Context<Self>) {
         let path = Some(location.environment_path());
-        let session = self.variable_sessions.for_path(path.as_deref());
-
         self.variables.update(cx, |scope, cx| {
-            scope.path = path;
-            scope.session = session;
-            scope.changed(cx);
+            scope.set_path(path, &self.variable_sessions, cx)
         });
 
         self.storage = Storage::Saved(location);
@@ -400,10 +365,10 @@ impl RequestDraft {
         self.path_values.clear();
         if let Some(url) = &self.url {
             let path = self.request.path.clone();
-            url.update(cx, |url, cx| url.set_value(path, window, cx));
-        }
-        if let Some(url) = &self.url_completion {
-            url.update(cx, |url, cx| url.set_path_variables(HashSet::new(), cx));
+            url.input
+                .update(cx, |url, cx| url.set_value(path, window, cx));
+            url.completion
+                .update(cx, |url, cx| url.set_path_variables(HashSet::new(), cx));
         }
         self.params = None;
         self.path_variables = None;
@@ -413,8 +378,6 @@ impl RequestDraft {
         self.form = None;
         self.parts = None;
         self.body_file = None;
-        self.body_vim = None;
-        self.body_completion = None;
         self.body_json = JsonBody::Empty;
         self.body_task = None;
 
@@ -438,23 +401,18 @@ impl RequestDraft {
         self.url_state(window, cx);
 
         match self.section {
-            RequestSection::Params => {
-                self.params_state(window, cx);
-            }
+            RequestSection::Params => drop(self.params_state(window, cx)),
             RequestSection::Auth => {
                 self.auth_editor(cx)
                     .update(cx, |auth, cx| auth.prepare(window, cx));
             }
-            RequestSection::Headers => {
-                self.headers_state(window, cx);
-            }
+            RequestSection::Headers => drop(self.headers_state(window, cx)),
             RequestSection::Body => self.body_state(window, cx),
             RequestSection::Scripts => {
-                self.script_state(window, cx);
+                self.script_editor(cx)
+                    .update(cx, |scripts, cx| scripts.editor(window, cx));
             }
-            RequestSection::Settings => {
-                self.timeout_state(window, cx);
-            }
+            RequestSection::Settings => drop(self.timeout_state(window, cx)),
         }
 
         self.refresh_generated_headers(cx);
@@ -463,49 +421,39 @@ impl RequestDraft {
     /// Puts the cursor in the URL with its text selected, as a browser's
     /// address bar does.
     pub fn focus_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.url_state(window, cx);
-
-        url.update(cx, |url, cx| {
-            url.select_all(window, cx);
-            url.focus(window, cx);
-        });
+        self.url_state(window, cx).focus_selected(window, cx);
     }
 
     pub(super) fn url_state(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let scope = self.variables.clone();
+    ) -> VariableField {
+        if let Some(url) = &self.url {
+            return url.clone();
+        }
+
         // Unvisited tabs only need request data. Creating an InputState also
         // registers window and keystroke listeners, so wait until it is visible.
-        self.url
-            .get_or_insert_with(|| {
-                let url = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("Enter URL or paste text")
-                        .default_value(self.request.path.clone())
-                });
-                let filled = filled_path_variables(&self.path_values);
-                self.url_completion = Some(cx.new(|cx| {
-                    VariableInput::new(VariableTarget::Input(url.clone()), scope, window, cx)
-                        .with_path_variables(filled)
-                }));
-                self._subscriptions.push(cx.subscribe_in(
-                    &url,
-                    window,
-                    |this, input, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.request.path = input.read(cx).value().to_string();
-                            this.url_missing = false;
-                            this.url_changed(window, cx);
-                        }
-                    },
-                ));
+        let url = VariableField::new(
+            "Enter URL or paste text",
+            self.request.path.clone(),
+            self.variables.clone(),
+            window,
+            cx,
+        );
+        let filled = filled_path_variables(&self.path_values);
+        url.completion
+            .update(cx, |url, cx| url.set_path_variables(filled, cx));
+        self._subscriptions
+            .push(url.on_change_in(window, cx, |this, value, window, cx| {
+                this.request.path = value.to_string();
+                this.url_missing = false;
+                this.url_changed(window, cx);
+            }));
+        self.url = Some(url.clone());
 
-                url
-            })
-            .clone()
+        url
     }
 
     pub(super) fn script_editor(&mut self, cx: &mut Context<Self>) -> Entity<ScriptEditor> {
@@ -542,16 +490,6 @@ impl RequestDraft {
         cx.notify();
     }
 
-    /// The editor of the selected script phase.
-    pub(super) fn script_state(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<EditorState> {
-        self.script_editor(cx)
-            .update(cx, |scripts, cx| scripts.editor(window, cx))
-    }
-
     /// Show an edit of the URL in the Params tables.
     fn url_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let names = path_variable_names(&self.request.path);
@@ -586,7 +524,8 @@ impl RequestDraft {
 
         if path != self.request.path {
             if let Some(url) = &self.url {
-                url.update(cx, |url, cx| url.set_value(path.clone(), window, cx));
+                url.input
+                    .update(cx, |url, cx| url.set_value(path.clone(), window, cx));
             }
             self.request.path = path;
             self.url_missing = false;
@@ -629,8 +568,9 @@ impl RequestDraft {
         self.refresh_generated_headers(cx);
 
         let filled = filled_path_variables(&self.path_values);
-        if let Some(url) = &self.url_completion {
-            url.update(cx, |url, cx| url.set_path_variables(filled, cx));
+        if let Some(url) = &self.url {
+            url.completion
+                .update(cx, |url, cx| url.set_path_variables(filled, cx));
         }
         cx.notify();
     }
@@ -750,6 +690,104 @@ impl RequestDraft {
             })
             .into_any_element()
     }
+
+    /// Quote what has focus in the agent's message: the selection in the
+    /// URL, the body, a script or the response, or the whole request.
+    fn add_to_agent(&mut self, _: &AddToAgent, window: &mut Window, cx: &mut Context<Self>) {
+        let quote = self.quote(window, cx);
+        let page = cx.entity_id();
+        let status = quote.as_ref().and_then(|_| self.response.read(cx).status());
+
+        cite::dispatch_cite(
+            quote,
+            || {
+                CiteOrigin::from_storage(
+                    page,
+                    &self.storage,
+                    format!("{} {}", self.request.method.as_str(), self.request.path),
+                    status,
+                    self.is_dirty(),
+                )
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn quote(&self, window: &mut Window, cx: &mut App) -> Option<Quote> {
+        let body_language = match &self.request.body {
+            Some(Body::Raw {
+                language: RawLanguage::Json,
+                ..
+            }) => Some("json"),
+            Some(Body::Raw {
+                language: RawLanguage::Xml,
+                ..
+            }) => Some("xml"),
+            _ => None,
+        };
+
+        if let Some(quote) = cite::quote_input(
+            self.url.as_ref().map(|url| &url.input),
+            CiteSource::Url,
+            window,
+            cx,
+        )
+        .or_else(|| {
+            self.body
+                .as_ref()
+                .and_then(|body| body.quote(CiteSource::RequestBody, body_language, window, cx))
+        })
+        .or_else(|| {
+            self.scripts
+                .as_ref()
+                .and_then(|scripts| scripts.read(cx).quote(window, cx))
+        }) {
+            return Some(quote);
+        }
+
+        if self.response.read(cx).contains_focus(window, cx)
+            && let Some(quote) = self
+                .response
+                .update(cx, |response, cx| response.quote(window, cx))
+        {
+            return Some(quote);
+        }
+
+        Quote::of(
+            CiteSource::Request,
+            &cite::http_message(&self.request),
+            0..0,
+            None,
+        )
+    }
+
+    fn render_address(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let url_bar = self.url_bar(window, cx);
+        let toggle = code_snippet::toggle_button(self.code_snippet.snippet.is_some(), cx);
+
+        draft_address(
+            "HTTP",
+            &self.storage,
+            Some(toggle.into_any_element()),
+            url_bar,
+            cx,
+        )
+    }
+
+    fn render_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let content = match self.section {
+            // The selected section tab already names the table.
+            RequestSection::Headers => self.headers_state(window, cx).into_any_element(),
+            RequestSection::Params => self.params(window, cx),
+            RequestSection::Auth => self.auth_editor(cx).into_any_element(),
+            RequestSection::Body => self.body(window, cx),
+            RequestSection::Scripts => self.script_editor(cx).into_any_element(),
+            RequestSection::Settings => self.settings(window, cx),
+        };
+
+        draft::section_pane("request-section-content", self.section_tabs(cx), content)
+    }
 }
 
 /// The names of the URL's path variables, each once, in URL order.
@@ -776,118 +814,19 @@ fn filled_path_variables(values: &[(String, String)]) -> HashSet<String> {
 
 impl Render for RequestDraft {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let request = v_flex()
-            .debug_selector(|| "request-draft".into())
-            .on_action(cx.listener(Self::add_to_agent))
-            .size_full()
-            .min_w_0()
-            .px_4()
-            .pb_2()
-            .gap_2()
-            .text_sm()
-            .child(
-                self.address
-                    .clone()
-                    .cached(StyleRefinement::default().w_full().h_20().flex_none()),
-            )
-            .child(
-                div().flex_1().min_h_0().overflow_hidden().child(
-                    v_resizable("request-response-split")
-                        .with_state(&self.split)
-                        .child(
-                            resizable_panel()
-                                .size(rems(20.).to_pixels(window.rem_size()))
-                                .size_range(
-                                    rems(14.).to_pixels(window.rem_size())
-                                        ..rems(75.).to_pixels(window.rem_size()),
-                                )
-                                .child(
-                                    self.configuration
-                                        .clone()
-                                        .cached(StyleRefinement::default().size_full()),
-                                ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(rems(12.).to_pixels(window.rem_size())..Pixels::MAX)
-                                .child(self.response.clone()),
-                        ),
-                ),
-            );
+        let request = draft::draft_layout(
+            "request-draft",
+            "request-response-split",
+            &self.split,
+            rems(20.),
+            rems(14.),
+            self.address.clone(),
+            self.configuration.clone(),
+            self.response.clone(),
+            window,
+        )
+        .on_action(cx.listener(Self::add_to_agent));
 
         code_snippet::with_snippet(self, request.into_any_element(), cx)
-    }
-}
-
-// Cache the editable controls independently of the response. Notifications
-// from their draft or input states invalidate these views, while selecting a
-// response does not redraw the address bar and request fields.
-struct RequestAddress(WeakEntity<RequestDraft>);
-
-impl Render for RequestAddress {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0
-            .update(cx, |draft, cx| {
-                v_flex()
-                    .size_full()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(super::controls::request_header(
-                                        "HTTP",
-                                        &draft.storage,
-                                        cx,
-                                    )),
-                            )
-                            .child(code_snippet::toggle_button(
-                                draft.code_snippet.snippet.is_some(),
-                                cx,
-                            )),
-                    )
-                    .child(draft.url_bar(window, cx))
-            })
-            .unwrap_or_else(|_| div())
-    }
-}
-
-struct RequestConfiguration(WeakEntity<RequestDraft>);
-
-impl Render for RequestConfiguration {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0
-            .update(cx, |draft, cx| {
-                let content = match draft.section {
-                    // The selected section tab already names the table.
-                    RequestSection::Headers => draft.headers_state(window, cx).into_any_element(),
-                    RequestSection::Params => draft.params(window, cx),
-                    RequestSection::Auth => draft.auth_editor(cx).into_any_element(),
-                    RequestSection::Body => draft.body(window, cx),
-                    RequestSection::Scripts => draft.script_editor(cx).into_any_element(),
-                    RequestSection::Settings => draft.settings(window, cx),
-                };
-
-                v_flex()
-                    .size_full()
-                    .min_h_0()
-                    .min_w_0()
-                    .gap_2()
-                    .pb_3()
-                    .child(draft.section_tabs(cx))
-                    .child(
-                        div()
-                            .id("request-section-content")
-                            .debug_selector(|| "request-section-content".into())
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
-                            .child(content),
-                    )
-            })
-            .unwrap_or_else(|_| div())
     }
 }

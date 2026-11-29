@@ -1,5 +1,5 @@
 use gpui_kit::component::input::{CompletionProvider, EditorState, HoverProvider, RopeExt};
-use gpui_kit::{Action, App, Entity, Task, WeakEntity, Window};
+use gpui_kit::{Action, App, AsyncApp, Entity, Task, WeakEntity, Window};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, Hover, Position,
     Range,
@@ -31,6 +31,20 @@ fn editor_completions(mut items: Vec<CompletionItem>, text: &Rope) -> Vec<Comple
         }
     }
     items
+}
+
+fn is_current(
+    editor: &WeakEntity<EditorState>,
+    text: &Rope,
+    cursor: Option<usize>,
+    cx: &AsyncApp,
+) -> bool {
+    editor
+        .read_with(cx, |editor, _| {
+            cursor.is_none_or(|offset| editor.cursor() == offset)
+                && (ropes_are_instances(editor.text(), text) || editor.text() == text)
+        })
+        .unwrap_or(false)
 }
 
 pub(super) struct ScriptCompletions {
@@ -81,21 +95,16 @@ impl CompletionProvider for ScriptCompletions {
         // Keep the current menu visible while TypeScript refreshes its items.
         // The patched native menu checks its document/caret snapshot before
         // accepting an item, so old edit ranges cannot modify newer text.
-
         cx.spawn(async move |cx| {
             let items = script_intelligence::completions(text.to_string(), offset, phase).await?;
-            let current = editor
-                .read_with(cx, |editor, _| {
-                    editor.cursor() == offset
-                        && (ropes_are_instances(editor.text(), &text) || editor.text() == &text)
-                })
-                .unwrap_or(false);
 
-            Ok(CompletionResponse::Array(if current {
-                editor_completions(items, &text)
-            } else {
-                Vec::new()
-            }))
+            Ok(CompletionResponse::Array(
+                if is_current(&editor, &text, Some(offset), cx) {
+                    editor_completions(items, &text)
+                } else {
+                    Vec::new()
+                },
+            ))
         })
     }
 
@@ -124,17 +133,14 @@ impl HoverProvider for ScriptCompletions {
 
         cx.spawn(async move |cx| {
             let mut hover = script_intelligence::hover(text.to_string(), offset, phase).await?;
-            let current = editor
-                .read_with(cx, |editor, _| {
-                    ropes_are_instances(editor.text(), &text) || editor.text() == &text
-                })
-                .unwrap_or(false);
 
             if let Some(hover) = &mut hover {
                 hover.range = hover.range.map(|range| editor_range(range, &text));
             }
 
-            Ok(if current { hover } else { None })
+            Ok(is_current(&editor, &text, None, cx)
+                .then_some(hover)
+                .flatten())
         })
     }
 }

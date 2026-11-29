@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::ExecutionError;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyMode {
     #[default]
@@ -12,6 +13,7 @@ pub enum ProxyMode {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyProtocol {
     #[default]
@@ -89,18 +91,21 @@ impl ProxyPreferences {
             return Err("A proxy URL must not include a path, query, or fragment.");
         }
 
+        let decode = |raw, message| {
+            percent_encoding::percent_decode_str(raw)
+                .decode_utf8()
+                .map(std::borrow::Cow::into_owned)
+                .map_err(|_| message)
+        };
         let host = url
             .host()
             .ok_or("Enter a proxy URL with a hostname.")?
             .to_string();
-        let username = percent_encoding::percent_decode_str(url.username())
-            .decode_utf8()
-            .map_err(|_| "The proxy username is not valid UTF-8.")?
-            .into_owned();
-        let password = percent_encoding::percent_decode_str(url.password().unwrap_or_default())
-            .decode_utf8()
-            .map_err(|_| "The proxy password is not valid UTF-8.")?
-            .into_owned();
+        let username = decode(url.username(), "The proxy username is not valid UTF-8.")?;
+        let password = decode(
+            url.password().unwrap_or_default(),
+            "The proxy password is not valid UTF-8.",
+        )?;
         let proxy = Self {
             mode: ProxyMode::Custom,
             protocol,
@@ -183,13 +188,9 @@ impl ProxyPreferences {
         // credentials. Match bypasses inside the selector instead, so routing
         // and authentication make the same decision for every request.
         let mut proxy = reqwest::Proxy::custom(move |url| {
-            let enabled = match url.scheme() {
-                "http" => http,
-                "https" => https,
-                _ => false,
-            };
-
-            (enabled && !bypasses(url, &bypass)).then(|| endpoint.clone())
+            (scheme_enabled(url.scheme(), http, https)
+                && !matches_bypass(url, &bypass, BypassMode::Custom))
+            .then(|| endpoint.clone())
         });
 
         if self.authentication {
@@ -200,9 +201,7 @@ impl ProxyPreferences {
         // excluded request types or bypass hosts.
         Ok(builder.no_proxy().proxy(proxy))
     }
-}
 
-impl ProxyPreferences {
     /// Whether requests to `url` reach their proxy over TLS. That handshake
     /// checks the proxy's certificate, and the pinned transport would also
     /// offer it the destination's client certificate.
@@ -210,15 +209,9 @@ impl ProxyPreferences {
         match self.mode {
             ProxyMode::Disabled => false,
             ProxyMode::Custom => {
-                let enabled = match url.scheme() {
-                    "http" => self.http,
-                    "https" => self.https,
-                    _ => false,
-                };
-
                 self.protocol == ProxyProtocol::Https
-                    && enabled
-                    && !bypasses(url, &bypass_rules(&self.bypass))
+                    && scheme_enabled(url.scheme(), self.http, self.https)
+                    && !matches_bypass(url, bypass_rules(&self.bypass), BypassMode::Custom)
             }
             ProxyMode::System => {
                 system_proxy(url.scheme())
@@ -229,27 +222,34 @@ impl ProxyPreferences {
     }
 }
 
+fn scheme_enabled(scheme: &str, http: bool, https: bool) -> bool {
+    matches!(
+        (scheme, http, https),
+        ("http", true, _) | ("https", _, true)
+    )
+}
+
 /// The proxy that the transport takes from the environment for a scheme:
 /// its variable, else `ALL_PROXY`. CGI requests can set `HTTP_PROXY`, so it
 /// is ignored there. Other platform settings name HTTP proxies.
 fn system_proxy(scheme: &str) -> Option<String> {
-    let variable = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+    let env = |names: &[&str]| {
+        names.iter().find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
     };
     let specific = match scheme {
-        "https" => variable("HTTPS_PROXY").or_else(|| variable("https_proxy")),
+        "https" => env(&["HTTPS_PROXY", "https_proxy"]),
         "http" if std::env::var_os("REQUEST_METHOD").is_none() => {
-            variable("HTTP_PROXY").or_else(|| variable("http_proxy"))
+            env(&["HTTP_PROXY", "http_proxy"])
         }
         _ => None,
     };
 
-    specific
-        .or_else(|| variable("ALL_PROXY"))
-        .or_else(|| variable("all_proxy"))
+    specific.or_else(|| env(&["ALL_PROXY", "all_proxy"]))
 }
 
 /// Whether `NO_PROXY` sends `url` directly, by the transport's rules: IP
@@ -259,36 +259,17 @@ fn system_bypasses(url: &url::Url) -> bool {
     let Ok(list) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) else {
         return false;
     };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_matches(['[', ']']);
-    let address = host.parse::<std::net::IpAddr>().ok();
 
-    list.split(',')
-        .map(str::trim)
-        .filter(|rule| !rule.is_empty())
-        .any(|rule| {
-            if let Ok(network) = rule.parse::<ipnet::IpNet>() {
-                return address.is_some_and(|address| network.contains(&address));
-            }
-            if let Ok(rule) = rule.parse::<std::net::IpAddr>() {
-                return address == Some(rule);
-            }
-            if address.is_some() {
-                return false;
-            }
-
-            rule == "*"
-                || rule == host
-                || rule.strip_prefix('.') == Some(host)
-                || (host.ends_with(rule)
-                    && (rule.starts_with('.')
-                        || host.as_bytes().get(host.len() - rule.len() - 1) == Some(&b'.')))
-        })
+    matches_bypass(
+        url,
+        list.split(',')
+            .map(str::trim)
+            .filter(|rule| !rule.is_empty()),
+        BypassMode::System,
+    )
 }
 
-/// Comma-separated hosts, domains or IP ranges, as `bypasses` compares them.
+/// Comma-separated hosts, domains or IP ranges, normalized for custom bypass matching.
 fn bypass_rules(bypass: &str) -> Vec<String> {
     bypass
         .split(',')
@@ -303,33 +284,52 @@ fn bypass_rules(bypass: &str) -> Vec<String> {
         .collect()
 }
 
-fn bypasses(url: &reqwest::Url, rules: &[String]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BypassMode {
+    Custom,
+    System,
+}
+
+fn matches_bypass(
+    url: &url::Url,
+    rules: impl IntoIterator<Item = impl AsRef<str>>,
+    mode: BypassMode,
+) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
     let host = host.trim_matches(['[', ']']);
     let address = host.parse::<std::net::IpAddr>().ok();
 
-    rules.iter().any(|rule| {
+    rules.into_iter().any(|rule| {
+        let rule = rule.as_ref();
+        if mode == BypassMode::Custom && rule == "*" {
+            return true;
+        }
+        if let Ok(network) = rule.parse::<ipnet::IpNet>() {
+            return address.is_some_and(|address| network.contains(&address));
+        }
+        if let Ok(ip) = rule.parse::<std::net::IpAddr>() {
+            return address == Some(ip);
+        }
+        if address.is_some() {
+            return false;
+        }
         if rule == "*" {
             return true;
         }
 
-        if let Some(address) = address {
-            return rule
-                .parse::<ipnet::IpNet>()
-                .is_ok_and(|network| network.contains(&address))
-                || rule
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip == address);
+        let domain = match mode {
+            BypassMode::Custom => rule.trim_start_matches('.'),
+            BypassMode::System => rule.strip_prefix('.').unwrap_or(rule),
+        };
+        if mode == BypassMode::Custom && domain.is_empty() {
+            return false;
         }
 
-        let rule = rule.trim_start_matches('.');
-
-        !rule.is_empty()
-            && (host == rule
-                || host
-                    .strip_suffix(rule)
-                    .is_some_and(|prefix| prefix.ends_with('.')))
+        host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
     })
 }

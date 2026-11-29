@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, Write as _},
@@ -19,19 +20,12 @@ pub struct Environment {
 
 /// A variable in the file. A plain string is the original format and is
 /// not secret; a secret variable is a table with its value and the flag.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-enum StoredVariable<'a> {
-    Plain(&'a str),
-    Flagged { value: &'a str, secret: bool },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LoadedVariable {
-    Plain(String),
+enum FileVariable<'a> {
+    Plain(Cow<'a, str>),
     Flagged {
-        value: String,
+        value: Cow<'a, str>,
         #[serde(default)]
         secret: bool,
     },
@@ -56,18 +50,18 @@ impl Environment {
     }
 
     pub fn save_file(&self) -> Result<(), EnvironmentSaveError> {
-        let path = &self.path;
-        let entries: BTreeMap<&str, StoredVariable> = self
+        let entries: BTreeMap<&str, FileVariable<'_>> = self
             .entries
             .iter()
             .map(|(key, value)| {
+                let value = Cow::Borrowed(value.as_str());
                 let variable = if self.secrets.contains(key) {
-                    StoredVariable::Flagged {
+                    FileVariable::Flagged {
                         value,
                         secret: true,
                     }
                 } else {
-                    StoredVariable::Plain(value)
+                    FileVariable::Plain(value)
                 };
 
                 (key.as_str(), variable)
@@ -76,13 +70,13 @@ impl Environment {
 
         let source =
             toml::to_string_pretty(&entries).map_err(|source| EnvironmentSaveError::Serialize {
-                path: path.to_path_buf(),
+                path: self.path.clone(),
                 source,
             })?;
 
-        write_file_atomically(path, source.as_bytes()).map_err(|source| {
+        write_file_atomically(&self.path, source.as_bytes()).map_err(|source| {
             EnvironmentSaveError::Write {
-                path: path.to_path_buf(),
+                path: self.path.clone(),
                 source,
             }
         })
@@ -93,18 +87,18 @@ impl Environment {
     }
 
     pub(super) fn from_toml(path: &Path, source: &str) -> Result<Self, EnvironmentLoadError> {
-        let variables: HashMap<String, LoadedVariable> =
+        let variables: HashMap<String, FileVariable<'_>> =
             toml::from_str(source).map_err(|source| EnvironmentLoadError::Parse {
                 path: path.to_path_buf(),
                 source,
             })?;
 
-        let mut entries = HashMap::new();
+        let mut entries = HashMap::with_capacity(variables.len());
         let mut secrets = HashSet::new();
         for (key, variable) in variables {
             let value = match variable {
-                LoadedVariable::Plain(value) => value,
-                LoadedVariable::Flagged { value, secret } => {
+                FileVariable::Plain(value) => value,
+                FileVariable::Flagged { value, secret } => {
                     if secret {
                         secrets.insert(key.clone());
                     }
@@ -113,7 +107,7 @@ impl Environment {
                 }
             };
 
-            entries.insert(key, value);
+            entries.insert(key, value.into_owned());
         }
 
         Ok(Self {
@@ -134,35 +128,29 @@ fn write_file_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
         Err(error) => return Err(error),
     };
-    let path = target.as_path();
 
-    let permissions = match fs::metadata(path) {
-        Ok(metadata) => {
-            let permissions = metadata.permissions();
-            if permissions.readonly() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "The environment file is read-only.",
-                ));
-            }
-
-            Some(permissions)
+    let permissions = match fs::metadata(&target) {
+        Ok(metadata) if metadata.permissions().readonly() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The environment file is read-only.",
+            ));
         }
+        Ok(metadata) => Some(metadata.permissions()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let temporary = path.with_file_name(format!(".request-eagle-{}.tmp", Uuid::new_v4()));
+
+    let temporary = target.with_file_name(format!(".request-eagle-{}.tmp", Uuid::new_v4()));
     let mut file = fs::File::create_new(&temporary)?;
     let result = (|| {
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
-
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
-
-        fs::rename(&temporary, path)
+        fs::rename(&temporary, &target)
     })();
 
     if result.is_err() {

@@ -45,10 +45,12 @@ pub(super) fn from_clipboard(text: &str) -> Option<Flow> {
 /// connections between them. Returns the new blocks' IDs.
 pub(super) fn paste(flow: &mut Flow, copied: Flow, offset: Point<f32>) -> Vec<String> {
     let mut ids = HashMap::new();
+    let mut pasted = Vec::with_capacity(copied.blocks.len());
 
     for mut block in copied.blocks {
         let id = flow.next_block_id();
         ids.insert(block.id.clone(), id.clone());
+        pasted.push(id.clone());
         block.id = id;
         block.x += offset.x;
         block.y += offset.y;
@@ -63,8 +65,6 @@ pub(super) fn paste(flow: &mut Flow, copied: Flow, offset: Point<f32>) -> Vec<St
         }
     }
 
-    let mut pasted: Vec<String> = ids.into_values().collect();
-    pasted.sort_by_key(|id| flow.blocks.iter().position(|block| &block.id == id));
     pasted
 }
 
@@ -143,9 +143,10 @@ pub(super) fn arrange(flow: &mut Flow, measure: impl Fn(&Block) -> Size<f32>) {
 
     let count = flow.blocks.len();
     let is_note = |index: usize| matches!(flow.blocks[index].kind, BlockKind::Note { .. });
+    let mut sizes: Vec<Size<f32>> = flow.blocks.iter().map(measure).collect();
     let bounds = |index: usize| Bounds {
         origin: point(flow.blocks[index].x, flow.blocks[index].y),
-        size: measure(&flow.blocks[index]),
+        size: sizes[index],
     };
     let index: HashMap<&str, usize> = flow
         .blocks
@@ -175,7 +176,7 @@ pub(super) fn arrange(flow: &mut Flow, measure: impl Fn(&Block) -> Size<f32>) {
                     is_note(other) && geometry::contains(&bounds(other), &bounds(block))
                 })
                 .min_by(|&a, &b| {
-                    let area = |note: usize| bounds(note).size.width * bounds(note).size.height;
+                    let area = |note: usize| sizes[note].width * sizes[note].height;
                     area(a).total_cmp(&area(b))
                 })
         })
@@ -183,9 +184,6 @@ pub(super) fn arrange(flow: &mut Flow, measure: impl Fn(&Block) -> Size<f32>) {
 
     // Arrange each Note's blocks within it.
     let mut inside = vec![point(0., 0.); count];
-    let mut sizes: Vec<Size<f32>> = (0..count)
-        .map(|block| measure(&flow.blocks[block]))
-        .collect();
     for note in (0..count).filter(|&block| is_note(block)) {
         let members: Vec<usize> = (0..count)
             .filter(|&block| frame[block] == Some(note))

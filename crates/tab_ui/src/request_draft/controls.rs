@@ -1,7 +1,8 @@
-use gpui_kit::base::{Tab, Tabs};
+use collection::SavedLocation;
+use gpui_kit::base::Tabs;
 use gpui_kit::component::{
     button::*,
-    input::{Input, InputGroup, InputGroupAddon, InputGroupAddonAlignment},
+    input::{EditorState, Input, InputEvent, InputGroup, InputGroupAddon, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     *,
 };
@@ -12,20 +13,178 @@ use request_eagle_theme::{method_color, protocol_icon};
 use super::draft::{RequestDraft, RequestSection};
 use super::execution::{Exchange, Stream};
 use crate::actions::SendRequest;
-use crate::cite::editable_field_menu;
+use crate::cite::{self, CiteSource, Quote, editable_field_menu};
 use crate::storage::Storage;
-use crate::variable_input::with_variables;
-use collection::SavedLocation;
+use crate::variable_input::{VariableInput, VariableTarget, with_variables};
+use crate::variables::VariableScope;
+use crate::{draft, request_settings, ui};
+
+/// A text input paired with its variable-completion overlay.
+#[derive(Clone)]
+pub(crate) struct VariableField {
+    pub input: Entity<InputState>,
+    pub completion: Entity<VariableInput>,
+}
+
+impl VariableField {
+    pub(crate) fn new(
+        placeholder: &'static str,
+        value: String,
+        scope: Entity<VariableScope>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(value)
+        });
+        let completion = cx
+            .new(|cx| VariableInput::new(VariableTarget::Input(input.clone()), scope, window, cx));
+
+        Self { input, completion }
+    }
+
+    pub(crate) fn focus_selected(&self, window: &mut Window, cx: &mut App) {
+        self.input.update(cx, |input, cx| {
+            input.select_all(window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    pub(crate) fn on_change_in<T: 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        on_change: impl Fn(&mut T, SharedString, &mut Window, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        cx.subscribe_in(
+            &self.input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    on_change(this, input.read(cx).value(), window, cx);
+                }
+            },
+        )
+    }
+}
+
+/// A code editor paired with Vim mode and variable completion.
+#[derive(Clone)]
+pub(crate) struct VariableEditor {
+    pub editor: Entity<EditorState>,
+    pub vim: Entity<crate::vim::Vim>,
+    pub completion: Entity<VariableInput>,
+}
+
+impl VariableEditor {
+    pub(crate) fn new(
+        language: &'static str,
+        placeholder: &'static str,
+        value: String,
+        scope: Entity<VariableScope>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language(language)
+                .line_number(true)
+                .soft_wrap(true)
+                .placeholder(placeholder)
+                .default_value(value)
+        });
+        let vim = cx.new(|cx| crate::vim::Vim::new(editor.clone(), cx));
+        let completion = cx.new(|cx| {
+            VariableInput::new(VariableTarget::Editor(editor.clone()), scope, window, cx)
+        });
+
+        Self {
+            editor,
+            vim,
+            completion,
+        }
+    }
+
+    pub(crate) fn render(&self, selector: &'static str, aria_label: &'static str, cx: &App) -> Div {
+        let editor = with_variables(
+            &self.completion,
+            ui::code_editor(&self.editor, cx)
+                .context_menu(editable_field_menu)
+                .aria_label(aria_label),
+        )
+        .h_full();
+
+        ui::vim_editor(&self.vim, editor, cx).debug_selector(move || selector.into())
+    }
+
+    pub(crate) fn quote(
+        &self,
+        source: CiteSource,
+        language: Option<&'static str>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Quote> {
+        cite::quote_editor(
+            Some(&self.editor),
+            Some(&self.vim),
+            source,
+            language,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn on_change<T: 'static>(
+        &self,
+        cx: &mut Context<T>,
+        on_change: impl Fn(&mut T, SharedString, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        cx.subscribe(&self.editor, move |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                on_change(this, input.read(cx).value(), cx);
+            }
+        })
+    }
+}
+
+/// The draft header bar above its URL bar: protocol icon, breadcrumbs, and an
+/// optional trailing action such as the code-snippet toggle.
+pub(crate) fn draft_address(
+    protocol: &'static str,
+    storage: &Storage,
+    trailing: Option<AnyElement>,
+    url_bar: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let header = request_header(protocol, storage, cx);
+
+    v_flex()
+        .size_full()
+        .gap_2()
+        .child(match trailing {
+            Some(trailing) => h_flex()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(header))
+                .child(trailing)
+                .into_any_element(),
+            None => header.into_any_element(),
+        })
+        .child(url_bar)
+        .into_any_element()
+}
 
 /// The request's protocol, `HTTP`, `gRPC` or `WS`, and where it is saved. An
 /// unsaved request shows the name given in its tab.
-pub(crate) fn request_header(
-    protocol: &'static str,
-    storage: &Storage,
-    cx: &App,
-) -> impl IntoElement + use<> {
+fn request_header(protocol: &'static str, storage: &Storage, cx: &App) -> impl IntoElement + use<> {
     let location = storage.location();
     let name = storage.name().unwrap_or_else(|| "Untitled Request".into());
+    let chevron = || {
+        Icon::new(IconName::ChevronRight)
+            .size_3()
+            .text_color(cx.theme().muted_foreground)
+    };
 
     h_flex()
         .flex_none()
@@ -60,11 +219,7 @@ pub(crate) fn request_header(
                                 .text_color(cx.theme().muted_foreground)
                                 .child(collection),
                         )
-                        .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size_3()
-                                .text_color(cx.theme().muted_foreground),
-                        )
+                        .child(chevron())
                     },
                 )
                 .children(
@@ -82,11 +237,7 @@ pub(crate) fn request_header(
                                         .text_color(cx.theme().muted_foreground)
                                         .child(folder.clone()),
                                 )
-                                .child(
-                                    Icon::new(IconName::ChevronRight)
-                                        .size_3()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
+                                .child(chevron())
                         }),
                 )
                 .child(
@@ -113,26 +264,19 @@ impl RequestDraft {
         let draft = cx.entity().downgrade();
         let paste_target = draft.clone();
         let sending = matches!(self.exchange, Exchange::Sending { .. });
-        let (label, accessibility_label) = match &self.exchange {
-            Exchange::Idle => ("Send", "Send request"),
+        let (label, accessibility_label, stopping) = match &self.exchange {
+            Exchange::Idle => ("Send", "Send request", false),
             Exchange::Sending {
                 stream: Stream::Open(_),
                 ..
-            } => ("Stop", "Stop event stream"),
+            } => ("Stop", "Stop event stream", false),
             // Stopping lasts until the stream ends.
             Exchange::Sending {
                 stream: Stream::Stopping,
                 ..
-            } => ("Stopping…", "Stop event stream"),
-            Exchange::Sending { .. } => ("Cancel", "Cancel request"),
+            } => ("Stopping…", "Stop event stream", true),
+            Exchange::Sending { .. } => ("Cancel", "Cancel request", false),
         };
-        let stopping = matches!(
-            self.exchange,
-            Exchange::Sending {
-                stream: Stream::Stopping,
-                ..
-            }
-        );
         let method_button = Button::new("request-method")
             .debug_selector(|| "request-method".into())
             .ghost()
@@ -206,11 +350,11 @@ impl RequestDraft {
                         div()
                             .debug_selector(|| "request-url".into())
                             .child(with_variables(
-                                self.url_completion.as_ref().unwrap(),
+                                &url.completion,
                                 InputGroup::new("request-url-group")
                                     .invalid(url_missing)
                                     .input(
-                                        Input::new(&url)
+                                        Input::new(&url.input)
                                             .aria_label("Request URL")
                                             .context_menu(editable_field_menu)
                                             // A pasted cURL command fills in
@@ -238,25 +382,11 @@ impl RequestDraft {
                                             .child(method_button),
                                     )
                                     .when(url_missing, |group| {
-                                        group.addon(
-                                            InputGroupAddon::new("request-url-missing")
-                                                .align(InputGroupAddonAlignment::InlineEnd)
-                                                // Shares the empty URL's room, so both
-                                                // shrink in narrow windows.
-                                                .flex_1()
-                                                .min_w_0()
-                                                .justify_end()
-                                                .pr_3()
-                                                .text_color(cx.theme().danger)
-                                                .child(
-                                                    div()
-                                                        .debug_selector(|| {
-                                                            "request-url-missing".into()
-                                                        })
-                                                        .truncate()
-                                                        .child("Enter a request URL"),
-                                                ),
-                                        )
+                                        group.addon(draft::url_missing_addon(
+                                            "request-url-missing",
+                                            "Enter a request URL",
+                                            cx,
+                                        ))
                                     }),
                             )),
                     ),
@@ -325,31 +455,13 @@ impl RequestDraft {
                         _ => 0,
                     };
 
-                    Tab::new(label)
+                    ui::section_tab(label, selected, cx)
                         .debug_selector(move || format!("request-section-{label}"))
-                        .selected(selected)
                         .disabled(section.is_none())
-                        .accessibility_label(label)
-                        .flex_none()
-                        .h_8()
-                        .px_2()
-                        .gap_1()
-                        .rounded(cx.theme().radius_tokens().md)
-                        .text_color(cx.theme().muted_foreground)
-                        .when(selected, |this| {
-                            this.bg(cx.theme().muted).text_color(cx.theme().foreground)
-                        })
-                        .when(section.is_some(), |this| {
-                            this.hover(|this| this.bg(cx.theme().muted))
-                        })
-                        .child(label)
                         .when(count > 0, |this| {
-                            this.child(
-                                crate::section_count::section_count(count, selected, cx)
-                                    .debug_selector(move || {
-                                        format!("request-section-{label}-count-{count}")
-                                    }),
-                            )
+                            this.child(ui::section_count(count, selected, cx).debug_selector(
+                                move || format!("request-section-{label}-count-{count}"),
+                            ))
                         })
                         .when_some(section, |this, section| {
                             this.on_click(cx.listener(move |this, _, window, cx| {
@@ -360,5 +472,75 @@ impl RequestDraft {
                         })
                 })),
         )
+    }
+
+    pub(super) fn timeout_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(timeout) = &self.timeout {
+            return timeout.clone();
+        }
+
+        let timeout = request_settings::timeout_field(
+            self.request.settings.timeout_ms,
+            window,
+            cx,
+            &mut self._subscriptions,
+            |this, timeout, cx| {
+                this.request.settings.timeout_ms = timeout;
+                cx.notify();
+            },
+        );
+        self.timeout = Some(timeout.clone());
+
+        timeout
+    }
+
+    pub(super) fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let timeout = self.timeout_state(window, cx);
+        let settings = &self.request.settings;
+        let preferences = request_settings::preferences(cx);
+
+        request_settings::rows(
+            [
+                request_settings::timeout_row(
+                    "request-timeout",
+                    "Request timeout",
+                    "How long to wait for the complete response, in ms. To never time out, set to 0. Empty follows Settings.",
+                    &timeout,
+                    cx,
+                ),
+                request_settings::row(
+                    "Follow redirects",
+                    "Automatically follow HTTP redirects to the final response. Follows Settings until changed here.",
+                    request_settings::override_switch(
+                        "request-follow-redirects",
+                        "Follow redirects",
+                        settings.follow_redirects,
+                        preferences.follow_all_redirects,
+                        cx.listener(|this, value: &Option<bool>, _, cx| {
+                            this.request.settings.follow_redirects = *value;
+                            cx.notify();
+                        }),
+                    ),
+                    cx,
+                ),
+                request_settings::verify_certificates_row(
+                    "request-verify-certificates",
+                    "Verify the server certificate before sending the request. Follows Settings until changed here.",
+                    settings.verify_certificates,
+                    cx.listener(|this, value: &Option<bool>, _, cx| {
+                        this.request.settings.verify_certificates = *value;
+                        cx.notify();
+                    }),
+                    cx,
+                ),
+            ],
+            cx,
+        )
+        .debug_selector(|| "request-settings".into())
+        .into_any_element()
     }
 }

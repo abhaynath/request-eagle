@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use gpui_kit::component::{
-    input::{EditorState, InputEvent, InputState},
+    input::{EditorState, InputState},
     select::{SearchableVec, SelectEvent, SelectState},
     *,
 };
@@ -142,6 +142,33 @@ impl AuthEditor {
         self.changed(cx);
     }
 
+    fn select_state(
+        &mut self,
+        options: impl IntoIterator<Item = &'static str>,
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_confirm: impl Fn(&mut Self, &str, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Entity<SelectState<Options>> {
+        let labels: Vec<SharedString> = options.into_iter().map(SharedString::from).collect();
+        let selected = selected
+            .and_then(|label| labels.iter().position(|option| option.as_ref() == label))
+            .map(IndexPath::new);
+        let select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(labels), selected, window, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &select,
+            window,
+            move |this, _, event: &SelectEvent<Options>, window, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    on_confirm(this, label, window, cx);
+                }
+            },
+        ));
+
+        select
+    }
+
     pub(super) fn kinds(
         &mut self,
         window: &mut Window,
@@ -151,27 +178,24 @@ impl AuthEditor {
             return kinds.clone();
         }
 
-        let offered: Vec<AuthKind> = AuthKind::ALL
-            .into_iter()
-            .filter(|kind| self.target.offers(*kind))
-            .collect();
-        let labels: Vec<SharedString> = offered.iter().map(|kind| kind.label().into()).collect();
-        let selected = offered
-            .iter()
-            .position(|kind| *kind == self.auth.kind())
-            .map(IndexPath::new);
-        let kinds = cx.new(|cx| SelectState::new(SearchableVec::new(labels), selected, window, cx));
-        self._subscriptions.push(cx.subscribe_in(
-            &kinds,
+        let target = self.target;
+        let kinds = self.select_state(
+            AuthKind::ALL
+                .into_iter()
+                .filter(|kind| target.offers(*kind))
+                .map(AuthKind::label),
+            Some(self.auth.kind().label()),
             window,
-            move |this, _, event: &SelectEvent<Options>, window, cx| {
-                if let SelectEvent::Confirm(Some(label)) = event
-                    && let Some(kind) = offered.iter().find(|kind| kind.label() == label.as_ref())
+            cx,
+            move |this, label, window, cx| {
+                if let Some(kind) = AuthKind::ALL
+                    .into_iter()
+                    .find(|kind| target.offers(*kind) && kind.label() == label)
                 {
-                    this.set_kind(*kind, window, cx);
+                    this.set_kind(kind, window, cx);
                 }
             },
-        ));
+        );
         self.kinds = Some(kinds.clone());
 
         kinds
@@ -200,14 +224,6 @@ impl AuthEditor {
                         .placeholder(field.placeholder(kind))
                         .default_value(text)
                 });
-                self._subscriptions.push(cx.subscribe(
-                    &editor,
-                    move |this, editor, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.set_text(field, editor.read(cx).value().to_string(), cx);
-                        }
-                    },
-                ));
                 VariableTarget::Editor(editor)
             } else {
                 let input = cx.new(|cx| {
@@ -216,16 +232,10 @@ impl AuthEditor {
                         .masked(field.secret())
                         .default_value(text)
                 });
-                self._subscriptions.push(cx.subscribe(
-                    &input,
-                    move |this, input, event: &InputEvent, cx| {
-                        if matches!(event, InputEvent::Change) {
-                            this.set_text(field, input.read(cx).value().to_string(), cx);
-                        }
-                    },
-                ));
                 VariableTarget::Input(input)
             };
+            self._subscriptions
+                .push(target.on_change(cx, move |this, value, cx| this.set_text(field, value, cx)));
             let scope = self.scope.clone();
             let completion = cx.new(|cx| VariableInput::new(target.clone(), scope, window, cx));
 
@@ -255,28 +265,20 @@ impl AuthEditor {
             return select.clone();
         }
 
-        let options = choice.options();
-        let selected = choice
-            .selected(&self.auth)
-            .and_then(|label| options.iter().position(|option| *option == label))
-            .map(IndexPath::new);
-        let labels: Vec<SharedString> = options.into_iter().map(SharedString::from).collect();
-        let select =
-            cx.new(|cx| SelectState::new(SearchableVec::new(labels), selected, window, cx));
-        self._subscriptions.push(cx.subscribe_in(
-            &select,
+        let select = self.select_state(
+            choice.options(),
+            choice.selected(&self.auth),
             window,
-            move |this, _, event: &SelectEvent<Options>, window, cx| {
-                if let SelectEvent::Confirm(Some(label)) = event
-                    && choice.selected(&this.auth) != Some(label.as_ref())
-                {
+            cx,
+            move |this, label, window, cx| {
+                if choice.selected(&this.auth) != Some(label) {
                     choice.select(&mut this.auth, label);
                     // The choice may show other fields.
                     this.prepare(window, cx);
                     this.changed(cx);
                 }
             },
-        ));
+        );
         self.choices.insert(key, select.clone());
 
         select
@@ -291,14 +293,7 @@ impl AuthEditor {
         cx: &mut Context<Self>,
     ) {
         if let Some(input) = self.inputs.get(&(self.auth.kind(), field)) {
-            match &input.target {
-                VariableTarget::Input(input) => {
-                    input.update(cx, |input, cx| input.set_value(value.clone(), window, cx))
-                }
-                VariableTarget::Editor(editor) => {
-                    editor.update(cx, |editor, cx| editor.set_value(value.clone(), window, cx))
-                }
-            }
+            input.target.set_value(value.clone(), window, cx);
         }
 
         self.set_text(field, value, cx);

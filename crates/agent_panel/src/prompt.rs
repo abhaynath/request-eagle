@@ -2,7 +2,7 @@
 //! context the agent reads where it is in the message, and, at the start of a
 //! thread, what the agent should know about Request Eagle.
 
-use std::{io::Write as _, path::PathBuf};
+use std::{fmt::Write as _, io::Write as _, path::PathBuf};
 
 use tempfile::TempPath;
 
@@ -70,8 +70,8 @@ pub(crate) fn prompt(
     files: &mut Vec<TempPath>,
 ) -> Vec<ContentBlock> {
     let mut blocks: Vec<ContentBlock> = briefing
-        .map(|briefing| ContentBlock::Text(TextContent::new(briefing)))
         .into_iter()
+        .map(|briefing| ContentBlock::Text(TextContent::new(briefing)))
         .collect();
 
     let text = content.text();
@@ -128,44 +128,37 @@ pub(crate) fn quote(cite: &Cite, files: &mut Vec<TempPath>) -> String {
         origin.request
     );
     if let Some(status) = &origin.status {
-        about.push_str(&format!(", which responded {status}"));
+        let _ = write!(about, ", which responded {status}");
     }
     match cite.lines {
-        Some((first, last)) if first == last => about.push_str(&format!(", line {first}")),
-        Some((first, last)) => about.push_str(&format!(", lines {first}–{last}")),
+        Some((first, last)) if first == last => _ = write!(about, ", line {first}"),
+        Some((first, last)) => _ = write!(about, ", lines {first}–{last}"),
         None => {}
     }
-    about.push('.');
-    if let Some(file) = &origin.file {
-        about.push_str(&format!("\nSaved in {}", file.display()));
-        if origin.unsaved_changes {
-            about.push_str(", with changes in the tab that are not saved yet");
+    match &origin.file {
+        Some(file) => {
+            let unsaved = if origin.unsaved_changes {
+                ", with changes in the tab that are not saved yet"
+            } else {
+                ""
+            };
+            let _ = write!(about, ".\nSaved in {}{unsaved}.", file.display());
         }
-        about.push('.');
-    } else {
-        about.push_str("\nThe request is not saved to a file.");
+        None => about.push_str(".\nThe request is not saved to a file."),
     }
 
     let mut text = cite.text.as_str();
     if text.len() > CITE_LIMIT {
-        let mut end = CITE_LIMIT;
-        while !text.is_char_boundary(end) {
-            end -= 1;
+        text = &text[..text.floor_char_boundary(CITE_LIMIT)];
+        about.push_str("\nIt is long, so this is its start.");
+        if let Some(file) = save(&cite.text) {
+            let _ = write!(about, " All of it is in {}.", file.display());
+            files.push(file);
         }
-        match save(&cite.text) {
-            Some(file) => {
-                about.push_str(&format!(
-                    "\nIt is long, so this is its start. All of it is in {}.",
-                    file.display()
-                ));
-                files.push(file);
-            }
-            None => about.push_str("\nIt is long, so this is its start."),
-        }
-        text = &text[..end];
     }
 
-    let fence = "`".repeat(longest_backtick_run(text).max(2) + 1);
+    let backticks = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(backticks.max(2) + 1);
     format!(
         "{about}\n\n{fence}{}\n{text}\n{fence}",
         cite.language.unwrap_or("")
@@ -185,13 +178,15 @@ pub(crate) fn describe(mention: &Mention) -> String {
             collection,
             folders,
         } => {
-            let mut text =
-                format!("Request \"{name}\" ({method} {url}) in the collection \"{collection}\"");
-            if !folders.is_empty() {
-                text.push_str(&format!(", folder \"{}\"", folders.join("/")));
-            }
-            text.push_str(&format!(".\nSaved in {path}."));
-            text
+            let folder = if folders.is_empty() {
+                String::new()
+            } else {
+                format!(", folder \"{}\"", folders.join("/"))
+            };
+            format!(
+                "Request \"{name}\" ({method} {url}) in the collection \"{collection}\"{folder}.\n\
+                 Saved in {path}."
+            )
         }
         MentionKind::Flow => format!("Flow \"{name}\".\nSaved in {path}."),
         MentionKind::Collection => format!("Collection \"{name}\", the folder {path}."),
@@ -209,11 +204,4 @@ fn save(text: &str) -> Option<TempPath> {
     file.write_all(text.as_bytes()).ok()?;
 
     Some(file.into_temp_path())
-}
-
-fn longest_backtick_run(text: &str) -> usize {
-    text.split(|character| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0)
 }

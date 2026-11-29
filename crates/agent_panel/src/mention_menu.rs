@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::component::{input::InlineToken, *};
+use gpui_kit::component::*;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use request_eagle_theme::method_label;
 
@@ -15,10 +15,10 @@ use crate::thread::Reference;
 /// How many rows show before the list scrolls.
 const VISIBLE_ROWS: usize = 8;
 
-/// Lists what a message can mention.
 type ListMentionable = Box<dyn Fn(&App) -> Vec<Mention>>;
 
 pub(crate) struct MentionMenu {
+    /// Lists what a message can mention.
     list: ListMentionable,
     /// The message's text and caret the menu last followed, while the
     /// message box has focus and nothing is selected in it.
@@ -150,30 +150,11 @@ impl AgentPanel {
         let Some(open) = self.mention_menu.open.take() else {
             return;
         };
-        let Some(mention) = open
-            .matches
-            .get(row)
-            .map(|index| open.mentions[*index].clone())
-        else {
+        let Some(&index) = open.matches.get(row) else {
             return;
         };
-
-        let id = self.reference_id("mention");
-        let label = mention.label();
-        let token = InlineToken::new(id.clone(), format!("@{label}")).with_label(label);
-        let inserted = self.composer.update(cx, |composer, cx| {
-            let inserted = composer.replace_range_with_token(open.range, token, window, cx);
-            if inserted.is_ok() {
-                composer.replace(" ", window, cx);
-            }
-
-            inserted
-        });
-
-        if inserted.is_ok() {
-            self.references.push((id, Reference::Mention(mention)));
-        }
-        cx.notify();
+        let mention = open.mentions[index].clone();
+        self.insert_reference(Reference::Mention(mention), Some(open.range), window, cx);
     }
 
     /// The menu, above the message box, while it is open there.
@@ -264,13 +245,10 @@ impl AgentPanel {
         let theme = cx.theme();
         let badge = match &mention.kind {
             MentionKind::Request { method, .. } => method_label(*method, cx),
-            MentionKind::Flow => Icon::default()
-                .path("icons/workflow.svg")
-                .size_4()
-                .text_color(theme.chart_4)
-                .into_any_element(),
-            MentionKind::Collection => Icon::default()
-                .path("icons/package.svg")
+            MentionKind::Flow => mention.kind.icon(cx).size_4().into_any_element(),
+            MentionKind::Collection => mention
+                .kind
+                .icon(cx)
                 .size_4()
                 .text_color(theme.muted_foreground)
                 .into_any_element(),

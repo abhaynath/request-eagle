@@ -16,7 +16,6 @@ pub(crate) fn parse(path: &Path, bytes: &[u8]) -> Result<Vec<DataRow>, String> {
             .is_some_and(|extension| extension.eq_ignore_ascii_case(name))
     };
     let json = extension("json") || text.trim_start().starts_with('[');
-
     let rows = if json {
         json_rows(text)?
     } else {
@@ -56,28 +55,31 @@ fn json_rows(text: &str) -> Result<Vec<DataRow>, String> {
 }
 
 fn csv_rows(text: &str) -> Result<Vec<DataRow>, String> {
+    let csv_error = |error: csv::Error| format!("The CSV data file cannot be read: {error}");
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .from_reader(text.as_bytes());
-    let names = reader
+    let columns: Vec<_> = reader
         .headers()
-        .map_err(|error| format!("The CSV data file cannot be read: {error}"))?
+        .map_err(csv_error)?
         .iter()
-        .map(|name| name.trim().to_owned())
-        .collect::<Vec<_>>();
+        .map(str::trim)
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(column, name)| (column, name.to_owned()))
+        .collect();
 
     reader
         .records()
         .map(|record| {
-            let record =
-                record.map_err(|error| format!("The CSV data file cannot be read: {error}"))?;
+            let record = record.map_err(csv_error)?;
 
             // A short row leaves its last columns empty.
-            Ok(names
+            Ok(columns
                 .iter()
-                .enumerate()
-                .filter(|(_, name)| !name.is_empty())
-                .map(|(column, name)| (name.clone(), record.get(column).unwrap_or_default().into()))
+                .map(|(column, name)| {
+                    (name.clone(), record.get(*column).unwrap_or_default().into())
+                })
                 .collect())
         })
         .collect()

@@ -2,6 +2,7 @@ use gpui_kit::component::{ActiveTheme as _, input::RopeExt as _};
 use gpui_kit::*;
 
 use super::{Vim, motions::next};
+use crate::ui::editor_bg;
 
 /// Paint after the editor so the block uses this frame's text layout,
 /// including wrapping, the line-number gutter, and scrolling.
@@ -59,16 +60,10 @@ pub(super) fn layout(vim: &Entity<Vim>, window: &Window, cx: &App) -> Option<Blo
         None | Some('\n' | '\r' | '\t') => " ".to_owned(),
         _ => text.slice(offset..next(text, offset)).to_string(),
     };
-    let background = cx
-        .theme()
-        .highlight_theme
-        .style
-        .editor_background
-        .unwrap_or_else(|| cx.theme().input_background());
     let run = TextRun {
         len: character.len(),
         font: font(cx.theme().mono_font_family.clone()),
-        color: background,
+        color: editor_bg(cx),
         ..Default::default()
     };
     // Request body and script editors both use text_sm.

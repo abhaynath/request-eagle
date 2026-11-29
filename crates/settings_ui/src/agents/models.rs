@@ -3,7 +3,7 @@ use gpui_kit::{prelude::*, *};
 use preferences::ModelPreference;
 
 use super::page::AgentSettings;
-use crate::layout::section;
+use crate::layout::{bordered_block, section};
 
 /// Move a model above the shown model before it, or below the one after
 /// it. Hidden models keep their places.
@@ -35,24 +35,14 @@ pub(super) fn set_hidden(models: &mut [ModelPreference], id: &str, hidden: bool)
 }
 
 impl AgentSettings {
-    pub(super) fn models(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn models(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let agent = self.selected;
         let models = self.provider(cx).models;
-        let hidden = models.iter().filter(|model| model.hidden).count();
-        let shown: Vec<&ModelPreference> = models.iter().filter(|model| !model.hidden).collect();
-        let last = shown.len().saturating_sub(1);
-        let shown_rows: Vec<AnyElement> = shown
-            .iter()
-            .enumerate()
-            .map(|(position, model)| self.model_row(model, position, last, cx))
-            .collect();
-        let hidden_rows: Vec<AnyElement> = models
-            .iter()
-            .filter(|model| model.hidden)
-            .map(|model| self.model_row(model, 0, 0, cx))
-            .collect();
+        let (hidden_models, shown_models): (Vec<_>, Vec<_>) =
+            models.iter().partition(|model| model.hidden);
+        let hidden = hidden_models.len();
+        let last = shown_models.len().saturating_sub(1);
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
 
         let body = if models.is_empty() {
             div()
@@ -91,7 +81,12 @@ impl AgentSettings {
                                 })),
                         ),
                 )
-                .children(shown_rows)
+                .children(
+                    shown_models
+                        .iter()
+                        .enumerate()
+                        .map(|(position, model)| self.model_row(model, position, last, cx)),
+                )
                 .when(hidden > 0, |this| {
                     this.child(
                         div()
@@ -102,18 +97,18 @@ impl AgentSettings {
                             .text_color(muted)
                             .child("Hidden from the model menu"),
                     )
-                    .children(hidden_rows)
+                    .children(
+                        hidden_models
+                            .iter()
+                            .map(|model| self.model_row(model, 0, 0, cx)),
+                    )
                 })
                 .into_any_element()
         };
 
         section("Models").child(
-            v_flex()
-                .w_full()
-                .py_4()
+            bordered_block(cx)
                 .gap_3()
-                .border_t_1()
-                .border_color(border)
                 .child(div().text_color(muted).child(format!(
                     "The models {} offers, in the order the panel's model menu lists them. \
                      Hidden ones stay out of the menu.",
@@ -130,27 +125,28 @@ impl AgentSettings {
         model: &ModelPreference,
         position: usize,
         last: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let id = model.id.clone();
         let shown = !model.hidden;
         let reorder = |up: bool| {
+            let (name, icon, label, disabled) = if up {
+                ("up", IconName::ArrowUp, "Move up", position == 0)
+            } else {
+                ("down", IconName::ArrowDown, "Move down", position == last)
+            };
             let id = id.clone();
+
             Button::new(SharedString::from(format!(
-                "agent-model-{}-{}",
-                if up { "up" } else { "down" },
+                "agent-model-{name}-{}",
                 model.id
             )))
             .ghost()
             .xsmall()
-            .icon(if up {
-                IconName::ArrowUp
-            } else {
-                IconName::ArrowDown
-            })
-            .accessibility_label(if up { "Move up" } else { "Move down" })
-            .disabled(if up { position == 0 } else { position == last })
+            .icon(icon)
+            .accessibility_label(label)
+            .disabled(disabled)
             .on_click(cx.listener(move |this, _, _, cx| {
                 let id = id.clone();
                 this.update_provider(cx, |provider| move_model(&mut provider.models, &id, up));
@@ -215,6 +211,5 @@ impl AgentSettings {
                     });
                 })),
             )
-            .into_any_element()
     }
 }

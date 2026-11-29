@@ -49,6 +49,48 @@ pub(super) enum Choice {
     Algorithm,
 }
 
+macro_rules! match_field {
+    ($auth:expr, $field:expr $(, $mut:tt)?) => {
+        Some(match ($auth, $field) {
+            (Auth::ApiKey(auth), Self::Key) => &$($mut)? auth.key,
+            (Auth::ApiKey(auth), Self::Value) => &$($mut)? auth.value,
+            (Auth::Bearer(auth), Self::Token) => &$($mut)? auth.token,
+            (Auth::Basic(auth) | Auth::Digest(auth), Self::Username) => &$($mut)? auth.username,
+            (Auth::Basic(auth) | Auth::Digest(auth), Self::Password) => &$($mut)? auth.password,
+            (Auth::OAuth1(auth), Self::ConsumerKey) => &$($mut)? auth.consumer_key,
+            (Auth::OAuth1(auth), Self::ConsumerSecret) => &$($mut)? auth.consumer_secret,
+            (Auth::OAuth1(auth), Self::AccessToken) => &$($mut)? auth.access_token,
+            (Auth::OAuth1(auth), Self::TokenSecret) => &$($mut)? auth.token_secret,
+            (Auth::OAuth1(auth), Self::PrivateKey) => &$($mut)? auth.private_key,
+            (Auth::OAuth1(auth), Self::CallbackUrl) => &$($mut)? auth.callback_url,
+            (Auth::OAuth1(auth), Self::Verifier) => &$($mut)? auth.verifier,
+            (Auth::OAuth1(auth), Self::Realm) => &$($mut)? auth.realm,
+            (Auth::OAuth2(auth), Self::AccessToken) => &$($mut)? auth.access_token,
+            (Auth::OAuth2(auth), Self::HeaderPrefix) => &$($mut)? auth.header_prefix,
+            (Auth::OAuth2(auth), Self::AuthUrl) => &$($mut)? auth.auth_url,
+            (Auth::OAuth2(auth), Self::TokenUrl) => &$($mut)? auth.token_url,
+            (Auth::OAuth2(auth), Self::CallbackUrl) => &$($mut)? auth.callback_url,
+            (Auth::OAuth2(auth), Self::ClientId) => &$($mut)? auth.client_id,
+            (Auth::OAuth2(auth), Self::ClientSecret) => &$($mut)? auth.client_secret,
+            (Auth::OAuth2(auth), Self::Scope) => &$($mut)? auth.scope,
+            (Auth::OAuth2(auth), Self::Username) => &$($mut)? auth.username,
+            (Auth::OAuth2(auth), Self::Password) => &$($mut)? auth.password,
+            (Auth::Jwt(auth), Self::Secret) => &$($mut)? auth.secret,
+            (Auth::Jwt(auth), Self::PrivateKey) => &$($mut)? auth.private_key,
+            (Auth::Jwt(auth), Self::Payload) => &$($mut)? auth.payload,
+            (Auth::Jwt(auth), Self::JwtHeaders) => &$($mut)? auth.headers,
+            (Auth::Jwt(auth), Self::HeaderPrefix) => &$($mut)? auth.header_prefix,
+            (Auth::Jwt(auth), Self::QueryParam) => &$($mut)? auth.query_param,
+            (Auth::AwsSignature(auth), Self::AccessKey) => &$($mut)? auth.access_key,
+            (Auth::AwsSignature(auth), Self::SecretKey) => &$($mut)? auth.secret_key,
+            (Auth::AwsSignature(auth), Self::SessionToken) => &$($mut)? auth.session_token,
+            (Auth::AwsSignature(auth), Self::Region) => &$($mut)? auth.region,
+            (Auth::AwsSignature(auth), Self::Service) => &$($mut)? auth.service,
+            _ => return None,
+        })
+    };
+}
+
 impl Field {
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -126,64 +168,90 @@ impl Field {
 
     /// The field's text in `auth`, when its kind has the field.
     pub(super) fn text_mut(self, auth: &mut Auth) -> Option<&mut String> {
-        Some(match (auth, self) {
-            (Auth::ApiKey(auth), Self::Key) => &mut auth.key,
-            (Auth::ApiKey(auth), Self::Value) => &mut auth.value,
-            (Auth::Bearer(auth), Self::Token) => &mut auth.token,
-            (Auth::Basic(auth) | Auth::Digest(auth), Self::Username) => &mut auth.username,
-            (Auth::Basic(auth) | Auth::Digest(auth), Self::Password) => &mut auth.password,
-            (Auth::OAuth1(auth), Self::ConsumerKey) => &mut auth.consumer_key,
-            (Auth::OAuth1(auth), Self::ConsumerSecret) => &mut auth.consumer_secret,
-            (Auth::OAuth1(auth), Self::AccessToken) => &mut auth.access_token,
-            (Auth::OAuth1(auth), Self::TokenSecret) => &mut auth.token_secret,
-            (Auth::OAuth1(auth), Self::PrivateKey) => &mut auth.private_key,
-            (Auth::OAuth1(auth), Self::CallbackUrl) => &mut auth.callback_url,
-            (Auth::OAuth1(auth), Self::Verifier) => &mut auth.verifier,
-            (Auth::OAuth1(auth), Self::Realm) => &mut auth.realm,
-            (Auth::OAuth2(auth), Self::AccessToken) => &mut auth.access_token,
-            (Auth::OAuth2(auth), Self::HeaderPrefix) => &mut auth.header_prefix,
-            (Auth::OAuth2(auth), Self::AuthUrl) => &mut auth.auth_url,
-            (Auth::OAuth2(auth), Self::TokenUrl) => &mut auth.token_url,
-            (Auth::OAuth2(auth), Self::CallbackUrl) => &mut auth.callback_url,
-            (Auth::OAuth2(auth), Self::ClientId) => &mut auth.client_id,
-            (Auth::OAuth2(auth), Self::ClientSecret) => &mut auth.client_secret,
-            (Auth::OAuth2(auth), Self::Scope) => &mut auth.scope,
-            (Auth::OAuth2(auth), Self::Username) => &mut auth.username,
-            (Auth::OAuth2(auth), Self::Password) => &mut auth.password,
-            (Auth::Jwt(auth), Self::Secret) => &mut auth.secret,
-            (Auth::Jwt(auth), Self::PrivateKey) => &mut auth.private_key,
-            (Auth::Jwt(auth), Self::Payload) => &mut auth.payload,
-            (Auth::Jwt(auth), Self::JwtHeaders) => &mut auth.headers,
-            (Auth::Jwt(auth), Self::HeaderPrefix) => &mut auth.header_prefix,
-            (Auth::Jwt(auth), Self::QueryParam) => &mut auth.query_param,
-            (Auth::AwsSignature(auth), Self::AccessKey) => &mut auth.access_key,
-            (Auth::AwsSignature(auth), Self::SecretKey) => &mut auth.secret_key,
-            (Auth::AwsSignature(auth), Self::SessionToken) => &mut auth.session_token,
-            (Auth::AwsSignature(auth), Self::Region) => &mut auth.region,
-            (Auth::AwsSignature(auth), Self::Service) => &mut auth.service,
-            _ => return None,
-        })
+        match_field!(auth, self, mut)
+    }
+
+    fn text_ref(self, auth: &Auth) -> Option<&str> {
+        match_field!(auth, self).map(String::as_str)
     }
 
     pub(super) fn text(self, auth: &Auth) -> String {
-        self.text_mut(&mut auth.clone())
-            .map(|text| text.clone())
-            .unwrap_or_default()
+        self.text_ref(auth).unwrap_or_default().to_owned()
     }
 }
 
-const ADD_TO: [(AuthLocation, &str); 2] = [
-    (AuthLocation::Header, "Header"),
-    (AuthLocation::Query, "Query Params"),
-];
+trait ChoiceOption: Copy + 'static {
+    const ALL: &'static [Self];
+    fn label(self) -> &'static str;
+}
 
-const CLIENT_AUTHENTICATION: [(OAuth2ClientAuthentication, &str); 2] = [
-    (
-        OAuth2ClientAuthentication::Header,
-        "Send as Basic Auth header",
-    ),
-    (OAuth2ClientAuthentication::Body, "Send credentials in body"),
-];
+impl ChoiceOption for AuthLocation {
+    const ALL: &'static [Self] = &[Self::Header, Self::Query];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Header => "Header",
+            Self::Query => "Query Params",
+        }
+    }
+}
+
+impl ChoiceOption for OAuth2ClientAuthentication {
+    const ALL: &'static [Self] = &[Self::Header, Self::Body];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Header => "Send as Basic Auth header",
+            Self::Body => "Send credentials in body",
+        }
+    }
+}
+
+macro_rules! impl_choice_option {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl ChoiceOption for $ty {
+                const ALL: &'static [Self] = &<$ty>::ALL;
+                fn label(self) -> &'static str {
+                    <$ty>::label(self)
+                }
+            }
+        )+
+    };
+}
+
+impl_choice_option!(OAuth1Signature, OAuth2Grant, JwtAlgorithm);
+
+macro_rules! match_add_to {
+    ($auth:expr $(, $mut:tt)?) => {
+        Some(match $auth {
+            Auth::ApiKey(auth) => &$($mut)? auth.add_to,
+            Auth::OAuth1(auth) => &$($mut)? auth.add_to,
+            Auth::OAuth2(auth) => &$($mut)? auth.add_to,
+            Auth::Jwt(auth) => &$($mut)? auth.add_to,
+            Auth::AwsSignature(auth) => &$($mut)? auth.add_to,
+            _ => return None,
+        })
+    };
+}
+
+fn add_to(auth: &Auth) -> Option<AuthLocation> {
+    match_add_to!(auth).copied()
+}
+
+fn add_to_mut(auth: &mut Auth) -> Option<&mut AuthLocation> {
+    match_add_to!(auth, mut)
+}
+
+fn option_labels<T: ChoiceOption>() -> Vec<&'static str> {
+    T::ALL.iter().map(|item| item.label()).collect()
+}
+
+fn set_option<T: ChoiceOption>(slot: &mut T, label: &str) {
+    if let Some(&value) = T::ALL.iter().find(|item| item.label() == label) {
+        *slot = value;
+    }
+}
 
 impl Choice {
     pub(super) fn label(self) -> &'static str {
@@ -198,44 +266,23 @@ impl Choice {
 
     pub(super) fn options(self) -> Vec<&'static str> {
         match self {
-            Self::AddTo => ADD_TO.iter().map(|(_, label)| *label).collect(),
-            Self::SignatureMethod => OAuth1Signature::ALL
-                .iter()
-                .map(|method| method.label())
-                .collect(),
-            Self::GrantType => OAuth2Grant::ALL.iter().map(|grant| grant.label()).collect(),
-            Self::ClientAuthentication => CLIENT_AUTHENTICATION
-                .iter()
-                .map(|(_, label)| *label)
-                .collect(),
-            Self::Algorithm => JwtAlgorithm::ALL
-                .iter()
-                .map(|algorithm| algorithm.label())
-                .collect(),
+            Self::AddTo => option_labels::<AuthLocation>(),
+            Self::SignatureMethod => option_labels::<OAuth1Signature>(),
+            Self::GrantType => option_labels::<OAuth2Grant>(),
+            Self::ClientAuthentication => option_labels::<OAuth2ClientAuthentication>(),
+            Self::Algorithm => option_labels::<JwtAlgorithm>(),
         }
     }
 
     /// The option `auth` has chosen.
     pub(super) fn selected(self, auth: &Auth) -> Option<&'static str> {
-        let location = |location: AuthLocation| {
-            ADD_TO
-                .iter()
-                .find(|(option, _)| *option == location)
-                .map(|(_, label)| *label)
-        };
-
         match (auth, self) {
-            (Auth::ApiKey(auth), Self::AddTo) => location(auth.add_to),
-            (Auth::OAuth1(auth), Self::AddTo) => location(auth.add_to),
-            (Auth::OAuth2(auth), Self::AddTo) => location(auth.add_to),
-            (Auth::Jwt(auth), Self::AddTo) => location(auth.add_to),
-            (Auth::AwsSignature(auth), Self::AddTo) => location(auth.add_to),
+            (auth, Self::AddTo) => add_to(auth).map(ChoiceOption::label),
             (Auth::OAuth1(auth), Self::SignatureMethod) => Some(auth.signature_method.label()),
             (Auth::OAuth2(auth), Self::GrantType) => Some(auth.grant_type.label()),
-            (Auth::OAuth2(auth), Self::ClientAuthentication) => CLIENT_AUTHENTICATION
-                .iter()
-                .find(|(option, _)| *option == auth.client_authentication)
-                .map(|(_, label)| *label),
+            (Auth::OAuth2(auth), Self::ClientAuthentication) => {
+                Some(auth.client_authentication.label())
+            }
             (Auth::Jwt(auth), Self::Algorithm) => Some(auth.algorithm.label()),
             _ => None,
         }
@@ -243,51 +290,20 @@ impl Choice {
 
     /// Choose the option labelled `label` in `auth`.
     pub(super) fn select(self, auth: &mut Auth, label: &str) {
-        let location = ADD_TO
-            .iter()
-            .find(|(_, option)| *option == label)
-            .map(|(location, _)| *location);
-
         match (auth, self) {
-            (Auth::ApiKey(auth), Self::AddTo) => auth.add_to = location.unwrap_or(auth.add_to),
-            (Auth::OAuth1(auth), Self::AddTo) => auth.add_to = location.unwrap_or(auth.add_to),
-            (Auth::OAuth2(auth), Self::AddTo) => auth.add_to = location.unwrap_or(auth.add_to),
-            (Auth::Jwt(auth), Self::AddTo) => auth.add_to = location.unwrap_or(auth.add_to),
-            (Auth::AwsSignature(auth), Self::AddTo) => {
-                auth.add_to = location.unwrap_or(auth.add_to)
+            (auth, Self::AddTo) => {
+                if let Some(slot) = add_to_mut(auth) {
+                    set_option(slot, label);
+                }
             }
             (Auth::OAuth1(auth), Self::SignatureMethod) => {
-                if let Some(method) = OAuth1Signature::ALL
-                    .into_iter()
-                    .find(|method| method.label() == label)
-                {
-                    auth.signature_method = method;
-                }
+                set_option(&mut auth.signature_method, label)
             }
-            (Auth::OAuth2(auth), Self::GrantType) => {
-                if let Some(grant) = OAuth2Grant::ALL
-                    .into_iter()
-                    .find(|grant| grant.label() == label)
-                {
-                    auth.grant_type = grant;
-                }
-            }
+            (Auth::OAuth2(auth), Self::GrantType) => set_option(&mut auth.grant_type, label),
             (Auth::OAuth2(auth), Self::ClientAuthentication) => {
-                if let Some((option, _)) = CLIENT_AUTHENTICATION
-                    .iter()
-                    .find(|(_, option)| *option == label)
-                {
-                    auth.client_authentication = *option;
-                }
+                set_option(&mut auth.client_authentication, label)
             }
-            (Auth::Jwt(auth), Self::Algorithm) => {
-                if let Some(algorithm) = JwtAlgorithm::ALL
-                    .into_iter()
-                    .find(|algorithm| algorithm.label() == label)
-                {
-                    auth.algorithm = algorithm;
-                }
-            }
+            (Auth::Jwt(auth), Self::Algorithm) => set_option(&mut auth.algorithm, label),
             _ => {}
         }
     }
@@ -318,10 +334,7 @@ pub(super) fn rows(auth: &Auth, query: bool) -> Vec<Row> {
 
     match auth {
         Auth::Inherit | Auth::None => Vec::new(),
-        Auth::ApiKey(_) => [Some(Text(Key)), Some(Text(Value)), add_to]
-            .into_iter()
-            .flatten()
-            .collect(),
+        Auth::ApiKey(_) => [Text(Key), Text(Value)].into_iter().chain(add_to).collect(),
         Auth::Bearer(_) => vec![Text(Token)],
         Auth::Basic(_) | Auth::Digest(_) => vec![Text(Username), Text(Password)],
         Auth::OAuth1(auth) => {
@@ -383,15 +396,14 @@ pub(super) fn rows(auth: &Auth, query: bool) -> Vec<Row> {
             rows
         }
         Auth::AwsSignature(_) => [
-            Some(Text(AccessKey)),
-            Some(Text(SecretKey)),
-            Some(Text(SessionToken)),
-            Some(Text(Region)),
-            Some(Text(Service)),
-            add_to,
+            Text(AccessKey),
+            Text(SecretKey),
+            Text(SessionToken),
+            Text(Region),
+            Text(Service),
         ]
         .into_iter()
-        .flatten()
+        .chain(add_to)
         .collect(),
     }
 }
