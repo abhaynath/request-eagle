@@ -142,9 +142,7 @@ pub(super) fn generated_headers(request: &HttpRequest, auth: &Auth) -> Vec<(Stri
     // the authorization's. Otherwise, its Authorization header replaces
     // credentials written in the URL.
     let mut auth_headers = auth.preview_headers();
-    if auth_headers.first().is_some_and(|(name, _)| {
-        Field::enabled(&request.headers).any(|(own, _)| own.eq_ignore_ascii_case(name))
-    }) {
+    if auth_headers.first().is_some_and(|(name, _)| has(name)) {
         auth_headers.clear();
     }
     if auth_headers.iter().any(|(name, _)| name == "Authorization") {
@@ -156,7 +154,7 @@ pub(super) fn generated_headers(request: &HttpRequest, auth: &Auth) -> Vec<(Stri
         "Resolved on Send"
     };
     for (name, value) in auth_headers {
-        if !Field::enabled(&request.headers).any(|(own, _)| own.eq_ignore_ascii_case(&name)) {
+        if !has(&name) {
             headers.push((name, value.unwrap_or_else(|| pending.into())));
         }
     }
@@ -271,10 +269,7 @@ impl RequestDraft {
             auth: variables.effective_auth(&request.auth),
             ..request.clone()
         };
-        let preferences = cx
-            .try_global::<Preferences>()
-            .map(|preferences| preferences.request.clone())
-            .unwrap_or_default();
+        let preferences = crate::request_settings::preferences(cx);
         let cached = self
             .executor
             .as_ref()

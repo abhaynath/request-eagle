@@ -18,7 +18,8 @@ mod oauth2;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use credentials::{Credential, authorize};
+pub(crate) use credentials::{Credential, authorize, basic};
+pub(crate) use crypto::{hex, hmac_sha256, sha256};
 pub use model::{
     ApiKeyAuth, Auth, AuthKind, AuthLocation, AwsSignatureAuth, BearerAuth, JwtAlgorithm, JwtAuth,
     OAuth1Auth, OAuth1Signature, OAuth2Auth, OAuth2ClientAuthentication, OAuth2Grant, PasswordAuth,

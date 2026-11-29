@@ -1,14 +1,15 @@
-use super::storage;
-use crate::binding::{Binding, RegisteredBinding};
-
 use std::{
     any::TypeId,
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    fs,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
 };
 
-use gpui_kit::{Action, App, BorrowAppContext, Global, InvalidKeystrokeError};
+use gpui_kit::{Action, App, BorrowAppContext, Global, InvalidKeystrokeError, OperatingSystem};
 use thiserror::Error;
+
+use crate::binding::{Binding, RegisteredBinding};
 
 #[derive(Default)]
 pub struct KeybindingsService {
@@ -62,8 +63,7 @@ fn init(cx: &mut App) {
 pub fn load_overrides(path: PathBuf, cx: &mut App) -> anyhow::Result<()> {
     init(cx);
 
-    let result = storage::load(&path, cx.platform_info().os);
-
+    let result = read_overrides(&path, cx.platform_info().os);
     let service = cx.global_mut::<KeybindingsService>();
     service.storage_path = Some(path);
 
@@ -71,12 +71,10 @@ pub fn load_overrides(path: PathBuf, cx: &mut App) -> anyhow::Result<()> {
         Ok(overrides) => {
             service.overrides = overrides;
             service.storage_error = None;
-
             Ok(())
         }
         Err(error) => {
             service.storage_error = Some(format!("Could not load saved key bindings: {error}"));
-
             Err(error)
         }
     }
@@ -114,7 +112,7 @@ pub fn register<A: Action>(
             return Ok(());
         }
 
-        let mut binding = match service.overrides.get(id) {
+        let binding = match service.overrides.get(id) {
             Some(keys) => keys
                 .as_deref()
                 .map(|keys| Binding::new(keys, context, os))
@@ -126,10 +124,7 @@ pub fn register<A: Action>(
             .as_ref()
             .and_then(|binding| service.check_conflict(id, binding).err())
             .map(|error| format!("Shortcut disabled: {error}"));
-
-        if binding_error.is_some() {
-            binding = None;
-        }
+        let binding = binding.filter(|_| binding_error.is_none());
 
         let command = RegisteredCommand {
             action: Box::new(action),
@@ -174,11 +169,11 @@ pub fn commands(cx: &App) -> Vec<Command> {
 /// Check a proposed shortcut without changing the keymap or saved settings.
 pub fn validate_override(id: &str, keystrokes: &str, cx: &App) -> Result<(), KeybindingError> {
     let service = cx.global::<KeybindingsService>();
-    let command = service
-        .commands
-        .get(id)
-        .ok_or(KeybindingError::UnknownCommand)?;
-    let binding = Binding::new(keystrokes, command.context, cx.platform_info().os)?;
+    let binding = Binding::new(
+        keystrokes,
+        service.command(id)?.context,
+        cx.platform_info().os,
+    )?;
 
     service.check_conflict(id, &binding)
 }
@@ -191,11 +186,7 @@ pub fn set_override(
     cx: &mut App,
 ) -> Result<(), KeybindingError> {
     cx.update_global::<KeybindingsService, _>(|service, cx| {
-        let command = service
-            .commands
-            .get(id)
-            .ok_or(KeybindingError::UnknownCommand)?;
-
+        let command = service.command(id)?;
         let binding = keystrokes
             .map(|keys| Binding::new(keys, command.context, cx.platform_info().os))
             .transpose()?;
@@ -227,9 +218,7 @@ pub fn set_override(
 pub fn reset_command(id: &str, cx: &mut App) -> Result<(), KeybindingError> {
     let keys = cx
         .global::<KeybindingsService>()
-        .commands
-        .get(id)
-        .ok_or(KeybindingError::UnknownCommand)?
+        .command(id)?
         .default_binding
         .as_ref()
         .map(|b| b.keystrokes.clone());
@@ -267,18 +256,17 @@ pub fn binding_for<A: Action>(cx: &App) -> Option<&Binding> {
 }
 
 impl KeybindingsService {
+    fn command(&self, id: &str) -> Result<&RegisteredCommand, KeybindingError> {
+        self.commands.get(id).ok_or(KeybindingError::UnknownCommand)
+    }
+
     fn apply(
         &mut self,
         id: &str,
         binding: Option<Binding>,
         cx: &mut App,
     ) -> Result<(), KeybindingError> {
-        let action = self
-            .commands
-            .get(id)
-            .ok_or(KeybindingError::UnknownCommand)?
-            .action
-            .boxed_clone();
+        let action = self.command(id)?.action.boxed_clone();
 
         self.replace_binding(action, binding, cx)?;
         self.commands.get_mut(id).unwrap().binding_error = None;
@@ -326,29 +314,20 @@ impl KeybindingsService {
     }
 
     fn check_conflict(&self, id: &str, binding: &Binding) -> Result<(), KeybindingError> {
-        for other in self.bindings.values() {
-            if other.action_name == id {
-                continue;
-            }
+        let conflict = self.bindings.values().find(|other| {
+            other.action_name != id
+                && (binding.context.is_none()
+                    || other.binding.context.is_none()
+                    || binding.context == other.binding.context)
+                && keystrokes_conflict(&binding.keystrokes, &other.binding.keystrokes)
+        });
 
-            let contexts_overlap = binding.context.is_none()
-                || other.binding.context.is_none()
-                || binding.context == other.binding.context;
-            let keys = &binding.keystrokes;
-            let other_keys = &other.binding.keystrokes;
-
-            if contexts_overlap
-                && (keys == other_keys
-                    || keys.starts_with(&format!("{other_keys} "))
-                    || other_keys.starts_with(&format!("{keys} ")))
-            {
-                let label = self.commands[other.action_name].label;
-
-                return Err(KeybindingError::Conflict(label));
-            }
+        match conflict {
+            Some(other) => Err(KeybindingError::Conflict(
+                self.commands[other.action_name].label,
+            )),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     fn save(&self, overrides: &BTreeMap<String, Option<String>>) -> Result<(), KeybindingError> {
@@ -358,14 +337,59 @@ impl KeybindingsService {
             )));
         }
 
-        let Some(path) = &self.storage_path else {
-            return Ok(());
-        };
+        if let Some(path) = &self.storage_path {
+            write_overrides(path, overrides).map_err(|error| {
+                KeybindingError::Storage(format!("Could not save key bindings: {error}"))
+            })?;
+        }
 
-        storage::save(path, overrides).map_err(|error| {
-            KeybindingError::Storage(format!("Could not save key bindings: {error}"))
-        })
+        Ok(())
     }
+}
+
+fn keystrokes_conflict(a: &str, b: &str) -> bool {
+    let prefix_of = |prefix: &str, full: &str| {
+        full.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+
+    prefix_of(a, b) || prefix_of(b, a)
+}
+
+pub(crate) fn read_overrides(
+    path: &Path,
+    os: OperatingSystem,
+) -> anyhow::Result<BTreeMap<String, Option<String>>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut overrides: BTreeMap<String, Option<String>> = serde_json::from_str(&contents)?;
+    for keystrokes in overrides.values_mut().flatten() {
+        *keystrokes = Binding::new(keystrokes, None, os)?.keystrokes;
+    }
+
+    Ok(overrides)
+}
+
+fn write_overrides(
+    path: &Path,
+    overrides: &BTreeMap<String, Option<String>>,
+) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid key bindings path"))?;
+    fs::create_dir_all(parent)?;
+
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut file, overrides)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+
+    Ok(())
 }
 
 #[derive(Debug, Error)]

@@ -869,3 +869,42 @@ fn authorizations_are_saved_and_runs_send_the_collections() {
     let read = cli.call(json!({"command":"requests.get","path":created["path"]}));
     assert_eq!(read["request"]["auth"], auth);
 }
+
+#[test]
+fn typed_bodies_and_multipart_parts_reject_unknown_fields() {
+    let cli = Cli::new();
+    let collection = cli.collection();
+
+    let (code, value) = cli.raw(
+        &json!({
+            "command": "requests.create",
+            "parent": collection,
+            "name": "Bad Raw",
+            "request": {
+                "method": "POST",
+                "url": "https://example.com",
+                "body": {"type": "raw", "language": "json", "text": "{}", "extra": true}
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 2, "{value}");
+
+    let (code, value) = cli.raw(
+        &json!({
+            "command": "requests.create",
+            "parent": collection,
+            "name": "Bad Multipart",
+            "request": {
+                "method": "POST",
+                "url": "https://example.com",
+                "body": {
+                    "type": "multipart",
+                    "parts": [{"name": "a", "value": "b", "extra": 1}]
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(code, 2, "{value}");
+}

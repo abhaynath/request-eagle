@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
 use environment::GENERATED_VARIABLES;
 use gpui_kit::{
     component::{
-        input::{EditorState, InputState},
+        input::{EditorState, InputEvent, InputState},
         *,
     },
     prelude::FluentBuilder as _,
@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use ropey::{Rope, extra::esoterica::ropes_are_instances};
 
+use crate::ui::deferred_popover;
 use crate::variables::VariableScope;
 
 #[derive(Clone)]
@@ -21,20 +22,23 @@ pub(crate) enum VariableTarget {
     Editor(Entity<EditorState>),
 }
 
+macro_rules! dispatch_target {
+    ($target:expr, |$input:ident| $body:expr) => {
+        match $target {
+            VariableTarget::Input($input) => $body,
+            VariableTarget::Editor($input) => $body,
+        }
+    };
+}
+
 impl VariableTarget {
     fn text(&self, cx: &App) -> Rope {
-        match self {
-            Self::Input(input) => input.read(cx).text().clone(),
-            Self::Editor(input) => input.read(cx).text().clone(),
-        }
+        dispatch_target!(self, |input| input.read(cx).text().clone())
     }
 
     /// Whether it shows dots in place of a hidden secret.
     fn masked(&self, cx: &App) -> bool {
-        match self {
-            Self::Input(input) => input.read(cx).presentation().is_masked(),
-            Self::Editor(_) => false,
-        }
+        matches!(self, Self::Input(input) if input.read(cx).presentation().is_masked())
     }
 
     /// Where a range of a single-line input is on screen this frame. Unlike
@@ -56,22 +60,14 @@ impl VariableTarget {
         chips: &[Range<usize>],
         cx: &App,
     ) -> (Bounds<Pixels>, Vec<Bounds<Pixels>>) {
-        match self {
-            Self::Input(input) => {
-                let input = input.read(cx);
-                let bounds = chip_bounds(chips, input.line_height(), |range| {
-                    input.range_to_bounds(range)
-                });
-                (input.input_bounds(), bounds)
-            }
-            Self::Editor(input) => {
-                let input = input.read(cx);
-                let bounds = chip_bounds(chips, input.line_height(), |range| {
-                    input.range_to_bounds(range)
-                });
-                (input.input_bounds(), bounds)
-            }
-        }
+        dispatch_target!(self, |input| {
+            let input = input.read(cx);
+            let bounds = chip_bounds(chips, input.line_height(), |range| {
+                input.range_to_bounds(range)
+            });
+
+            (input.input_bounds(), bounds)
+        })
     }
 
     fn snapshot(&self, window: &Window, cx: &App) -> Option<(SharedString, usize)> {
@@ -80,33 +76,20 @@ impl VariableTarget {
             return None;
         }
 
-        match self {
-            Self::Input(input) => {
-                let input = input.read(cx);
-                (input.focus_handle(cx).is_focused(window) && input.selected_range().is_empty())
-                    .then(|| (input.value(), input.cursor()))
-            }
-            Self::Editor(input) => {
-                let input = input.read(cx);
-                (input.focus_handle(cx).is_focused(window) && input.selected_range().is_empty())
-                    .then(|| (input.value(), input.cursor()))
-            }
-        }
+        dispatch_target!(self, |input| {
+            let input = input.read(cx);
+            (input.focus_handle(cx).is_focused(window) && input.selected_range().is_empty())
+                .then(|| (input.value(), input.cursor()))
+        })
     }
 
     fn origin(&self, window: &Window, cx: &App) -> Option<Point<Pixels>> {
-        let (cursor, line_height, scroll) = match self {
-            Self::Input(input) => {
-                let input = input.read(cx);
-                let (cursor, height) = input.cursor_layout()?;
-                (cursor, height, input.scroll_offset())
-            }
-            Self::Editor(input) => {
-                let input = input.read(cx);
-                let (cursor, height) = input.cursor_layout()?;
-                (cursor, height, input.scroll_offset())
-            }
-        };
+        let (cursor, line_height, scroll) = dispatch_target!(self, |input| {
+            let input = input.read(cx);
+            let (cursor, height) = input.cursor_layout()?;
+            (cursor, height, input.scroll_offset())
+        });
+
         Some(
             cursor.origin
                 + point(px(0.), scroll.y)
@@ -118,26 +101,35 @@ impl VariableTarget {
     }
 
     fn replace(&self, range: Range<usize>, text: String, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Input(input) => input.update(cx, |input, cx| {
-                let value = input.value();
-                let utf16 = value[..range.start].encode_utf16().count()
-                    ..value[..range.end].encode_utf16().count();
-                let selection = input.selected_range();
-                input.set_selected_range(selection, cx);
-                input.replace_text_in_range(Some(utf16), &text, window, cx);
-                input.focus(window, cx);
-            }),
-            Self::Editor(input) => input.update(cx, |input, cx| {
-                let value = input.value();
-                let utf16 = value[..range.start].encode_utf16().count()
-                    ..value[..range.end].encode_utf16().count();
-                let selection = input.selected_range();
-                input.set_selected_range(selection, cx);
-                input.replace_text_in_range(Some(utf16), &text, window, cx);
-                input.focus(window, cx);
-            }),
-        }
+        dispatch_target!(self, |input| input.update(cx, |input, cx| {
+            let value = input.value();
+            let utf16 = value[..range.start].encode_utf16().count()
+                ..value[..range.end].encode_utf16().count();
+            let selection = input.selected_range();
+            input.set_selected_range(selection, cx);
+            input.replace_text_in_range(Some(utf16), &text, window, cx);
+            input.focus(window, cx);
+        }))
+    }
+
+    pub(crate) fn set_value(&self, value: String, window: &mut Window, cx: &mut App) {
+        dispatch_target!(self, |input| input
+            .update(cx, |input, cx| { input.set_value(value, window, cx) }))
+    }
+
+    pub(crate) fn on_change<T: 'static>(
+        &self,
+        cx: &mut Context<T>,
+        on_change: impl Fn(&mut T, String, &mut Context<T>) + 'static,
+    ) -> Subscription {
+        dispatch_target!(self, |input| cx.subscribe(
+            input,
+            move |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    on_change(this, input.read(cx).value().to_string(), cx);
+                }
+            },
+        ))
     }
 }
 
@@ -165,7 +157,7 @@ pub(crate) struct VariableInput {
     paths: Vec<(Range<usize>, bool)>,
     /// The text and names the chips were found with.
     chipped: (Rope, Rc<HashSet<String>>),
-    _subscriptions: Vec<Subscription>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl VariableInput {
@@ -175,14 +167,11 @@ impl VariableInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input_subscription = match &target {
-            VariableTarget::Input(input) => cx.observe_in(input, window, |this, _, window, cx| {
+        let input_subscription = dispatch_target!(&target, |input| {
+            cx.observe_in(input, window, |this, _, window, cx| {
                 this.refresh(window, cx)
-            }),
-            VariableTarget::Editor(input) => cx.observe_in(input, window, |this, _, window, cx| {
-                this.refresh(window, cx)
-            }),
-        };
+            })
+        });
         let scope_subscription = cx.observe_in(&scope, window, |this, _, window, cx| {
             // Repaint to recolor the chips, even when completion is closed.
             cx.notify();
@@ -205,17 +194,12 @@ impl VariableInput {
             path_variables: None,
             paths: Vec::new(),
             chipped: Default::default(),
-            _subscriptions: vec![input_subscription, scope_subscription],
+            _subscriptions: [input_subscription, scope_subscription],
         }
     }
 
     /// Also mark the `:name` path variables of a request URL, colored by
     /// whether `filled` has a value for them.
-    pub fn with_path_variables(mut self, filled: HashSet<String>) -> Self {
-        self.path_variables = Some(filled);
-        self
-    }
-
     pub fn set_path_variables(&mut self, filled: HashSet<String>, cx: &mut Context<Self>) {
         self.path_variables = Some(filled);
         // Find the chips again on the next paint.
@@ -306,10 +290,10 @@ impl VariableInput {
             self.range = Some(range);
             let query = query.to_lowercase();
             if !was_open {
-                let scope = self.scope.read(cx);
-                self.environment_names = scope
-                    .values(cx)
-                    .unwrap_or_else(|_| scope.session.values(HashMap::new(), HashMap::new()))
+                self.environment_names = self
+                    .scope
+                    .read(cx)
+                    .resolved_values(cx)
                     .into_keys()
                     .filter(|name| environment::valid_variable_name(name))
                     .collect();
@@ -428,42 +412,7 @@ impl VariableInput {
         window.prevent_default();
         cx.notify();
     }
-}
 
-pub(crate) fn with_variables(completion: &Entity<VariableInput>, content: impl IntoElement) -> Div {
-    use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
-
-    let enter = completion.clone();
-    let tab = completion.clone();
-    let up = completion.clone();
-    let down = completion.clone();
-    let escape = completion.clone();
-    div()
-        .relative()
-        .min_w_0()
-        .w_full()
-        .capture_action(move |action: &Enter, window, cx| {
-            if !action.secondary && !action.shift {
-                enter.update(cx, |this, cx| this.command("enter", window, cx));
-            }
-        })
-        .capture_action(move |_: &IndentInline, window, cx| {
-            tab.update(cx, |this, cx| this.command("tab", window, cx))
-        })
-        .capture_action(move |_: &MoveUp, window, cx| {
-            up.update(cx, |this, cx| this.command("up", window, cx))
-        })
-        .capture_action(move |_: &MoveDown, window, cx| {
-            down.update(cx, |this, cx| this.command("down", window, cx))
-        })
-        .capture_action(move |_: &Escape, window, cx| {
-            escape.update(cx, |this, cx| this.command("escape", window, cx))
-        })
-        .child(content)
-        .child(completion.clone())
-}
-
-impl VariableInput {
     fn render_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.range.is_none() || self.target.snapshot(window, cx).is_none() {
             return Empty.into_any_element();
@@ -540,6 +489,36 @@ impl VariableInput {
     }
 }
 
+pub(crate) fn with_variables(completion: &Entity<VariableInput>, content: impl IntoElement) -> Div {
+    use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
+
+    fn capture<A: Action>(div: Div, completion: &Entity<VariableInput>, key: &'static str) -> Div {
+        let completion = completion.clone();
+        div.capture_action(move |_: &A, window, cx| {
+            completion.update(cx, |this, cx| this.command(key, window, cx));
+        })
+    }
+
+    let enter = completion.clone();
+    let wrapper =
+        div()
+            .relative()
+            .min_w_0()
+            .w_full()
+            .capture_action(move |action: &Enter, window, cx| {
+                if !action.secondary && !action.shift {
+                    enter.update(cx, |this, cx| this.command("enter", window, cx));
+                }
+            });
+    let wrapper = capture::<IndentInline>(wrapper, completion, "tab");
+    let wrapper = capture::<MoveUp>(wrapper, completion, "up");
+    let wrapper = capture::<MoveDown>(wrapper, completion, "down");
+
+    capture::<Escape>(wrapper, completion, "escape")
+        .child(content)
+        .child(completion.clone())
+}
+
 impl Render for VariableInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chips = cx.entity();
@@ -562,23 +541,9 @@ impl Render for VariableInput {
             )
             .when(self.range.is_some(), |this| {
                 // Defer positioning until the input has laid out this frame's caret.
-                this.child(deferred(
-                    canvas(
-                        move |_, window, cx| {
-                            let mut popover = completion
-                                .update(cx, |completion, cx| completion.render_popover(window, cx));
-                            popover.prepaint_as_root(
-                                Point::default(),
-                                window.viewport_size().map(AvailableSpace::Definite),
-                                window,
-                                cx,
-                            );
-                            popover
-                        },
-                        |_, mut popover, window, cx| popover.paint(window, cx),
-                    )
-                    .absolute(),
-                ))
+                this.child(deferred_popover(move |window, cx| {
+                    completion.update(cx, |completion, cx| completion.render_popover(window, cx))
+                }))
             })
     }
 }

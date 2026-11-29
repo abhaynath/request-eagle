@@ -14,8 +14,8 @@ environment = { path = "../environment" }
 flow = { path = "../flow", features = ["schema"] }
 fql = { path = "../fql" }
 futures = "0.3"
-preferences = { path = "../preferences", default-features = false }
-request = { path = "../request" }
+preferences = { path = "../preferences", default-features = false, features = ["schema"] }
+request = { path = "../request", features = ["schema"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 smol = "2"

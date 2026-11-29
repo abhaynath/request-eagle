@@ -1,4 +1,4 @@
-use std::{ops::Range, rc::Rc};
+use std::{cmp::Ordering, ops::Range, rc::Rc};
 
 use gpui_kit::component::{
     alert::Alert,
@@ -54,52 +54,56 @@ impl Render for DraggedRequest {
     }
 }
 
-/// An advanced setting: its label, what it does, and the option it changes.
-struct Setting {
-    id: &'static str,
-    label: &'static str,
-    description: &'static str,
-    value: fn(&mut RunOptions) -> &mut bool,
-}
+type ToggleSetting = (
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&mut RunOptions) -> &mut bool,
+);
 
-const SETTINGS: [Setting; 6] = [
-    Setting {
-        id: "persist-responses",
-        label: "Persist responses for a session",
-        description: "Keep each response's headers and body to view after the run.",
-        value: |options| &mut options.persist_responses,
-    },
-    Setting {
-        id: "turn-off-logs",
-        label: "Turn off logs during run",
-        description: "Leave out the scripts' console output, which keeps long runs light.",
-        value: |options| &mut options.logs_off,
-    },
-    Setting {
-        id: "stop-on-error",
-        label: "Stop run if an error occurs",
-        description: "End the run when a request cannot be sent or a script fails. Failed tests do not stop it.",
-        value: |options| &mut options.stop_on_error,
-    },
-    Setting {
-        id: "keep-variable-values",
-        label: "Keep variable values",
-        description: "Keep the variables that scripts change for the rest of the session. Otherwise the run changes a copy.",
-        value: |options| &mut options.keep_variables,
-    },
-    Setting {
-        id: "without-cookies",
-        label: "Run collection without using stored cookies",
-        description: "Start the run with an empty cookie jar.",
-        value: |options| &mut options.without_cookies,
-    },
-    Setting {
-        id: "save-cookies",
-        label: "Save cookies after collection run",
-        description: "Keep the cookies that responses set during the run in the cookie jar.",
-        value: |options| &mut options.save_cookies,
-    },
+/// Advanced settings: `(id, label, description, field)`.
+const SETTINGS: [ToggleSetting; 6] = [
+    (
+        "persist-responses",
+        "Persist responses for a session",
+        "Keep each response's headers and body to view after the run.",
+        |options| &mut options.persist_responses,
+    ),
+    (
+        "turn-off-logs",
+        "Turn off logs during run",
+        "Leave out the scripts' console output, which keeps long runs light.",
+        |options| &mut options.logs_off,
+    ),
+    (
+        "stop-on-error",
+        "Stop run if an error occurs",
+        "End the run when a request cannot be sent or a script fails. Failed tests do not stop it.",
+        |options| &mut options.stop_on_error,
+    ),
+    (
+        "keep-variable-values",
+        "Keep variable values",
+        "Keep the variables that scripts change for the rest of the session. Otherwise the run changes a copy.",
+        |options| &mut options.keep_variables,
+    ),
+    (
+        "without-cookies",
+        "Run collection without using stored cookies",
+        "Start the run with an empty cookie jar.",
+        |options| &mut options.without_cookies,
+    ),
+    (
+        "save-cookies",
+        "Save cookies after collection run",
+        "Keep the cookies that responses set during the run in the cookie jar.",
+        |options| &mut options.save_cookies,
+    ),
 ];
+
+pub(super) fn svg_icon(path: &'static str) -> Icon {
+    Icon::default().path(path)
+}
 
 /// An icon whose tooltip explains the control beside it.
 fn info(id: impl Into<ElementId>, text: &'static str, cx: &App) -> impl IntoElement {
@@ -122,14 +126,25 @@ pub(super) fn wrapped_tooltip(
     Tooltip::element(move |_, _| div().max_w(rems(20.)).child(text.clone())).build(window, cx)
 }
 
-/// A configuration field's label, with what it means.
-fn label(text: &'static str, id: &'static str, tooltip: &'static str, cx: &App) -> Div {
-    h_flex()
+/// A labeled configuration field with an info tooltip above its control.
+fn field(
+    title: &'static str,
+    info_id: &'static str,
+    tooltip: &'static str,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    v_flex()
         .gap_1()
-        .text_color(cx.theme().muted_foreground)
-        .font_weight(FontWeight::MEDIUM)
-        .child(text)
-        .child(info(id, tooltip, cx))
+        .child(
+            h_flex()
+                .gap_1()
+                .text_color(cx.theme().muted_foreground)
+                .font_weight(FontWeight::MEDIUM)
+                .child(title)
+                .child(info(info_id, tooltip, cx)),
+        )
+        .child(control)
 }
 
 /// The bar at the top of each pane, with the pane's name.
@@ -165,12 +180,7 @@ impl CollectionRunner {
 
     /// A request of the run sequence, with its place among the selected
     /// requests while it is selected.
-    fn sequence_row(
-        &self,
-        index: usize,
-        number: Option<usize>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn sequence_row(&self, index: usize, number: Option<usize>, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let item = &self.sequence[index];
         let request = &item.request;
@@ -189,12 +199,10 @@ impl CollectionRunner {
             .px_2()
             // A line between rows shows where the dragged request lands.
             .drag_over::<DraggedRequest>(move |slot, drag: &DraggedRequest, _, cx| {
-                if drag.index < index {
-                    slot.border_b_2().border_color(cx.theme().info)
-                } else if drag.index > index {
-                    slot.border_t_2().border_color(cx.theme().info)
-                } else {
-                    slot
+                match drag.index.cmp(&index) {
+                    Ordering::Less => slot.border_b_2().border_color(cx.theme().info),
+                    Ordering::Greater => slot.border_t_2().border_color(cx.theme().info),
+                    Ordering::Equal => slot,
                 }
             })
             .on_drop(cx.listener(move |this, drag: &DraggedRequest, _, cx| {
@@ -202,7 +210,7 @@ impl CollectionRunner {
             }))
             .child(
                 h_flex()
-                    .id(ElementId::Name(format!("run-sequence-{id}").into()))
+                    .id(SharedString::from(format!("run-sequence-{id}")))
                     .debug_selector(move || format!("run-sequence-{index}"))
                     .size_full()
                     .px_2()
@@ -218,7 +226,7 @@ impl CollectionRunner {
                             .when_some(number, |lane, number| lane.child(number.to_string())),
                     )
                     .child(
-                        Checkbox::new(ElementId::Name(format!("run-sequence-check-{id}").into()))
+                        Checkbox::new(SharedString::from(format!("run-sequence-check-{id}")))
                             .accessibility_label(format!("Run {}", request.name))
                             .checked(selected)
                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
@@ -252,8 +260,7 @@ impl CollectionRunner {
                             ),
                     )
                     .child(
-                        Icon::default()
-                            .path("icons/grip-vertical.svg")
+                        svg_icon("icons/grip-vertical.svg")
                             .size_3p5()
                             .text_color(theme.muted_foreground),
                     )
@@ -267,22 +274,26 @@ impl CollectionRunner {
             .into_any_element()
     }
 
-    fn sequence(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn sequence(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         // Only selected requests are numbered. Rows show what the list
         // scrolls to, so a large collection stays quick.
-        let mut number = 0;
+        let mut selected = 0;
         let numbers: Rc<[Option<usize>]> = self
             .sequence
             .iter()
             .map(|item| {
-                number += usize::from(item.selected);
-                item.selected.then_some(number)
+                selected += usize::from(item.selected);
+                item.selected.then_some(selected)
             })
             .collect();
         let empty = numbers.is_empty();
-        let selected = self.selected_count();
         let all_selected = selected == self.sequence.len();
+        let (select_selector, select_label) = if all_selected {
+            ("run-sequence-deselect-all", "Deselect All")
+        } else {
+            ("run-sequence-select-all", "Select All")
+        };
         let left_out = match self.other_protocols {
             0 => None,
             1 => Some(
@@ -326,26 +337,16 @@ impl CollectionRunner {
                             .child(div().flex_1())
                             .child(
                                 Button::new("select-all")
-                                    .debug_selector(move || {
-                                        if all_selected {
-                                            "run-sequence-deselect-all".into()
-                                        } else {
-                                            "run-sequence-select-all".into()
-                                        }
-                                    })
+                                    .debug_selector(move || select_selector.into())
                                     .ghost()
                                     .small()
                                     .flex_none()
-                                    .label(if all_selected {
-                                        "Deselect All"
-                                    } else {
-                                        "Select All"
-                                    })
+                                    .label(select_label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_all(!all_selected, cx)
                                     })),
                             )
-                            .child(divider(cx))
+                            .child(div().flex_none().w(px(1.)).h_4().bg(theme.border))
                             .child(
                                 Button::new("reset-sequence")
                                     .debug_selector(|| "run-sequence-reset".into())
@@ -384,37 +385,41 @@ impl CollectionRunner {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(if empty {
-                        match left_out {
-                            Some(note) => empty_state(
+                    .map(|pane| {
+                        if empty {
+                            let (title, description) = match left_out {
+                                Some(note) => ("No HTTP requests to run", note),
+                                None => (
+                                    "No requests yet",
+                                    format!("Add requests to this {kind} to run them."),
+                                ),
+                            };
+
+                            pane.child(empty_state(
                                 Icon::new(IconName::Inbox).text_color(theme.muted_foreground),
-                                "No HTTP requests to run",
-                                Some(note.into()),
-                            ),
-                            None => empty_state(
-                                Icon::new(IconName::Inbox).text_color(theme.muted_foreground),
-                                "No requests yet",
-                                Some(format!("Add requests to this {kind} to run them.").into()),
-                            ),
+                                title,
+                                Some(description.into()),
+                            ))
+                        } else {
+                            pane.child(
+                                uniform_list(
+                                    "run-sequence-list",
+                                    numbers.len(),
+                                    cx.processor(move |this, range: Range<usize>, _, cx| {
+                                        range
+                                            .map(|index| {
+                                                this.sequence_row(index, numbers[index], cx)
+                                            })
+                                            .collect()
+                                    }),
+                                )
+                                .size_full()
+                                .pt_1()
+                                .pb_2()
+                                .track_scroll(&self.sequence_scroll),
+                            )
+                            .child(Scrollbar::vertical(&self.sequence_scroll))
                         }
-                    } else {
-                        uniform_list(
-                            "run-sequence-list",
-                            numbers.len(),
-                            cx.processor(move |this, range: Range<usize>, _, cx| {
-                                range
-                                    .map(|index| this.sequence_row(index, numbers[index], cx))
-                                    .collect()
-                            }),
-                        )
-                        .size_full()
-                        .pt_1()
-                        .pb_2()
-                        .track_scroll(&self.sequence_scroll)
-                        .into_any_element()
-                    })
-                    .when(!empty, |list| {
-                        list.child(Scrollbar::vertical(&self.sequence_scroll))
                     }),
             )
     }
@@ -440,42 +445,30 @@ impl CollectionRunner {
             .px_4()
             .py_3()
             .gap_4()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(label(
-                        "Iterations",
-                        "iterations-info",
-                        "How many times the requests run. With a data file, each iteration uses its next row.",
-                        cx,
-                    ))
+            .child(field(
+                "Iterations",
+                "iterations-info",
+                "How many times the requests run. With a data file, each iteration uses its next row.",
+                div()
+                    .debug_selector(|| "run-iterations".into())
+                    .w(rems(10.))
+                    .child(NumberInput::new(&iterations).disabled(nothing)),
+                cx,
+            ))
+            .child(field(
+                "Delay",
+                "delay-info",
+                "How long to wait between requests, in milliseconds.",
+                div()
+                    .debug_selector(|| "run-delay".into())
+                    .w(rems(10.))
                     .child(
-                        div()
-                            .debug_selector(|| "run-iterations".into())
-                            .w(rems(10.))
-                            .child(NumberInput::new(&iterations).disabled(nothing)),
+                        NumberInput::new(&delay)
+                            .disabled(nothing)
+                            .suffix(div().text_color(muted).child("ms")),
                     ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(label(
-                        "Delay",
-                        "delay-info",
-                        "How long to wait between requests, in milliseconds.",
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .debug_selector(|| "run-delay".into())
-                            .w(rems(10.))
-                            .child(
-                                NumberInput::new(&delay)
-                                    .disabled(nothing)
-                                    .suffix(div().text_color(muted).child("ms")),
-                            ),
-                    ),
-            )
+                cx,
+            ))
             .child(self.data_field(nothing, cx))
             .child(self.advanced_settings(nothing, cx))
             .child(
@@ -490,7 +483,7 @@ impl CollectionRunner {
                             .primary()
                             .min_w_0()
                             .max_w_full()
-                            .icon(Icon::default().path("icons/square-play.svg"))
+                            .icon(svg_icon("icons/square-play.svg"))
                             .label(if preparing {
                                 format!("Preparing {} to run…", self.name)
                             } else {
@@ -528,89 +521,96 @@ impl CollectionRunner {
             .child(content)
     }
 
-    fn data_field(&self, nothing: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn data_field(&self, nothing: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        let (data, error) = match &self.data {
+            Some(Ok(data)) => (Some(data), None),
+            Some(Err(error)) => (None, Some(error.clone())),
+            None => (None, None),
+        };
+        let control = match data {
+            // As tall as the button it replaces, so nothing below moves.
+            Some(data) => {
+                let name = data.name.clone();
 
-        v_flex()
-            .gap_1()
-            .child(label(
-                "Test data file",
-                "data-file-info",
-                "A CSV file whose first row names its columns, or a JSON array of objects. Each row gives one iteration its values, which requests use as {{variables}} and scripts read with pm.iterationData.",
-                cx,
-            ))
-            .child(match &self.data {
-                // As tall as the button it replaces, so nothing below moves.
-                Some(data) => {
-                    let name = data.name.clone();
-
-                    h_flex()
-                        .id("run-data-file")
-                        .debug_selector(|| "run-data-file".into())
-                        .h_8()
-                        .w_full()
-                        .min_w_0()
-                        .pl_2()
-                        .pr_1()
-                        .gap_2()
-                        .rounded(theme.radius_tokens().md)
-                        .border_1()
-                        .border_color(theme.input)
-                        .child(
-                            Icon::new(IconName::FileText)
-                                .size_4()
-                                .flex_none()
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(data.name.clone()))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(match data.rows.len() {
-                                    1 => "1 row".to_owned(),
-                                    rows => format!("{rows} rows"),
-                                }),
-                        )
-                        .child(
-                            Button::new("remove-data-file")
-                                .debug_selector(|| "remove-data-file".into())
-                                .ghost()
-                                .xsmall()
-                                .flex_none()
-                                .icon(IconName::Close)
-                                .tooltip("Remove the data file")
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_data_file(cx))),
-                        )
-                        .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-                        .into_any_element()
-                }
-                None => h_flex()
+                h_flex()
+                    .id("run-data-file")
+                    .debug_selector(|| "run-data-file".into())
+                    .h_8()
+                    .w_full()
+                    .min_w_0()
+                    .pl_2()
+                    .pr_1()
+                    .gap_2()
+                    .rounded(theme.radius_tokens().md)
+                    .border_1()
+                    .border_color(theme.input)
                     .child(
-                        Button::new("select-data-file")
-                            .debug_selector(|| "select-data-file".into())
-                            .outline()
-                            .label("Select File")
-                            .disabled(nothing)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.choose_data_file(window, cx)),
-                            ),
+                        Icon::new(IconName::FileText)
+                            .size_4()
+                            .flex_none()
+                            .text_color(theme.muted_foreground),
                     )
-                    .into_any_element(),
-            })
-            .when_some(self.data_error.clone(), |field, error| {
-                field.child(
-                    div()
-                        .debug_selector(|| "run-data-file-error".into())
-                        .text_xs()
-                        .text_color(theme.danger)
-                        .child(error),
+                    .child(div().flex_1().min_w_0().truncate().child(data.name.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(match data.rows.len() {
+                                1 => "1 row".to_owned(),
+                                rows => format!("{rows} rows"),
+                            }),
+                    )
+                    .child(
+                        Button::new("remove-data-file")
+                            .debug_selector(|| "remove-data-file".into())
+                            .ghost()
+                            .xsmall()
+                            .flex_none()
+                            .icon(IconName::Close)
+                            .tooltip("Remove the data file")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.data = None;
+                                cx.notify();
+                            })),
+                    )
+                    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                    .into_any_element()
+            }
+            None => h_flex()
+                .child(
+                    Button::new("select-data-file")
+                        .debug_selector(|| "select-data-file".into())
+                        .outline()
+                        .label("Select File")
+                        .disabled(nothing)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.choose_data_file(window, cx)),
+                        ),
                 )
-            })
+                .into_any_element(),
+        };
+
+        field(
+            "Test data file",
+            "data-file-info",
+            "A CSV file whose first row names its columns, or a JSON array of objects. Each row gives one iteration its values, which requests use as {{variables}} and scripts read with pm.iterationData.",
+            control,
+            cx,
+        )
+        .when_some(error, |field, error| {
+            field.child(
+                div()
+                    .debug_selector(|| "run-data-file-error".into())
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(error),
+            )
+        })
     }
 
-    fn advanced_settings(&self, nothing: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn advanced_settings(&self, nothing: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let open = self.advanced;
         let theme = cx.theme();
 
@@ -640,46 +640,32 @@ impl CollectionRunner {
                     })),
             )
             .when(open, |section| {
-                section.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .children(SETTINGS.iter().map(|setting| {
-                            let mut options = self.options;
-                            let checked = *(setting.value)(&mut options);
-                            let value = setting.value;
+                section.child(v_flex().w_full().gap_2().children(SETTINGS.iter().map(
+                    |&(id, label, description, value)| {
+                        let mut options = self.options;
+                        let checked = *value(&mut options);
 
-                            h_flex()
-                                .w_full()
-                                .items_start()
-                                .gap_2()
-                                .child(
-                                    Checkbox::new(setting.id)
-                                        .min_w_0()
-                                        .label(setting.label)
-                                        .checked(checked)
-                                        .disabled(nothing)
-                                        .on_click(cx.listener(
-                                            move |this, checked: &bool, _, cx| {
-                                                *value(&mut this.options) = *checked;
-                                                cx.notify();
-                                            },
-                                        )),
-                                )
-                                // The icons line up, level with the labels'
-                                // first lines.
-                                .child(div().flex_1())
-                                .child(div().mt_0p5().child(info(
-                                    (setting.id, 1usize),
-                                    setting.description,
-                                    cx,
-                                )))
-                        })),
-                )
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                Checkbox::new(id)
+                                    .min_w_0()
+                                    .label(label)
+                                    .checked(checked)
+                                    .disabled(nothing)
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        *value(&mut this.options) = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            // The icons line up, level with the labels'
+                            // first lines.
+                            .child(div().flex_1())
+                            .child(div().mt_0p5().child(info((id, 1usize), description, cx)))
+                    },
+                )))
             })
     }
-}
-
-fn divider(cx: &App) -> impl IntoElement {
-    div().flex_none().w(px(1.)).h_4().bg(cx.theme().border)
 }

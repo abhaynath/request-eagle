@@ -11,6 +11,7 @@ use std::{
 };
 
 /// How long the login shell may take to start, as with a slow profile.
+#[cfg(unix)]
 const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 const MARKER: &str = "__REQUEST_EAGLE_PATH__";
 
@@ -30,18 +31,9 @@ pub fn agent_path() -> OsString {
     .clone()
 }
 
-#[cfg(unix)]
-fn login_shell_path() -> Option<String> {
-    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-    // Interactive, so that profiles which set PATH only for terminals count.
-    // Without a terminal on standard input, prompts they show end at once.
-    let mut child = Command::new(shell)
-        .args([
-            "-l",
-            "-i",
-            "-c",
-            &format!("printf '%s%s%s' {MARKER} \"$PATH\" {MARKER}"),
-        ])
+/// Spawn `command` with null stdin/stderr, wait up to `timeout`, and read its stdout.
+pub(crate) fn run_stdout(command: &mut Command, timeout: Duration) -> Option<String> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -52,7 +44,7 @@ fn login_shell_path() -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < SHELL_TIMEOUT => {
+            Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
@@ -65,6 +57,23 @@ fn login_shell_path() -> Option<String> {
 
     let mut output = String::new();
     child.stdout.take()?.read_to_string(&mut output).ok()?;
+    Some(output)
+}
+
+#[cfg(unix)]
+fn login_shell_path() -> Option<String> {
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+    // Interactive, so that profiles which set PATH only for terminals count.
+    // Without a terminal on standard input, prompts they show end at once.
+    let output = run_stdout(
+        Command::new(shell).args([
+            "-l",
+            "-i",
+            "-c",
+            &format!("printf '%s%s%s' {MARKER} \"$PATH\" {MARKER}"),
+        ]),
+        SHELL_TIMEOUT,
+    )?;
 
     marked(&output).map(ToOwned::to_owned)
 }

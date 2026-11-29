@@ -13,6 +13,7 @@ use request::{Field, GrpcDefinition, GrpcError, ServiceDefinition};
 use super::draft::GrpcDraft;
 use super::invocation::Call;
 use super::methods::method_list;
+use crate::ui;
 
 /// Typing a server URL loads its methods once typing pauses.
 const REFLECTION_DELAY: Duration = Duration::from_millis(700);
@@ -103,20 +104,19 @@ impl GrpcDraft {
     /// Reload server reflection after the URL, TLS, metadata or certificate
     /// settings change.
     pub(super) fn schedule_reflection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.request.definition.is_reflection()
-            || self
-                .definition
-                .source()
-                .is_some_and(|source| self.current_source().as_ref() == Some(source))
+        if !self.request.definition.is_reflection() {
+            return;
+        }
+        let current = self.current_source();
+        if self
+            .definition
+            .source()
+            .is_some_and(|source| current.as_ref() == Some(source))
         {
             return;
         }
 
-        if self.current_source().is_none() {
-            self.drop_pending_invoke(cx);
-        }
-
-        self.definition = match self.current_source() {
+        self.definition = match current {
             Some(_) => DefinitionState::Debouncing {
                 _task: cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor().timer(REFLECTION_DELAY).await;
@@ -127,7 +127,10 @@ impl GrpcDraft {
                     });
                 }),
             },
-            None => DefinitionState::Idle,
+            None => {
+                self.drop_pending_invoke(cx);
+                DefinitionState::Idle
+            }
         };
         self.refresh_methods(window, cx);
         self.redraw(cx);
@@ -268,7 +271,9 @@ impl GrpcDraft {
         };
         let message = self.message_state(window, cx);
 
-        message.update(cx, |message, cx| message.replace_all(example, window, cx));
+        message
+            .editor
+            .update(cx, |message, cx| message.replace_all(example, window, cx));
         cx.notify();
     }
 
@@ -379,79 +384,36 @@ impl GrpcDraft {
         self.load_definition(false, window, cx);
     }
 
-    /// Store paths inside the collection relative to it, so the collection
-    /// keeps working when it is shared or moved.
-    fn stored_path(&self, path: PathBuf) -> PathBuf {
-        self.collection_path()
-            .and_then(|collection| path.strip_prefix(collection).ok().map(Path::to_path_buf))
-            .unwrap_or(path)
-    }
-
     fn choose_proto_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Import".into()),
+        ui::pick_path(false, "Import", window, cx, |this, path, window, cx| {
+            let path = ui::stored_path(path, this.collection_path().as_deref());
+
+            if let Some(input) = &this.proto_path {
+                input.update(cx, |input, cx| {
+                    input.set_value(path.to_string_lossy().into_owned(), window, cx)
+                });
+            }
+            if let GrpcDefinition::ProtoFile { path: stored, .. } = &mut this.request.definition {
+                *stored = path;
+            }
+
+            this.load_definition(true, window, cx);
+            this.redraw(cx);
         });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-
-            let _ = this.update_in(cx, |this, window, cx| {
-                let path = this.stored_path(path);
-
-                if let Some(input) = &this.proto_path {
-                    input.update(cx, |input, cx| {
-                        input.set_value(path.to_string_lossy().into_owned(), window, cx)
-                    });
-                }
-                if let GrpcDefinition::ProtoFile { path: stored, .. } = &mut this.request.definition
-                {
-                    *stored = path;
-                }
-
-                this.load_definition(true, window, cx);
-                this.redraw(cx);
-            });
-        })
-        .detach();
     }
 
     fn choose_import_path(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Add".into()),
+        ui::pick_path(true, "Add", window, cx, move |this, path, window, cx| {
+            let path = ui::stored_path(path, this.collection_path().as_deref());
+
+            if let Some(input) = this.import_paths.get(index) {
+                input.update(cx, |input, cx| {
+                    input.set_value(path.to_string_lossy().into_owned(), window, cx)
+                });
+            }
+            this.sync_import_paths(cx);
+            this.redraw(cx);
         });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-
-            let _ = this.update_in(cx, |this, window, cx| {
-                let path = this.stored_path(path);
-
-                if let Some(input) = this.import_paths.get(index) {
-                    input.update(cx, |input, cx| {
-                        input.set_value(path.to_string_lossy().into_owned(), window, cx)
-                    });
-                }
-                this.sync_import_paths(cx);
-                this.redraw(cx);
-            });
-        })
-        .detach();
     }
 
     fn add_import_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -651,15 +613,12 @@ impl GrpcDraft {
 
     /// Whether the definition is loading, loaded or failed, with a retry.
     fn definition_status(&self, reflection: bool, cx: &mut Context<Self>) -> AnyElement {
-        let source = if reflection {
-            "server reflection".to_owned()
+        let source: SharedString = if reflection {
+            "server reflection".into()
         } else {
             match &self.request.definition {
-                GrpcDefinition::ProtoFile { path, .. } => path.file_name().map_or_else(
-                    || path.display().to_string(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-                GrpcDefinition::Reflection => String::new(),
+                GrpcDefinition::ProtoFile { path, .. } => ui::file_name(path),
+                GrpcDefinition::Reflection => SharedString::default(),
             }
         };
         let stale = !self.definition_is_current()
@@ -687,25 +646,22 @@ impl GrpcDraft {
                     format!("Loading {source}…").into(),
                     None,
                 ),
-                DefinitionState::Idle if reflection => (
-                    Icon::new(IconName::Info)
-                        .size_4()
-                        .text_color(cx.theme().muted_foreground)
-                        .into_any_element(),
-                    "Using server reflection".into(),
-                    Some("Enter the server URL to load its services.".into()),
-                ),
                 DefinitionState::Idle => (
                     Icon::new(IconName::Info)
                         .size_4()
                         .text_color(cx.theme().muted_foreground)
                         .into_any_element(),
-                    format!("{source} is not imported yet").into(),
-                    None,
+                    if reflection {
+                        "Using server reflection".into()
+                    } else {
+                        format!("{source} is not imported yet").into()
+                    },
+                    reflection.then(|| "Enter the server URL to load its services.".into()),
                 ),
                 DefinitionState::Loaded { definition, .. } => {
                     let services = definition.services();
                     let methods: usize = services.iter().map(|service| service.methods.len()).sum();
+                    let plural = |n, singular, plural| if n == 1 { singular } else { plural };
 
                     (
                     Icon::new(IconName::CircleCheck)
@@ -721,13 +677,9 @@ impl GrpcDraft {
                             format!(
                                 "{} {}, {} {}",
                                 services.len(),
-                                if services.len() == 1 {
-                                    "service"
-                                } else {
-                                    "services"
-                                },
+                                plural(services.len(), "service", "services"),
                                 methods,
-                                if methods == 1 { "method" } else { "methods" }
+                                plural(methods, "method", "methods"),
                             )
                         }
                         .into(),

@@ -14,17 +14,14 @@ use smol::{
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
-use super::{UpdateManifest, UpdateStatus};
-
-#[cfg(test)]
-mod tests;
+use super::{UpdateManifest, UpdateStatus, service};
 
 const EXPECTED_TEAM_ID: &str = "P2M3JQ4DR5";
 
 pub(super) struct PreparedUpdate {
-    current_app: PathBuf,
-    new_app: PathBuf,
-    work_dir: tempfile::TempDir,
+    pub(super) current_app: PathBuf,
+    pub(super) new_app: PathBuf,
+    pub(super) work_dir: tempfile::TempDir,
 }
 
 impl PreparedUpdate {
@@ -42,7 +39,7 @@ impl PreparedUpdate {
     /// Replaces the app once `pid` quits and opens the new version. The
     /// previous version comes back unless the new one calls `confirm_startup`
     /// within `confirmation_timeout`.
-    fn installer(&self, pid: u32, confirmation_timeout: Duration) -> Command {
+    pub(super) fn installer(&self, pid: u32, confirmation_timeout: Duration) -> Command {
         const SCRIPT: &str = r#"
 pid="$1"
 current_app="$2"
@@ -129,7 +126,7 @@ pub fn confirm_startup() {
     }
 }
 
-fn remove_previous_version(app: &Path) -> io::Result<()> {
+pub(super) fn remove_previous_version(app: &Path) -> io::Result<()> {
     let backup = app.with_extension("app.previous");
 
     if let Some(install_dir) = app.parent()
@@ -217,7 +214,7 @@ pub(super) async fn download_and_prepare_update(
     })
 }
 
-async fn download_update(
+pub(super) async fn download_update(
     url: &str,
     destination: &Path,
     http_client: Arc<dyn HttpClient>,
@@ -227,22 +224,8 @@ async fn download_update(
         .get(url, AsyncBody::empty(), true)
         .await
         .map_err(|error| format!("Could not download the update: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let mut body = Vec::new();
-        response
-            .body_mut()
-            .read_to_end(&mut body)
-            .await
-            .map_err(|error| format!("Could not read GitHub's error response: {error}"))?;
-
-        let detail = String::from_utf8_lossy(&body).trim().to_string();
-
-        return Err(if detail.is_empty() {
-            format!("GitHub returned {status} for the update archive.")
-        } else {
-            detail
-        });
+    if !response.status().is_success() {
+        return Err(service::github_error(&mut response, "update archive").await);
     }
 
     let total_bytes = response
@@ -302,7 +285,7 @@ async fn download_update(
     Ok(())
 }
 
-fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
+pub(super) fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|error| format!("Could not read the update: {error}"))?;
     let actual = format!("{:x}", Sha256::digest(bytes));
 
@@ -318,25 +301,21 @@ fn verify_apple_signature(app: &Path) -> Result<(), String> {
         return Err("The update does not contain a valid Request Eagle app bundle.".into());
     }
 
-    let verify = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict", "--verbose=2"])
-        .arg(app)
-        .output()
-        .map_err(|error| format!("Could not verify the Apple signature: {error}"))?;
+    run_verify_tool(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", "--verbose=2"],
+        app,
+        "verify the Apple signature",
+        Some("Apple rejected the update signature"),
+    )?;
 
-    if !verify.status.success() {
-        return Err(format!(
-            "Apple rejected the update signature: {}",
-            String::from_utf8_lossy(&verify.stderr).trim()
-        ));
-    }
-
-    let details = Command::new("/usr/bin/codesign")
-        .args(["--display", "--verbose=4"])
-        .arg(app)
-        .output()
-        .map_err(|error| format!("Could not inspect the Apple signature: {error}"))?;
-    let details = String::from_utf8_lossy(&details.stderr);
+    let details = run_verify_tool(
+        "/usr/bin/codesign",
+        &["--display", "--verbose=4"],
+        app,
+        "inspect the Apple signature",
+        None,
+    )?;
 
     if !details.contains(&format!("TeamIdentifier={EXPECTED_TEAM_ID}"))
         || !details.contains("Authority=Developer ID Application:")
@@ -344,20 +323,38 @@ fn verify_apple_signature(app: &Path) -> Result<(), String> {
         return Err("The update was not signed by the expected Apple Developer team.".into());
     }
 
-    let gatekeeper = Command::new("/usr/sbin/spctl")
-        .args(["--assess", "--type", "execute", "--verbose=2"])
-        .arg(app)
-        .output()
-        .map_err(|error| format!("Could not ask Gatekeeper to verify the update: {error}"))?;
-
-    if !gatekeeper.status.success() {
-        return Err(format!(
-            "Gatekeeper rejected the update: {}",
-            String::from_utf8_lossy(&gatekeeper.stderr).trim()
-        ));
-    }
+    run_verify_tool(
+        "/usr/sbin/spctl",
+        &["--assess", "--type", "execute", "--verbose=2"],
+        app,
+        "ask Gatekeeper to verify the update",
+        Some("Gatekeeper rejected the update"),
+    )?;
 
     Ok(())
+}
+
+fn run_verify_tool(
+    tool: &str,
+    args: &[&str],
+    app: &Path,
+    action: &str,
+    reject_error: Option<&str>,
+) -> Result<String, String> {
+    let output = Command::new(tool)
+        .args(args)
+        .arg(app)
+        .output()
+        .map_err(|error| format!("Could not {action}: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    if let Some(prefix) = reject_error
+        && !output.status.success()
+    {
+        return Err(format!("{prefix}: {}", stderr.trim()));
+    }
+
+    Ok(stderr)
 }
 
 pub(super) fn current_app_bundle() -> Result<PathBuf, String> {

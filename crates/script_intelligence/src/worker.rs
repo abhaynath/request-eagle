@@ -14,6 +14,7 @@ use event_listener::Event;
 use futures_channel::oneshot;
 use lsp_types::{CompletionItem, Hover, SignatureHelp};
 use request::ScriptPhase;
+use serde_json::from_str;
 
 use super::{compiler::Compiler, members};
 
@@ -224,12 +225,13 @@ fn check(source: &str, offset: usize) -> Result<()> {
     Ok(())
 }
 
-async fn query(
+async fn query_json<T>(
     source: String,
     offset: usize,
     phase: ScriptPhase,
     kind: &'static str,
-) -> Result<String> {
+    parse: impl FnOnce(&str) -> serde_json::Result<T>,
+) -> Result<T> {
     check(&source, offset)?;
 
     let offset = source[..offset].encode_utf16().count();
@@ -248,10 +250,13 @@ async fn query(
         })
         .await;
 
-    response
+    let result = response
         .await
         .context("Script language service stopped")?
-        .map_err(anyhow::Error::msg)
+        .map_err(anyhow::Error::msg)?;
+
+    parse(&result)
+        .with_context(|| format!("Invalid TypeScript {} response", kind.trim_end_matches('s')))
 }
 
 pub async fn completions(
@@ -272,9 +277,7 @@ pub(crate) async fn typescript_completions(
     offset: usize,
     phase: ScriptPhase,
 ) -> Result<Vec<CompletionItem>> {
-    let result = query(source, offset, phase, "completions").await?;
-
-    serde_json::from_str(&result).context("Invalid TypeScript completion response")
+    query_json(source, offset, phase, "completions", |s| from_str(s)).await
 }
 
 pub async fn signature_help(
@@ -282,15 +285,11 @@ pub async fn signature_help(
     offset: usize,
     phase: ScriptPhase,
 ) -> Result<Option<SignatureHelp>> {
-    let result = query(source, offset, phase, "signature").await?;
-
-    serde_json::from_str(&result).context("Invalid TypeScript signature response")
+    query_json(source, offset, phase, "signature", |s| from_str(s)).await
 }
 
 pub async fn hover(source: String, offset: usize, phase: ScriptPhase) -> Result<Option<Hover>> {
-    let result = query(source, offset, phase, "hover").await?;
-
-    serde_json::from_str(&result).context("Invalid TypeScript hover response")
+    query_json(source, offset, phase, "hover", |s| from_str(s)).await
 }
 
 #[cfg(test)]

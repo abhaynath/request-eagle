@@ -117,17 +117,7 @@ impl<'a> VariableResolver<'a> {
 
 /// Whether sending generates a value for `name`, without generating one.
 pub fn is_generated_variable(name: &str) -> bool {
-    matches!(
-        name,
-        "$guid"
-            | "$randomUUID"
-            | "$isoTimestamp"
-            | "$timestamp"
-            | "$randomInt"
-            | "$randomBoolean"
-            | "$randomAlphaNumeric"
-            | "$randomEmail"
-    )
+    name == "$randomUUID" || GENERATED_VARIABLES.iter().any(|&(known, _)| known == name)
 }
 
 pub fn generate_variable(name: &str) -> Option<String> {

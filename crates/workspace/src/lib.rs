@@ -13,6 +13,7 @@ mod main_view;
 mod placeholder;
 mod save_request;
 mod session;
+mod sidebar_ui;
 mod top_panel;
 mod workspace;
 

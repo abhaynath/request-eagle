@@ -6,11 +6,12 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use environment::VariableResolver;
-use url::{Url, form_urlencoded::byte_serialize};
+use url::Url;
 
 use crate::{
     Auth, AuthLocation, Body, CookieJar, Field, HttpRequest, HttpVersion, Method,
     RequestPreferences,
+    request_url::{TemplatePart, append_query, for_each_template_part, form_encode},
 };
 
 impl HttpRequest {
@@ -31,33 +32,8 @@ impl HttpRequest {
     ) -> String {
         let mut request = self.clone();
         request.auth = request.auth.sending();
-
-        request.path = keep_unknown(&request.path, values);
-        for field in request.headers.iter_mut().chain(request.query.iter_mut()) {
-            field.key = keep_unknown(&field.key, values);
-            field.value = keep_unknown(&field.value, values);
-        }
-        for text in request.auth.texts_mut() {
-            *text = keep_unknown(text, values);
-        }
-        match &mut request.body {
-            Some(Body::Raw { text, .. }) => *text = keep_unknown(text, values),
-            Some(Body::UrlEncoded { fields }) => {
-                for (name, value) in fields {
-                    *name = keep_unknown(name, values);
-                    *value = keep_unknown(value, values);
-                }
-            }
-            Some(Body::Multipart { parts }) => {
-                for part in parts {
-                    part.name = keep_unknown(&part.name, values);
-                    if !part.file {
-                        part.value = keep_unknown(&part.value, values);
-                    }
-                }
-            }
-            Some(Body::Binary { .. }) | None => {}
-        }
+        let _ =
+            request.map_texts(|text| Ok::<_, std::convert::Infallible>(keep_unknown(text, values)));
 
         // Filling in a path variable encodes its value, including the braces
         // of an unknown reference. Such references stand in as placeholders
@@ -158,10 +134,9 @@ impl HttpRequest {
         {
             command.push_str(" --insecure");
         }
-        let timeout = settings.timeout_ms.unwrap_or(preferences.timeout_ms);
-        if timeout > 0 {
+        if let Some(timeout) = preferences.effective_timeout(settings.timeout_ms) {
             // In seconds, which may have a fraction.
-            command.push_str(&format!(" --max-time {}", timeout as f64 / 1000.));
+            let _ = write!(command, " --max-time {}", timeout.as_secs_f64());
         }
         match preferences.http_version {
             // cURL also offers HTTP/2 to secure servers and uses HTTP/1.1
@@ -187,6 +162,13 @@ impl HttpRequest {
         command.push(' ');
         command.push_str(&quote(&url));
 
+        let mut push_opt = |option: &str, value: Option<&str>| {
+            let _ = write!(command, " \\\n--{option}");
+            if let Some(value) = value {
+                let _ = write!(command, " {}", quote(value));
+            }
+        };
+
         for (name, value) in &headers {
             // cURL leaves out a header written with an empty value after `:`.
             let header = if value.is_empty() {
@@ -194,24 +176,15 @@ impl HttpRequest {
             } else {
                 format!("{name}: {value}")
             };
-            command.push_str(" \\\n--header ");
-            command.push_str(&quote(&header));
+            push_opt("header", Some(&header));
         }
 
-        for (option, value) in auth {
-            command.push_str(" \\\n--");
-            command.push_str(option);
-            if let Some(value) = value {
-                command.push(' ');
-                command.push_str(&quote(&value));
-            }
+        for (option, value) in &auth {
+            push_opt(option, value.as_deref());
         }
 
-        for (option, value) in data {
-            command.push_str(" \\\n--");
-            command.push_str(option);
-            command.push(' ');
-            command.push_str(&quote(&value));
+        for (option, value) in &data {
+            push_opt(option, Some(value));
         }
 
         command
@@ -225,8 +198,7 @@ impl HttpRequest {
 /// made, such as a JWT without its key, is left out.
 fn authorization(request: &mut HttpRequest) -> Vec<(&'static str, Option<String>)> {
     let auth = std::mem::take(&mut request.auth);
-    let own_authorization = Field::enabled(&request.headers)
-        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let own_authorization = Field::has_ignore_ascii_case(&request.headers, "authorization");
     let user = |username: &str, password: &str| ("user", Some(format!("{username}:{password}")));
 
     match &auth {
@@ -376,10 +348,10 @@ fn url(path: &str, query: &[(String, String)]) -> String {
 
     // Sending parses the URL, which encodes characters such as spaces.
     if !unfilled && let Ok(mut url) = Url::parse(path) {
-        url.set_fragment(None);
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
+        append_query(
+            &mut url,
+            query.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
         return url.into();
     }
 
@@ -403,24 +375,6 @@ fn url(path: &str, query: &[(String, String)]) -> String {
     url
 }
 
-/// Encodes a query parameter as sending does, except its `{{variables}}`.
-fn form_encode(text: &str) -> String {
-    let mut encoded = String::new();
-    let mut rest = text;
-
-    while let Some(start) = rest.find("{{")
-        && let Some(length) = rest[start..].find("}}")
-    {
-        let end = start + length + 2;
-        encoded.extend(byte_serialize(&rest.as_bytes()[..start]));
-        encoded.push_str(&rest[start..end]);
-        rest = &rest[end..];
-    }
-    encoded.extend(byte_serialize(rest.as_bytes()));
-
-    encoded
-}
-
 /// Marks the references `values` cannot fill in as literal, `{{!name}}`, so
 /// resolving the request leaves them as written.
 pub(crate) fn keep_unknown(text: &str, values: &HashMap<String, String>) -> String {
@@ -436,25 +390,17 @@ fn replace_unknown(
     mut replace: impl FnMut(&str) -> String,
 ) -> String {
     let mut kept = String::new();
-    let mut rest = text;
-
-    while let Some(start) = rest.find("{{")
-        && let Some(length) = rest[start + 2..].find("}}")
-    {
-        let reference = &rest[start + 2..start + 2 + length];
-        let end = start + 2 + length + 2;
-        let name = reference.trim();
-        kept.push_str(&rest[..start]);
-
-        if reference.starts_with('!') || (values.contains_key(name) && !name.starts_with('$')) {
-            kept.push_str(&rest[start..end]);
-        } else {
-            kept.push_str(&replace(reference));
+    for_each_template_part(text, |part| match part {
+        TemplatePart::Literal(literal) => kept.push_str(literal),
+        TemplatePart::Reference { raw, inner } => {
+            let name = inner.trim();
+            if inner.starts_with('!') || (values.contains_key(name) && !name.starts_with('$')) {
+                kept.push_str(raw);
+            } else {
+                kept.push_str(&replace(inner));
+            }
         }
-
-        rest = &rest[end..];
-    }
-    kept.push_str(rest);
+    });
 
     kept
 }

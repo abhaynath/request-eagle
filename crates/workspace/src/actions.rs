@@ -1,4 +1,4 @@
-use gpui_kit::{Action, App, actions};
+use gpui_kit::{App, actions};
 
 pub use tab_ui::SendRequest;
 
@@ -45,478 +45,159 @@ actions!(
     ]
 );
 
-fn register_tab_action<A: Action>(
-    action: A,
-    label: &'static str,
-    description: &'static str,
-    shortcut: &str,
-    cx: &mut App,
-) {
-    keybindings_service::register(
-        action,
-        label,
-        description,
-        "Tabs",
-        Some(shortcut),
-        Some("Workspace"),
-        cx,
-    )
-    .expect("default tab keybinding should be valid");
+macro_rules! register_actions {
+    (
+        $cx:expr;
+        $(
+            $category:literal $(, $default_ctx:expr)? => {
+                $(
+                    $action:expr => $label:literal, $desc:literal $(key $key:literal)? $(ctx $ctx:expr)?;
+                )*
+            }
+        )*
+    ) => {
+        $(
+            {
+                let default_ctx: Option<&'static str> = register_actions!(@opt $($default_ctx)?);
+                $(
+                    keybindings_service::register(
+                        $action,
+                        $label,
+                        $desc,
+                        $category,
+                        register_actions!(@key $($key)?),
+                        register_actions!(@ctx default_ctx $(, $ctx)?),
+                        $cx,
+                    )
+                    .expect("default keybinding should be valid");
+                )*
+            }
+        )*
+    };
+    (@opt) => { None };
+    (@opt $ctx:expr) => { $ctx };
+    (@key) => { None };
+    (@key $key:literal) => { Some($key) };
+    (@ctx $default_ctx:ident) => { $default_ctx };
+    (@ctx $_default_ctx:ident, $ctx:expr) => { $ctx };
 }
 
 pub(crate) fn init(cx: &mut App) {
-    keybindings_service::register(
-        SendRequest,
-        "Send request",
-        "Send the request in the active tab.",
-        "Requests",
-        Some("secondary-enter"),
-        // Input has its own Command+Enter action. Match at the input as well
-        // as the workspace so it cannot consume the request shortcut.
-        Some("Workspace || (Workspace > Input)"),
-        cx,
-    )
-    .expect("default send request keybinding should be valid");
+    const WORKSPACE: Option<&'static str> = Some("Workspace");
+    // Input has its own Command+Enter action. Match at the input as well as the
+    // workspace so it cannot consume the request shortcuts.
+    const WORKSPACE_OR_INPUT: Option<&'static str> = Some("Workspace || (Workspace > Input)");
+    // Flow canvas shortcuts apply while the canvas has focus, not while typing
+    // in a block's settings.
+    const FLOW_CANVAS: Option<&'static str> = Some("FlowCanvas && !Input");
 
-    keybindings_service::register(
-        SaveRequest,
-        "Save request",
-        "Save changes to the request in the active tab.",
-        "Requests",
-        Some("secondary-s"),
-        Some("Workspace || (Workspace > Input)"),
-        cx,
-    )
-    .expect("default save request keybinding should be valid");
+    register_actions! {
+        cx;
+        "Requests", WORKSPACE => {
+            SendRequest => "Send request", "Send the request in the active tab."
+                key "secondary-enter" ctx WORKSPACE_OR_INPUT;
+            SaveRequest => "Save request", "Save changes to the request in the active tab."
+                key "secondary-s" ctx WORKSPACE_OR_INPUT;
+            FocusUrl => "Focus URL bar", "Select the URL of the request in the active tab."
+                key "secondary-shift-l";
+            CopyAsCurl => "Copy as cURL or grpcurl",
+                "Copy the request in the active tab as a cURL command, or as a grpcurl command for gRPC."
+                key "secondary-shift-c";
+        }
+        // GPUI folds Shift into punctuation on macOS and Linux (Shift+[ becomes {).
+        "Tabs", WORKSPACE => {
+            NewTab => "New tab", "Open an empty GET request." key "secondary-t";
+            NewGrpcTab => "New gRPC tab", "Open an empty gRPC request." key "secondary-alt-g";
+            NewWebSocketTab => "New WebSocket tab", "Open an empty WebSocket request."
+                key "secondary-alt-w";
+            CloseTab => "Close tab", "Close the active tab." key "secondary-w";
+            RenameTab => "Rename tab", "Rename the request in the active tab." key "f2";
+            PreviousTab => "Previous tab", "Switch to the previous tab." key "secondary-{";
+            NextTab => "Next tab", "Switch to the next tab." key "secondary-}";
+            SelectTab1 => "Select tab 1", "Switch to the first tab." key "secondary-1";
+            SelectTab2 => "Select tab 2", "Switch to the second tab." key "secondary-2";
+            SelectTab3 => "Select tab 3", "Switch to the third tab." key "secondary-3";
+            SelectTab4 => "Select tab 4", "Switch to the fourth tab." key "secondary-4";
+            SelectTab5 => "Select tab 5", "Switch to the fifth tab." key "secondary-5";
+            SelectTab6 => "Select tab 6", "Switch to the sixth tab." key "secondary-6";
+            SelectTab7 => "Select tab 7", "Switch to the seventh tab." key "secondary-7";
+            SelectTab8 => "Select tab 8", "Switch to the eighth tab." key "secondary-8";
+            SelectLastTab => "Select last tab", "Switch to the last tab." key "secondary-9";
+        }
+        "Workspace" => {
+            ToggleLeftSidebar => "Toggle sidebar", "Show or hide the collections sidebar."
+                key "secondary-b";
+            ToggleCommandPalette => "Command palette",
+                "Run a command, or find a request, collection, or environment by name."
+                key "secondary-k";
+            // Match input contexts too, while preserving response editor search.
+            FocusSidebarSearch => "Search collections",
+                "Focus the sidebar search when focus is outside the response."
+                key "secondary-f" ctx Some("(Workspace || (Workspace > Input)) && !Response");
+        }
+        "Requests" => {
+            OpenCookies => "Open cookies",
+                "Show the cookies that requests store and send, and delete them."
+                key "secondary-shift-k";
+        }
+        "Environments", WORKSPACE => {
+            OpenEnvironmentSelector => "Open environment selector",
+                "Choose the environment that requests use." key "secondary-shift-e";
+        }
+        "Collections", WORKSPACE => {
+            NewCollection => "New collection", "Create a collection and name it in the sidebar."
+                key "secondary-shift-n";
+            ImportCollection => "Import collection",
+                "Import a cURL command, Postman collections and environments, or an OpenAPI specification."
+                key "secondary-o";
+            OpenCollectionFolder => "Open folder as collection",
+                "Show a folder as a collection where it is, such as in a project's Git repository.";
+        }
+        "Git", WORKSPACE => {
+            ToggleGitPanel => "Toggle Git panel",
+                "Switch the sidebar between the collections and the Git repositories that hold them."
+                key "secondary-shift-g" ctx None;
+            GitSync => "Sync with Git",
+                "Commit the collections' changes, then pull and push, in every repository.";
+            GitCommit => "Commit changes",
+                "Open the Git panel to commit the collections' changes.";
+            GitPull => "Pull changes",
+                "Take the remote's new commits in every repository that holds collections.";
+            GitPush => "Push commits",
+                "Push the commits not pushed yet in every repository that holds collections.";
+        }
+        "Flows", WORKSPACE => {
+            NewFlow => "New flow", "Create a flow, open it and name it in the sidebar.";
+        }
+        "Settings" => {
+            OpenSettings => "Open settings", "Open application settings." key "secondary-,";
+        }
+        "Flows", FLOW_CANVAS => {
+            tab_ui::DeleteSelection => "Delete flow selection",
+                "Delete the selected blocks or connection." key "backspace";
+            tab_ui::SelectAllBlocks => "Select all blocks", "Select every block of the flow."
+                key "secondary-a";
+            tab_ui::CopyBlocks => "Copy blocks",
+                "Copy the selected blocks and the connections between them." key "secondary-c";
+            tab_ui::PasteBlocks => "Paste blocks", "Paste copied blocks into the flow."
+                key "secondary-v";
+            tab_ui::DuplicateBlocks => "Duplicate blocks",
+                "Copy the selected blocks next to themselves." key "secondary-d";
+            tab_ui::UndoFlowEdit => "Undo flow edit", "Undo the last change to the flow."
+                key "secondary-z";
+            tab_ui::RedoFlowEdit => "Redo flow edit", "Redo the last undone change to the flow."
+                key "secondary-shift-z";
+            tab_ui::AddBlock => "Add block", "Choose a block to add to the flow." key "a";
+            tab_ui::ZoomIn => "Zoom in", "Zoom the flow canvas in." key "secondary-=";
+            tab_ui::ZoomOut => "Zoom out", "Zoom the flow canvas out." key "secondary--";
+            tab_ui::ZoomToFit => "Show the whole flow", "Zoom the flow canvas to fit every block."
+                key "secondary-0";
+            tab_ui::ArrangeBlocks => "Arrange blocks",
+                "Place the flow's blocks in columns, left to right." key "shift-a";
+            tab_ui::StopFlow => "Stop flow", "Stop the running flow." key "secondary-.";
+        }
+    }
 
-    keybindings_service::register(
-        FocusUrl,
-        "Focus URL bar",
-        "Select the URL of the request in the active tab.",
-        "Requests",
-        Some("secondary-shift-l"),
-        Some("Workspace"),
-        cx,
-    )
-    .expect("default focus URL keybinding should be valid");
-
-    keybindings_service::register(
-        CopyAsCurl,
-        "Copy as cURL or grpcurl",
-        "Copy the request in the active tab as a cURL command, or as a grpcurl command for gRPC.",
-        "Requests",
-        Some("secondary-shift-c"),
-        Some("Workspace"),
-        cx,
-    )
-    .expect("default copy as command keybinding should be valid");
-
-    register_tab_action(
-        NewTab,
-        "New tab",
-        "Open an empty GET request.",
-        "secondary-t",
-        cx,
-    );
-    keybindings_service::register(
-        NewGrpcTab,
-        "New gRPC tab",
-        "Open an empty gRPC request.",
-        "Tabs",
-        Some("secondary-alt-g"),
-        Some("Workspace"),
-        cx,
-    )
-    .expect("default gRPC tab keybinding should be valid");
-    keybindings_service::register(
-        NewWebSocketTab,
-        "New WebSocket tab",
-        "Open an empty WebSocket request.",
-        "Tabs",
-        Some("secondary-alt-w"),
-        Some("Workspace"),
-        cx,
-    )
-    .expect("default WebSocket tab keybinding should be valid");
-    register_tab_action(
-        CloseTab,
-        "Close tab",
-        "Close the active tab.",
-        "secondary-w",
-        cx,
-    );
-    register_tab_action(
-        RenameTab,
-        "Rename tab",
-        "Rename the request in the active tab.",
-        "f2",
-        cx,
-    );
-    // GPUI folds Shift into punctuation on macOS and Linux (Shift+[ becomes {).
-    register_tab_action(
-        PreviousTab,
-        "Previous tab",
-        "Switch to the previous tab.",
-        "secondary-{",
-        cx,
-    );
-    register_tab_action(
-        NextTab,
-        "Next tab",
-        "Switch to the next tab.",
-        "secondary-}",
-        cx,
-    );
-    register_tab_action(
-        SelectTab1,
-        "Select tab 1",
-        "Switch to the first tab.",
-        "secondary-1",
-        cx,
-    );
-    register_tab_action(
-        SelectTab2,
-        "Select tab 2",
-        "Switch to the second tab.",
-        "secondary-2",
-        cx,
-    );
-    register_tab_action(
-        SelectTab3,
-        "Select tab 3",
-        "Switch to the third tab.",
-        "secondary-3",
-        cx,
-    );
-    register_tab_action(
-        SelectTab4,
-        "Select tab 4",
-        "Switch to the fourth tab.",
-        "secondary-4",
-        cx,
-    );
-    register_tab_action(
-        SelectTab5,
-        "Select tab 5",
-        "Switch to the fifth tab.",
-        "secondary-5",
-        cx,
-    );
-    register_tab_action(
-        SelectTab6,
-        "Select tab 6",
-        "Switch to the sixth tab.",
-        "secondary-6",
-        cx,
-    );
-    register_tab_action(
-        SelectTab7,
-        "Select tab 7",
-        "Switch to the seventh tab.",
-        "secondary-7",
-        cx,
-    );
-    register_tab_action(
-        SelectTab8,
-        "Select tab 8",
-        "Switch to the eighth tab.",
-        "secondary-8",
-        cx,
-    );
-    register_tab_action(
-        SelectLastTab,
-        "Select last tab",
-        "Switch to the last tab.",
-        "secondary-9",
-        cx,
-    );
-
-    keybindings_service::register(
-        ToggleLeftSidebar,
-        "Toggle sidebar",
-        "Show or hide the collections sidebar.",
-        "Workspace",
-        Some("secondary-b"),
-        None,
-        cx,
-    )
-    .expect("default sidebar keybinding should be valid");
-
-    keybindings_service::register(
-        ToggleCommandPalette,
-        "Command palette",
-        "Run a command, or find a request, collection, or environment by name.",
-        "Workspace",
-        Some("secondary-k"),
-        None,
-        cx,
-    )
-    .expect("default command palette keybinding should be valid");
-
-    keybindings_service::register(
-        FocusSidebarSearch,
-        "Search collections",
-        "Focus the sidebar search when focus is outside the response.",
-        "Workspace",
-        Some("secondary-f"),
-        // Match input contexts too, while preserving response editor search.
-        Some("(Workspace || (Workspace > Input)) && !Response"),
-        cx,
-    )
-    .expect("default sidebar search keybinding should be valid");
-
-    keybindings_service::register(
-        OpenCookies,
-        "Open cookies",
-        "Show the cookies that requests store and send, and delete them.",
-        "Requests",
-        Some("secondary-shift-k"),
-        None,
-        cx,
-    )
-    .expect("default cookies keybinding should be valid");
-
-    keybindings_service::register(
-        OpenEnvironmentSelector,
-        "Open environment selector",
-        "Choose the environment that requests use.",
-        "Environments",
-        Some("secondary-shift-e"),
-        Some("Workspace"),
-        cx,
-    )
-    .expect("default environment selector keybinding should be valid");
-
-    keybindings_service::register(
-        NewCollection,
-        "New collection",
-        "Create a collection and name it in the sidebar.",
-        "Collections",
-        Some("secondary-shift-n"),
-        Some("Workspace"),
-        cx,
-    )
-    .expect("default new collection keybinding should be valid");
-
-    keybindings_service::register(
-        ImportCollection,
-        "Import collection",
-        "Import a cURL command, Postman collections and environments, or an OpenAPI specification.",
-        "Collections",
-        Some("secondary-o"),
-        Some("Workspace"),
-        cx,
-    )
-    .expect("default import collection keybinding should be valid");
-
-    keybindings_service::register(
-        OpenCollectionFolder,
-        "Open folder as collection",
-        "Show a folder as a collection where it is, such as in a project's Git repository.",
-        "Collections",
-        None,
-        Some("Workspace"),
-        cx,
-    )
-    .expect("open folder action should register");
-
-    register_git_actions(cx);
-
-    keybindings_service::register(
-        NewFlow,
-        "New flow",
-        "Create a flow, open it and name it in the sidebar.",
-        "Flows",
-        None,
-        Some("Workspace"),
-        cx,
-    )
-    .expect("new flow action should register");
-
-    keybindings_service::register(
-        OpenSettings,
-        "Open settings",
-        "Open application settings.",
-        "Settings",
-        Some("secondary-,"),
-        None,
-        cx,
-    )
-    .expect("default settings keybinding should be valid");
-
-    register_flow_actions(cx);
     collections_panel_ui::init(cx);
     settings_ui::init(cx);
-}
-
-fn register_git_actions(cx: &mut App) {
-    keybindings_service::register(
-        ToggleGitPanel,
-        "Toggle Git panel",
-        "Switch the sidebar between the collections and the Git repositories that hold them.",
-        "Git",
-        Some("secondary-shift-g"),
-        None,
-        cx,
-    )
-    .expect("default Git panel keybinding should be valid");
-
-    keybindings_service::register(
-        GitSync,
-        "Sync with Git",
-        "Commit the collections' changes, then pull and push, in every repository.",
-        "Git",
-        None,
-        Some("Workspace"),
-        cx,
-    )
-    .expect("Git sync action should register");
-
-    keybindings_service::register(
-        GitCommit,
-        "Commit changes",
-        "Open the Git panel to commit the collections' changes.",
-        "Git",
-        None,
-        Some("Workspace"),
-        cx,
-    )
-    .expect("Git commit action should register");
-
-    keybindings_service::register(
-        GitPull,
-        "Pull changes",
-        "Take the remote's new commits in every repository that holds collections.",
-        "Git",
-        None,
-        Some("Workspace"),
-        cx,
-    )
-    .expect("Git pull action should register");
-
-    keybindings_service::register(
-        GitPush,
-        "Push commits",
-        "Push the commits not pushed yet in every repository that holds collections.",
-        "Git",
-        None,
-        Some("Workspace"),
-        cx,
-    )
-    .expect("Git push action should register");
-}
-
-/// Flow canvas shortcuts apply while the canvas has focus, not while typing
-/// in a block's settings.
-fn register_flow_action<A: Action>(
-    action: A,
-    label: &'static str,
-    description: &'static str,
-    shortcut: &str,
-    cx: &mut App,
-) {
-    keybindings_service::register(
-        action,
-        label,
-        description,
-        "Flows",
-        Some(shortcut),
-        Some("FlowCanvas && !Input"),
-        cx,
-    )
-    .expect("default flow keybinding should be valid");
-}
-
-fn register_flow_actions(cx: &mut App) {
-    register_flow_action(
-        tab_ui::DeleteSelection,
-        "Delete flow selection",
-        "Delete the selected blocks or connection.",
-        "backspace",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::SelectAllBlocks,
-        "Select all blocks",
-        "Select every block of the flow.",
-        "secondary-a",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::CopyBlocks,
-        "Copy blocks",
-        "Copy the selected blocks and the connections between them.",
-        "secondary-c",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::PasteBlocks,
-        "Paste blocks",
-        "Paste copied blocks into the flow.",
-        "secondary-v",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::DuplicateBlocks,
-        "Duplicate blocks",
-        "Copy the selected blocks next to themselves.",
-        "secondary-d",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::UndoFlowEdit,
-        "Undo flow edit",
-        "Undo the last change to the flow.",
-        "secondary-z",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::RedoFlowEdit,
-        "Redo flow edit",
-        "Redo the last undone change to the flow.",
-        "secondary-shift-z",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::AddBlock,
-        "Add block",
-        "Choose a block to add to the flow.",
-        "a",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::ZoomIn,
-        "Zoom in",
-        "Zoom the flow canvas in.",
-        "secondary-=",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::ZoomOut,
-        "Zoom out",
-        "Zoom the flow canvas out.",
-        "secondary--",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::ZoomToFit,
-        "Show the whole flow",
-        "Zoom the flow canvas to fit every block.",
-        "secondary-0",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::ArrangeBlocks,
-        "Arrange blocks",
-        "Place the flow's blocks in columns, left to right.",
-        "shift-a",
-        cx,
-    );
-    register_flow_action(
-        tab_ui::StopFlow,
-        "Stop flow",
-        "Stop the running flow.",
-        "secondary-.",
-        cx,
-    );
 }

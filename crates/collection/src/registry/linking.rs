@@ -7,10 +7,14 @@ use std::{
 use environment::Environment;
 
 use super::catalog::{ENVIRONMENT_FILE_NAME, is_hidden};
-use super::links;
 use super::mutations::request_changed;
-use crate::collection::{SETTINGS_FILE_NAME, load_file};
+use crate::collection::{SETTINGS_FILE_NAME, load_file, read_optional, replace_file_atomically};
 use crate::{Collection, CollectionEditError, CollectionRegistry, Entry, FileEntry, SkippedPath};
+
+/// Lists the folders linked as collections on this device. It belongs in
+/// the data directory rather than the collections directory, so that
+/// syncing the collections does not take this device's folders elsewhere.
+pub const LINKS_FILE_NAME: &str = "linked-collections.json";
 
 /// A folder outside the collections directory, read to be linked as a
 /// collection with [`CollectionRegistry::link`].
@@ -105,9 +109,9 @@ impl CollectionRegistry {
             .as_deref()
             .ok_or_else(|| io::Error::other("Linked collections are not available here."))?;
 
-        let mut linked = links::read(links_file)?;
+        let mut linked = read_links(links_file)?;
         change(&mut linked);
-        links::write(links_file, &linked)?;
+        write_links(links_file, &linked)?;
         self.linked = linked;
 
         Ok(())
@@ -171,6 +175,25 @@ impl LoadedFrom {
     }
 }
 
+/// The linked folders, in the order they were linked. A missing file lists
+/// none.
+pub(super) fn read_links(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let Some(bytes) = read_optional(path)? else {
+        return Ok(Vec::new());
+    };
+
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+fn write_links(path: &Path, folders: &[PathBuf]) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(folders).map_err(io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    replace_file_atomically(path, &bytes)
+}
+
 fn index_files<'a>(entries: &'a [Entry], files: &mut HashMap<&'a Path, &'a FileEntry>) {
     for entry in entries {
         match entry {
@@ -203,20 +226,18 @@ fn carry_outside_changes(entries: &mut [Entry], known: &HashMap<&Path, &FileEntr
 /// or the collection's variables, settings or order.
 fn is_collection(path: &Path) -> io::Result<bool> {
     let markers = [
-        path.join(ENVIRONMENT_FILE_NAME),
-        path.join(SETTINGS_FILE_NAME),
-        path.join(crate::order::FILE_NAME),
+        ENVIRONMENT_FILE_NAME,
+        SETTINGS_FILE_NAME,
+        crate::order::FILE_NAME,
     ];
-    if markers.iter().any(|marker| marker.exists()) {
+    if markers.iter().any(|marker| path.join(marker).exists()) {
         return Ok(true);
     }
 
     for entry in fs::read_dir(path)? {
         let path = entry?.path();
         if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension == "toml")
+            && path.extension().is_some_and(|ext| ext == "toml")
             && load_file(&path).is_ok()
         {
             return Ok(true);

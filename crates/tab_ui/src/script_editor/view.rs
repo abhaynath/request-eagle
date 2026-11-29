@@ -1,18 +1,20 @@
-use gpui_kit::base::{Tab, Tabs};
+use std::rc::Rc;
+
+use gpui_kit::base::Tabs;
 use gpui_kit::component::{
-    button::*,
-    input::{Editor, EditorState, Enter, Escape, InputEvent, MoveDown, MoveUp, Position},
-    menu::{DropdownMenu, PopupMenuItem},
+    input::{EditorState, Enter, Escape, InputEvent, MoveDown, MoveUp, Position},
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use request::{GrpcScripts, RequestScripts, ScriptPhase};
-use std::rc::Rc;
 
 use super::{
     completions::{ScriptCompletions, capture_completion_action},
     signature::ScriptSignature,
 };
+use crate::cite::{CiteSource, Quote, quote_editor};
+use crate::ui;
+use crate::vim::Vim;
 
 const PRE_SNIPPETS: &[(&str, &str)] = &[
     ("Set a variable", "pm.variables.set(\"name\", \"value\");"),
@@ -288,16 +290,20 @@ impl Scripts for GrpcScripts {
 /// The edited scripts, emitted after every change.
 pub(crate) struct ScriptsChanged<S = RequestScripts>(pub S);
 
+struct PhaseEditor {
+    editor: Entity<EditorState>,
+    vim: Entity<Vim>,
+    signature: Entity<ScriptSignature>,
+}
+
 /// An editor for each script phase with completion, signature help and Vim
 /// mode. Each phase's editor is created when it is first shown.
 pub(crate) struct ScriptEditor<S: Scripts = RequestScripts> {
     target: ScriptTarget,
     scripts: S,
     pub(crate) phase: ScriptPhase,
-    /// In the order of `S::PHASES`, like the other per-phase views.
-    pub(crate) editors: Vec<Option<Entity<EditorState>>>,
-    vim: Vec<Option<Entity<crate::vim::Vim>>>,
-    pub(super) signatures: Vec<Option<Entity<ScriptSignature>>>,
+    /// In the order of `S::PHASES`.
+    phases: Vec<Option<PhaseEditor>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -309,9 +315,7 @@ impl<S: Scripts> ScriptEditor<S> {
             target,
             scripts,
             phase: S::PHASES[0],
-            editors: vec![None; S::PHASES.len()],
-            vim: vec![None; S::PHASES.len()],
-            signatures: vec![None; S::PHASES.len()],
+            phases: (0..S::PHASES.len()).map(|_| None).collect(),
             _subscriptions: Vec::new(),
         }
     }
@@ -330,7 +334,7 @@ impl<S: Scripts> ScriptEditor<S> {
         cx: &mut Context<Self>,
     ) {
         self.phase = phase;
-        self.editor(window, cx);
+        self.phase_editor(window, cx);
         cx.notify();
     }
 
@@ -352,24 +356,17 @@ impl<S: Scripts> ScriptEditor<S> {
     }
 
     /// The selection in the script with focus, or the whole script.
-    pub(crate) fn quote(&self, window: &Window, cx: &App) -> Option<crate::cite::Quote> {
-        let editor = self
-            .editors
-            .iter()
-            .zip(&self.vim)
-            .find_map(|(editor, vim)| {
-                editor
-                    .as_ref()
-                    .filter(|editor| crate::cite::editor_focused(editor, vim.as_ref(), window, cx))
-            })?
-            .read(cx);
-
-        crate::cite::Quote::of(
-            crate::cite::CiteSource::Script,
-            &editor.value(),
-            editor.selected_range(),
-            Some("javascript"),
-        )
+    pub(crate) fn quote(&self, window: &Window, cx: &App) -> Option<Quote> {
+        self.phases.iter().flatten().find_map(|phase| {
+            quote_editor(
+                Some(&phase.editor),
+                Some(&phase.vim),
+                CiteSource::Script,
+                Some("javascript"),
+                window,
+                cx,
+            )
+        })
     }
 
     /// The selected phase's editor.
@@ -378,49 +375,64 @@ impl<S: Scripts> ScriptEditor<S> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
+        self.phase_editor(window, cx).editor.clone()
+    }
+
+    fn phase_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> &PhaseEditor {
         let phase = self.phase;
         let index = self.index();
 
-        if let Some(editor) = &self.editors[index] {
-            return editor.clone();
+        if self.phases[index].is_none() {
+            let value = self.scripts.script(phase);
+            let editor = cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("javascript")
+                    .line_number(true)
+                    .soft_wrap(true)
+                    .placeholder(self.target.placeholder(phase))
+                    .default_value(value.to_owned())
+            });
+            let completions = Rc::new(ScriptCompletions::new(phase, &editor));
+            editor.update(cx, |editor, _| {
+                editor.lsp_mut().completion_provider = Some(completions.clone());
+                editor.lsp_mut().hover_provider = Some(completions);
+                editor.lsp_mut().completion_menu.max_width = rems(40.).to_pixels(window.rem_size());
+            });
+            let signature = cx.new(|cx| ScriptSignature::new(editor.clone(), phase, window, cx));
+            let vim = cx.new(|cx| Vim::new(editor.clone(), cx));
+            self._subscriptions.push(cx.subscribe(
+                &editor,
+                move |this, editor, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        *this.scripts.script_mut(phase) = editor.read(cx).value().to_string();
+                        cx.emit(ScriptsChanged(this.scripts.clone()));
+                        cx.notify();
+                    }
+                },
+            ));
+            self.phases[index] = Some(PhaseEditor {
+                editor,
+                vim,
+                signature,
+            });
         }
 
-        let value = self.scripts.script(phase);
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("javascript")
-                .line_number(true)
-                .soft_wrap(true)
-                .placeholder(self.target.placeholder(phase))
-                .default_value(value.to_owned())
-        });
-        let completions = Rc::new(ScriptCompletions::new(phase, &editor));
-        editor.update(cx, |editor, _| {
-            editor.lsp_mut().completion_provider = Some(completions.clone());
-            editor.lsp_mut().hover_provider = Some(completions);
-            editor.lsp_mut().completion_menu.max_width = rems(40.).to_pixels(window.rem_size());
-        });
-        self.signatures[index] =
-            Some(cx.new(|cx| ScriptSignature::new(editor.clone(), phase, window, cx)));
-        self._subscriptions.push(cx.subscribe(
-            &editor,
-            move |this, editor, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    *this.scripts.script_mut(phase) = editor.read(cx).value().to_string();
-                    cx.emit(ScriptsChanged(this.scripts.clone()));
-                    cx.notify();
-                }
-            },
-        ));
-        self.vim[index] = Some(cx.new(|cx| crate::vim::Vim::new(editor.clone(), cx)));
-        self.editors[index] = Some(editor.clone());
-        editor
+        self.phases[index]
+            .as_ref()
+            .expect("phase editor initialized")
     }
 }
 
 impl<S: Scripts> Render for ScriptEditor<S> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = self.editor(window, cx);
+        let (editor, vim, signature) = {
+            let current = self.phase_editor(window, cx);
+            (
+                current.editor.clone(),
+                current.vim.clone(),
+                current.signature.clone(),
+            )
+        };
         editor.update(cx, |editor, _| {
             // GPUI's completion popover uses a local cursor x-coordinate when
             // limiting its width. Account for the editor's window position.
@@ -438,9 +450,6 @@ impl<S: Scripts> Render for ScriptEditor<S> {
                 .min(available.max(px(120.)));
         });
         let phase = self.phase;
-        let index = self.index();
-        let signature = self.signatures[index].as_ref().unwrap().clone();
-        let mouse_vim = self.vim[index].as_ref().unwrap().clone();
         let escape_editor = editor.clone();
         let escape_signature = signature.clone();
         let snippets = snippets(phase);
@@ -468,19 +477,10 @@ impl<S: Scripts> Render for ScriptEditor<S> {
                     .border_color(cx.theme().border)
                     .children(S::PHASES.iter().copied().map(|option| {
                         let present = !self.scripts.script(option).is_empty();
-                        Tab::new(option.label())
+
+                        ui::section_tab(option.label(), phase == option, cx)
                             .debug_selector(move || format!("script-phase-{}", option.label()))
-                            .selected(phase == option)
-                            .accessibility_label(option.label())
-                            .h_8()
-                            .px_2()
                             .gap_2()
-                            .rounded(cx.theme().radius_tokens().md)
-                            .text_color(cx.theme().muted_foreground)
-                            .when(phase == option, |tab| {
-                                tab.bg(cx.theme().muted).text_color(cx.theme().foreground)
-                            })
-                            .child(option.label())
                             .when(present, |tab| tab.child(div().text_xs().child("•")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_phase(option, window, cx);
@@ -507,49 +507,32 @@ impl<S: Scripts> Render for ScriptEditor<S> {
                                     .min_w_0()
                                     .child(self.target.description(phase)),
                             )
-                            .children(self.vim[index].clone())
+                            .child(vim.clone())
                             .child("JavaScript"),
                     )
                     .child(
-                        div()
-                            .debug_selector(|| "script-editor".into())
-                            .capture_any_mouse_down(move |_, _, cx| {
-                                mouse_vim.update(cx, |vim, _| vim.mouse_down());
-                            })
-                            .relative()
-                            .capture_action(capture_completion_action::<Enter>(&editor))
-                            .capture_action(move |action: &Escape, window, cx| {
-                                let handled = escape_editor.update(cx, |editor, cx| {
-                                    editor.route_overlay_action(action.boxed_clone(), window, cx)
-                                });
-                                if handled
-                                    || escape_signature
-                                        .update(cx, |signature, cx| signature.dismiss(cx))
-                                {
-                                    cx.stop_propagation();
-                                }
-                            })
-                            .capture_action(capture_completion_action::<MoveUp>(&editor))
-                            .capture_action(capture_completion_action::<MoveDown>(&editor))
-                            .track_focus(&self.vim[index].as_ref().unwrap().focus_handle(cx))
-                            .flex_1()
-                            .min_h_0()
-                            .child(
-                                Editor::new(&editor)
-                                    .h_full()
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .bg(cx
-                                        .theme()
-                                        .highlight_theme
-                                        .style
-                                        .editor_background
-                                        .unwrap_or_else(|| cx.theme().input_background()))
-                                    .text_sm()
-                                    .aria_label(format!("{} script", phase.label())),
-                            )
-                            .child(crate::vim::cursor(self.vim[index].as_ref().unwrap()))
-                            .child(signature),
+                        ui::vim_editor(
+                            &vim,
+                            ui::code_editor(&editor, cx)
+                                .aria_label(format!("{} script", phase.label())),
+                            cx,
+                        )
+                        .debug_selector(|| "script-editor".into())
+                        .capture_action(capture_completion_action::<Enter>(&editor))
+                        .capture_action(move |action: &Escape, window, cx| {
+                            let handled = escape_editor.update(cx, |editor, cx| {
+                                editor.route_overlay_action(action.boxed_clone(), window, cx)
+                            });
+                            if handled
+                                || escape_signature
+                                    .update(cx, |signature, cx| signature.dismiss(cx))
+                            {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .capture_action(capture_completion_action::<MoveUp>(&editor))
+                        .capture_action(capture_completion_action::<MoveDown>(&editor))
+                        .child(signature),
                     )
                     .child(
                         h_flex()
@@ -564,40 +547,30 @@ impl<S: Scripts> Render for ScriptEditor<S> {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(self.target.hint(phase)),
                             )
-                            .child(
-                                Button::new("script-snippets")
-                                    .debug_selector(|| "script-snippets".into())
-                                    .ghost()
-                                    .small()
-                                    .label("Snippets")
-                                    .icon(IconName::ChevronDown)
-                                    .dropdown_menu(move |mut menu, _, _| {
-                                        for &(label, code) in snippets {
-                                            let view = view.clone();
-                                            menu = menu.item(PopupMenuItem::new(label).on_click(
-                                                move |_, window, cx| {
-                                                    let _ = view.update(cx, |view, cx| {
-                                                        let editor = view.editor(window, cx);
-                                                        editor.update(cx, |editor, cx| {
-                                                            let existing = editor.value();
-                                                            let text = if existing.is_empty() {
-                                                                code.to_owned()
-                                                            } else {
-                                                                format!("{existing}\n\n{code}")
-                                                            };
-                                                            editor.replace_all(text, window, cx);
-                                                            window.focus(
-                                                                &editor.focus_handle(cx),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    });
-                                                },
-                                            ));
-                                        }
-                                        menu
-                                    }),
-                            ),
+                            .child(ui::choice_menu(
+                                ui::dropdown_button("script-snippets", "Snippets")
+                                    .debug_selector(|| "script-snippets".into()),
+                                snippets
+                                    .iter()
+                                    .map(|&(label, code)| (code, SharedString::from(label)))
+                                    .collect(),
+                                None,
+                                move |code, window, cx| {
+                                    let _ = view.update(cx, |view, cx| {
+                                        let editor = view.editor(window, cx);
+                                        editor.update(cx, |editor, cx| {
+                                            let existing = editor.value();
+                                            let text = if existing.is_empty() {
+                                                code.to_owned()
+                                            } else {
+                                                format!("{existing}\n\n{code}")
+                                            };
+                                            editor.replace_all(text, window, cx);
+                                            window.focus(&editor.focus_handle(cx), cx);
+                                        });
+                                    });
+                                },
+                            )),
                     ),
             )
     }

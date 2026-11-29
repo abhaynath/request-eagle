@@ -2,83 +2,58 @@ use anyhow::{Context as _, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::StreamExt as _;
 use request::{
-    CookieJar, GrpcClient, GrpcDefinition, GrpcEvent, GrpcRequest, GrpcScripts, GrpcSettings,
-    HttpRequest, HttpSettings, Method, RawLanguage, RequestExecutor, RequestPreferences,
-    RequestScripts, RequestVariables, Response, ScriptPhase, ScriptReport,
+    CookieJar, GrpcClient, GrpcEvent, GrpcRequest, HttpRequest, Request, RequestExecutor,
+    RequestPreferences, RequestVariables, Response, ScriptReport,
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path};
-
-use crate::commands::{
-    Body, FormPart, GrpcProtocol, GrpcRequestInput, Language, Method as InputMethod, RequestInput,
-    TypedBody,
+use std::{
+    collections::HashMap,
+    path::Path,
+    time::{Duration, Instant},
 };
 
-/// `cookies` is the app's cookie jar file.
-#[allow(clippy::too_many_arguments)]
+use crate::Storage;
+
 pub async fn run(
-    root: &Path,
-    flows: &Path,
-    preferences: &preferences::PreferencesFile,
-    cookies: &Path,
+    storage: &Storage,
     path: &Path,
     trust_scripts: bool,
     variables: HashMap<String, String>,
     timeout_ms: Option<u64>,
 ) -> Result<Value> {
-    let registry = crate::collections::load(root, flows)?;
+    let registry = crate::collections::load(storage)?;
     let file = registry.file(path).context("Unknown saved request path")?;
     let collection = registry
         .collections()
         .iter()
         .find(|collection| path.starts_with(&collection.path))
         .context("Unknown collection")?;
-    let request = match file.request.clone() {
-        request::Request::Http(request) => request,
-        request::Request::Grpc(mut request) => {
-            if !request.scripts.is_empty() && !trust_scripts {
-                bail!(
-                    "Read the saved request's scripts, then set trust_scripts=true to approve this run"
-                );
-            }
 
-            let collection_values = collection.local_env().entries.clone();
-            let mut settings = preferences.request_preferences().await?;
-            if let Some(timeout) = timeout_ms {
-                settings.timeout_ms = timeout;
-                request.settings.timeout_ms = None;
-            }
-
-            let jar = cookie_jar(cookies, &settings)?;
-            let result = run_grpc(
-                path,
-                &collection.path,
-                request,
-                RequestVariables::with_environment_session(
-                    collection_values,
-                    variables,
-                    None,
-                    Default::default(),
-                )
-                .with_collection_auth(collection.auth().clone()),
-                &settings,
-                jar.as_ref(),
-            )
-            .await;
-            save(jar.as_ref())?;
-
-            return result;
+    match &file.request {
+        Request::Http(request)
+            if (!request.scripts.is_empty() || !collection.scripts().is_empty())
+                && !trust_scripts =>
+        {
+            bail!(
+                "Read the saved request and collection scripts, then set trust_scripts=true to approve this run"
+            );
         }
-        request::Request::WebSocket(_) => {
+        Request::Grpc(request) if !request.scripts.is_empty() && !trust_scripts => {
+            bail!(
+                "Read the saved request's scripts, then set trust_scripts=true to approve this run"
+            );
+        }
+        Request::WebSocket(_) => {
             bail!(
                 "requests.run sends HTTP and gRPC requests. Open WebSocket requests in the app to connect"
-            )
+            );
         }
-    };
-    if (!request.scripts.is_empty() || !collection.scripts().is_empty()) && !trust_scripts {
-        bail!(
-            "Read the saved request and collection scripts, then set trust_scripts=true to approve this run"
-        );
+        _ => {}
+    }
+
+    let mut settings = storage.preferences.request_preferences().await?;
+    if let Some(timeout) = timeout_ms {
+        settings.timeout_ms = timeout;
     }
 
     // Variables passed to the command override the collection's, like an
@@ -89,42 +64,39 @@ pub async fn run(
         None,
         Default::default(),
     )
-    .with_collection_scripts(Ok(collection.scripts().clone()))
     .with_collection_auth(collection.auth().clone());
-    let mut settings = preferences.request_preferences().await?;
-    let mut request = request;
-    request.body = request
-        .body
-        .map(|body| body.resolved_from(&collection.path));
-    if let Some(timeout) = timeout_ms {
-        settings.timeout_ms = timeout;
-        request.settings.timeout_ms = None;
-    }
+    let jar = cookie_jar(&storage.cookies, &settings)?;
 
-    let jar = cookie_jar(cookies, &settings)?;
-    let mut executor = RequestExecutor::new(&settings)?;
-    if let Some(jar) = &jar {
-        executor = executor.with_cookie_jar(jar.clone());
-    }
     // Keep the cookies that redirects set, also when the request then fails.
-    let execution = executor.execute(request, variables).await;
+    let result = match file.request.clone() {
+        Request::Http(mut request) => {
+            if timeout_ms.is_some() {
+                request.settings.timeout_ms = None;
+            }
+            request.body = request
+                .body
+                .map(|body| body.resolved_from(&collection.path));
+            let variables = variables.with_collection_scripts(Ok(collection.scripts().clone()));
+            run_http(path, request, variables, &settings, jar.as_ref()).await
+        }
+        Request::Grpc(mut request) => {
+            if timeout_ms.is_some() {
+                request.settings.timeout_ms = None;
+            }
+            run_grpc(
+                path,
+                &collection.path,
+                request,
+                variables,
+                &settings,
+                jar.as_ref(),
+            )
+            .await
+        }
+        Request::WebSocket(_) => unreachable!(),
+    };
     save(jar.as_ref())?;
-    let execution = execution?;
-    let Response::Http(response) = execution.response;
-    let headers = response.headers.iter().map(|(name, value)| json!({
-        "name": name.as_str(), "value": value.to_str().ok(), "value_base64": STANDARD.encode(value.as_bytes()),
-    })).collect::<Vec<_>>();
-    let scripts = execution
-        .scripts
-        .iter()
-        .map(script_json)
-        .collect::<Vec<_>>();
-
-    Ok(json!({
-        "path": path, "status": response.status.as_u16(), "http_version": format!("{:?}", response.version),
-        "headers": headers, "body_base64": STANDARD.encode(&response.body), "body_bytes": response.body.len(),
-        "elapsed_ms": execution.elapsed.as_secs_f64() * 1000., "scripts": scripts,
-    }))
+    result
 }
 
 /// The app's cookie jar, unless the settings turn it off.
@@ -135,12 +107,58 @@ pub(crate) fn cookie_jar(path: &Path, settings: &RequestPreferences) -> Result<O
         .transpose()
 }
 
+pub(crate) fn executor_with_cookies(
+    settings: &RequestPreferences,
+    jar: Option<&CookieJar>,
+) -> Result<RequestExecutor> {
+    let mut executor = RequestExecutor::new(settings)?;
+    if let Some(jar) = jar {
+        executor = executor.with_cookie_jar(jar.clone());
+    }
+    Ok(executor)
+}
+
 pub(crate) fn save(jar: Option<&CookieJar>) -> Result<()> {
     if let Some(jar) = jar {
         jar.save().context("Could not save cookies")?;
     }
 
     Ok(())
+}
+
+async fn run_http(
+    path: &Path,
+    request: HttpRequest,
+    variables: RequestVariables,
+    settings: &RequestPreferences,
+    jar: Option<&CookieJar>,
+) -> Result<Value> {
+    let executor = executor_with_cookies(settings, jar)?;
+    let execution = executor.execute(request, variables).await?;
+    let Response::Http(response) = execution.response;
+    let headers: Vec<_> = response
+        .headers
+        .iter()
+        .map(|(name, value)| {
+            json!({
+                "name": name.as_str(),
+                "value": value.to_str().ok(),
+                "value_base64": STANDARD.encode(value.as_bytes()),
+            })
+        })
+        .collect();
+    let scripts: Vec<_> = execution.scripts.iter().map(script_json).collect();
+
+    Ok(json!({
+        "path": path,
+        "status": response.status.as_u16(),
+        "http_version": format!("{:?}", response.version),
+        "headers": headers,
+        "body_base64": STANDARD.encode(&response.body),
+        "body_bytes": response.body.len(),
+        "elapsed_ms": execution.elapsed.as_secs_f64() * 1000.,
+        "scripts": scripts,
+    }))
 }
 
 /// Invoke a saved gRPC method, sending its message once, and collect the
@@ -173,13 +191,10 @@ async fn run_grpc(
     let mut metadata = Vec::new();
     let mut scripts = Vec::new();
     // Streams have no deadline in the app; here the command must return.
-    let deadline = std::time::Duration::from_millis(
-        match request.settings.timeout_ms.unwrap_or(settings.timeout_ms) {
-            0 => 60_000,
-            timeout => timeout,
-        },
-    );
-    let ends_at = std::time::Instant::now() + deadline;
+    let deadline = settings
+        .effective_timeout(request.settings.timeout_ms)
+        .unwrap_or(Duration::from_secs(60));
+    let ends_at = Instant::now() + deadline;
 
     while let Some(event) = smol::future::or(events.next(), async {
         smol::Timer::at(ends_at).await;
@@ -189,14 +204,29 @@ async fn run_grpc(
     {
         match event {
             GrpcEvent::Metadata(pairs) => metadata = pairs,
-            GrpcEvent::Sent(message) => messages.push(json!({"direction": "sent", "message": serde_json::from_str::<Value>(&message.json)?})),
-            GrpcEvent::Received(message) => messages.push(json!({"direction": "received", "message": serde_json::from_str::<Value>(&message.json)?})),
-            GrpcEvent::Finished { status, trailers, elapsed } => {
+            GrpcEvent::Sent(message) => messages.push(json!({
+                "direction": "sent",
+                "message": serde_json::from_str::<Value>(&message.json)?,
+            })),
+            GrpcEvent::Received(message) => messages.push(json!({
+                "direction": "received",
+                "message": serde_json::from_str::<Value>(&message.json)?,
+            })),
+            GrpcEvent::Finished {
+                status,
+                trailers,
+                elapsed,
+            } => {
                 return Ok(json!({
-                    "path": path, "protocol": "grpc", "method": request.method,
+                    "path": path,
+                    "protocol": "grpc",
+                    "method": request.method,
                     "status": {"code": status.code, "name": status.name(), "message": status.message},
-                    "metadata": metadata, "trailers": trailers, "messages": messages,
-                    "elapsed_ms": elapsed.as_secs_f64() * 1000., "scripts": scripts,
+                    "metadata": metadata,
+                    "trailers": trailers,
+                    "messages": messages,
+                    "elapsed_ms": elapsed.as_secs_f64() * 1000.,
+                    "scripts": scripts,
                 }));
             }
             GrpcEvent::Failed(error) => return Err(error.into()),
@@ -209,13 +239,7 @@ async fn run_grpc(
 
 fn script_json(report: &ScriptReport) -> Value {
     json!({
-        "phase": match report.phase {
-            ScriptPhase::PreRequest => "pre_request",
-            ScriptPhase::PostResponse => "post_response",
-            ScriptPhase::BeforeInvoke => "before_invoke",
-            ScriptPhase::OnMessage => "on_message",
-            ScriptPhase::AfterResponse => "after_response",
-        },
+        "phase": report.phase.as_str(),
         "collection": report.collection,
         "message": report.message,
         "error": report.error,
@@ -223,174 +247,4 @@ fn script_json(report: &ScriptReport) -> Value {
         "tests": report.tests.iter().map(|test| json!({"name": test.name, "passed": test.error.is_none(), "error": test.error})).collect::<Vec<_>>(),
         "logs": report.logs.iter().map(|log| json!({"level": log.level, "message": log.message})).collect::<Vec<_>>(),
     })
-}
-
-impl From<GrpcRequestInput> for GrpcRequest {
-    fn from(input: GrpcRequestInput) -> Self {
-        Self {
-            url: input.url,
-            tls: input.tls,
-            method: input.method,
-            message: input.message,
-            metadata: input.metadata,
-            auth: input.auth,
-            definition: match input.proto_file {
-                Some(path) => GrpcDefinition::ProtoFile {
-                    path,
-                    import_paths: input.import_paths,
-                },
-                None => GrpcDefinition::Reflection,
-            },
-            settings: GrpcSettings {
-                verify_certificates: input.verify_certificates,
-                server_name: input.server_name,
-                include_default_fields: input.include_default_fields.unwrap_or(true),
-                max_response_message_mb: input.max_response_message_mb,
-                timeout_ms: input.timeout_ms,
-            },
-            scripts: GrpcScripts {
-                before_invoke: input.before_invoke,
-                on_message: input.on_message,
-                after_response: input.after_response,
-            },
-        }
-    }
-}
-
-impl From<&GrpcRequest> for GrpcRequestInput {
-    fn from(request: &GrpcRequest) -> Self {
-        let (proto_file, import_paths) = match &request.definition {
-            GrpcDefinition::ProtoFile { path, import_paths } => {
-                (Some(path.clone()), import_paths.clone())
-            }
-            GrpcDefinition::Reflection => (None, Vec::new()),
-        };
-
-        Self {
-            protocol: GrpcProtocol::Grpc,
-            url: request.url.clone(),
-            tls: request.tls,
-            method: request.method.clone(),
-            message: request.message.clone(),
-            metadata: request.metadata.clone(),
-            auth: request.auth.clone(),
-            proto_file,
-            import_paths,
-            verify_certificates: request.settings.verify_certificates,
-            server_name: request.settings.server_name.clone(),
-            include_default_fields: (!request.settings.include_default_fields).then_some(false),
-            max_response_message_mb: request.settings.max_response_message_mb,
-            timeout_ms: request.settings.timeout_ms,
-            before_invoke: request.scripts.before_invoke.clone(),
-            on_message: request.scripts.on_message.clone(),
-            after_response: request.scripts.after_response.clone(),
-        }
-    }
-}
-
-impl From<RequestInput> for HttpRequest {
-    fn from(input: RequestInput) -> Self {
-        Self {
-            method: match input.method {
-                InputMethod::Get => Method::Get,
-                InputMethod::Post => Method::Post,
-                InputMethod::Put => Method::Put,
-                InputMethod::Patch => Method::Patch,
-                InputMethod::Head => Method::Head,
-                InputMethod::Options => Method::Options,
-                InputMethod::Delete => Method::Delete,
-            },
-            path: input.url,
-            headers: input.headers,
-            query: input.query,
-            path_variables: input.path_variables,
-            body: input.body.map(|body| match body {
-                Body::Text(text) => request::Body::json(text),
-                Body::Typed(TypedBody::Raw { language, text }) => request::Body::Raw {
-                    language: match language {
-                        Language::Json => RawLanguage::Json,
-                        Language::Xml => RawLanguage::Xml,
-                        Language::Text => RawLanguage::Text,
-                    },
-                    text,
-                },
-                Body::Typed(TypedBody::UrlEncoded { fields }) => {
-                    request::Body::UrlEncoded { fields }
-                }
-                Body::Typed(TypedBody::Multipart { parts }) => request::Body::Multipart {
-                    parts: parts
-                        .into_iter()
-                        .map(|part| request::FormPart {
-                            name: part.name,
-                            value: part.value,
-                            file: part.file,
-                        })
-                        .collect(),
-                },
-                Body::Typed(TypedBody::Binary { file }) => request::Body::Binary { file },
-            }),
-            auth: input.auth,
-            scripts: RequestScripts {
-                pre_request: input.pre_request,
-                post_response: input.post_response,
-            },
-            settings: HttpSettings {
-                timeout_ms: input.timeout_ms,
-                follow_redirects: input.follow_redirects,
-                verify_certificates: input.verify_certificates,
-                send_cookies: input.send_cookies,
-            },
-        }
-    }
-}
-
-impl From<&HttpRequest> for RequestInput {
-    fn from(request: &HttpRequest) -> Self {
-        Self {
-            method: match request.method {
-                Method::Get => InputMethod::Get,
-                Method::Post => InputMethod::Post,
-                Method::Put => InputMethod::Put,
-                Method::Patch => InputMethod::Patch,
-                Method::Head => InputMethod::Head,
-                Method::Options => InputMethod::Options,
-                Method::Delete => InputMethod::Delete,
-            },
-            url: request.path.clone(),
-            headers: request.headers.clone(),
-            query: request.query.clone(),
-            path_variables: request.path_variables.clone(),
-            body: request.body.clone().map(|body| {
-                Body::Typed(match body {
-                    request::Body::Raw { language, text } => TypedBody::Raw {
-                        language: match language {
-                            RawLanguage::Json => Language::Json,
-                            RawLanguage::Xml => Language::Xml,
-                            RawLanguage::Text => Language::Text,
-                        },
-                        text,
-                    },
-                    request::Body::UrlEncoded { fields } => TypedBody::UrlEncoded { fields },
-                    request::Body::Multipart { parts } => TypedBody::Multipart {
-                        parts: parts
-                            .into_iter()
-                            .map(|part| FormPart {
-                                name: part.name,
-                                value: part.value,
-                                file: part.file,
-                            })
-                            .collect(),
-                    },
-                    request::Body::Binary { file } => TypedBody::Binary { file },
-                })
-            }),
-            auth: request.auth.clone(),
-            pre_request: request.scripts.pre_request.clone(),
-            post_response: request.scripts.post_response.clone(),
-            timeout_ms: request.settings.timeout_ms,
-            follow_redirects: request.settings.follow_redirects,
-            verify_certificates: request.settings.verify_certificates,
-            send_cookies: request.settings.send_cookies,
-        }
-    }
 }

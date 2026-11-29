@@ -102,6 +102,16 @@ pub enum ScriptPhase {
 }
 
 impl ScriptPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreRequest => "pre_request",
+            Self::PostResponse => "post_response",
+            Self::BeforeInvoke => "before_invoke",
+            Self::OnMessage => "on_message",
+            Self::AfterResponse => "after_response",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::PreRequest => "Pre-request",
@@ -148,6 +158,19 @@ pub enum NextRequest {
 }
 
 impl ScriptReport {
+    pub(super) fn new(phase: ScriptPhase) -> Self {
+        Self {
+            phase,
+            collection: false,
+            message: None,
+            tests: Vec::new(),
+            logs: Vec::new(),
+            error: None,
+            error_line: None,
+            next_request: None,
+        }
+    }
+
     pub fn label(&self) -> String {
         if self.collection {
             format!("Collection {}", self.phase.label().to_lowercase())

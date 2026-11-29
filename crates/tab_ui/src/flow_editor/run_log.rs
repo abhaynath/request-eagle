@@ -139,14 +139,10 @@ impl FlowEditor {
             .flow
             .block(&entry.block)
             .map(|block| self.block_title(block, cx));
+        let status = self.run.blocks.get(&entry.block);
         // A block that ran more than once, such as in a loop, numbers its runs.
-        let number = (entry.index > 0
-            && self
-                .run
-                .blocks
-                .get(&entry.block)
-                .is_some_and(|status| status.runs > 1))
-        .then(|| format!("#{}", entry.index));
+        let number = (entry.index > 0 && status.is_some_and(|status| status.runs > 1))
+            .then(|| format!("#{}", entry.index));
         let color = match entry.kind {
             LogKind::Ran => theme.foreground,
             LogKind::Logged => theme.info,
@@ -154,22 +150,19 @@ impl FlowEditor {
             LogKind::Failed => theme.danger,
         };
         let block = entry.block.clone();
-        let (run, released) = match &entry.run {
-            RunData::Kept(run, _) => (Some(run.clone()), false),
+        let run = match &entry.run {
+            RunData::Kept(run, _) => Some(Ok(run.clone())),
             // A block's last run stays with its status after its entry lets
             // go of it.
-            RunData::Released(finished) => match self
-                .run
-                .blocks
-                .get(&entry.block)
-                .filter(|status| status.runs == entry.index)
-                .and_then(|status| status.last.clone())
-                .filter(|last| last.at == *finished)
-            {
-                Some(last) => (Some(last), false),
-                None => (None, true),
-            },
-            RunData::None => (None, false),
+            RunData::Released(finished) => Some(
+                status
+                    .filter(|status| status.runs == entry.index)
+                    .and_then(|status| status.last.as_ref())
+                    .filter(|last| last.at == *finished)
+                    .cloned()
+                    .ok_or(()),
+            ),
+            RunData::None => None,
         };
         let at = entry.at;
 
@@ -225,8 +218,8 @@ impl FlowEditor {
                             this.set_selection(vec![block.clone()], window, cx);
                             this.reveal(&block, cx);
                             match &run {
-                                Some(run) => this.show_run(&block, run.clone(), at, window, cx),
-                                None if released => this.show_released(&block, at, cx),
+                                Some(Ok(run)) => this.show_run(&block, run.clone(), at, window, cx),
+                                Some(Err(())) => this.show_released(&block, at, cx),
                                 None => {}
                             }
                         }

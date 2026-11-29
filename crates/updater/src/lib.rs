@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 mod install;
+#[cfg(all(test, target_os = "macos"))]
+mod install_tests;
 mod package;
 mod release_notes;
 mod service;

@@ -5,13 +5,12 @@ use std::collections::HashMap;
 
 use collection::{ImportedCollection, ImportedItem};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use request::{Body, Field, FormPart, HttpRequest, Method, RawLanguage, Request, RequestScripts};
+use request::{Body, Field, FormPart, HttpRequest, Method, RawLanguage, Request};
 use serde_json::{Map, Value};
 
 use crate::{
     CollectionImport, ImportError,
-    body::set_content_type,
-    document::{clean_name, text},
+    document::{clean_name, set_content_type, text},
 };
 
 /// The collection variable that holds the server URL.
@@ -39,16 +38,15 @@ static NULL: Value = Value::Null;
 
 pub(crate) fn convert(document: &Value) -> Result<CollectionImport, ImportError> {
     // Unquoted YAML versions are numbers.
-    let openapi = text(document.get("openapi"));
-    let swagger = text(document.get("swagger"));
-    let swagger = if openapi.starts_with("3.") {
-        false
-    } else if openapi.is_empty() && swagger == "2.0" {
-        true
-    } else if openapi.is_empty() {
-        return Err(ImportError::UnsupportedOpenApi(swagger));
-    } else {
-        return Err(ImportError::UnsupportedOpenApi(openapi));
+    let swagger = match (
+        text(document.get("openapi")).as_str(),
+        text(document.get("swagger")).as_str(),
+    ) {
+        (version, _) if version.starts_with("3.") => false,
+        ("", "2.0") => true,
+        ("", version) | (version, _) => {
+            return Err(ImportError::UnsupportedOpenApi(version.to_owned()));
+        }
     };
     let spec = Spec { document, swagger };
 
@@ -61,16 +59,14 @@ pub(crate) fn convert(document: &Value) -> Result<CollectionImport, ImportError>
         let path_item = spec.resolve(path_item);
 
         for (key, operation) in path_item.as_object().into_iter().flatten() {
-            let method = match key.as_str() {
-                "get" => Some(Method::Get),
-                "put" => Some(Method::Put),
-                "post" => Some(Method::Post),
-                "delete" => Some(Method::Delete),
-                "options" => Some(Method::Options),
-                "head" => Some(Method::Head),
-                "patch" => Some(Method::Patch),
-                "trace" => None,
-                _ => continue,
+            let method = if key == "trace" {
+                None
+            } else if let Ok(method) = key.parse::<Method>()
+                && key.bytes().all(|byte| byte.is_ascii_lowercase())
+            {
+                Some(method)
+            } else {
+                continue;
             };
             let name = clean_name(
                 operation["summary"]
@@ -112,7 +108,7 @@ pub(crate) fn convert(document: &Value) -> Result<CollectionImport, ImportError>
         collection: ImportedCollection {
             name: clean_name(document["info"]["title"].as_str(), "OpenAPI"),
             variables,
-            scripts: RequestScripts::default(),
+            scripts: Default::default(),
             auth: Default::default(),
             items,
         },
@@ -132,11 +128,9 @@ impl<'a> Spec<'a> {
     fn base_url(&self) -> String {
         let document = self.document;
         let url = if self.swagger {
-            let scheme = match document["schemes"].as_array() {
-                Some(schemes)
-                    if !schemes.is_empty() && !schemes.iter().any(|scheme| scheme == "https") =>
-                {
-                    text(schemes.first())
+            let scheme = match document["schemes"].as_array().map(Vec::as_slice) {
+                Some(schemes @ [first, ..]) if !schemes.iter().any(|scheme| scheme == "https") => {
+                    text(Some(first))
                 }
                 _ => "https".to_owned(),
             };
@@ -232,15 +226,12 @@ impl<'a> Spec<'a> {
 
         HttpRequest {
             method,
-            path: format!("{{{{{BASE_URL}}}}}{}", fill_path(path, &path_values)),
+            path: format!("{}{}", variable(BASE_URL), fill_path(path, &path_values)),
             headers,
             body,
             query,
-            path_variables: Vec::new(),
             // Each operation's credentials are in its headers or query.
-            auth: Default::default(),
-            scripts: RequestScripts::default(),
-            settings: Default::default(),
+            ..HttpRequest::default()
         }
     }
 
@@ -282,16 +273,10 @@ impl<'a> Spec<'a> {
     /// OpenAPI uses for headers and paths, or in Swagger's `collectionFormat`.
     fn simple_value(&self, parameter: &'a Value) -> Option<String> {
         let value = self.parameter_example(parameter)?;
-        let separator = match parameter["collectionFormat"].as_str() {
-            Some("ssv") => " ",
-            Some("tsv") => "\t",
-            Some("pipes") => "|",
-            _ => ",",
-        };
 
         Some(join_value(
             value,
-            separator,
+            collection_separator(parameter),
             parameter["explode"].as_bool() == Some(true),
         ))
     }
@@ -305,22 +290,18 @@ impl<'a> Spec<'a> {
         };
         let style = parameter["style"].as_str().unwrap_or("form");
         let (explode, separator) = if self.swagger {
-            match parameter["collectionFormat"].as_str() {
-                Some("multi") => (true, ","),
-                Some("ssv") => (false, " "),
-                Some("tsv") => (false, "\t"),
-                Some("pipes") => (false, "|"),
-                _ => (false, ","),
-            }
+            (
+                parameter["collectionFormat"] == "multi",
+                collection_separator(parameter),
+            )
         } else {
-            let separator = match style {
-                "spaceDelimited" => " ",
-                "pipeDelimited" => "|",
-                _ => ",",
-            };
             (
                 parameter["explode"].as_bool().unwrap_or(style == "form"),
-                separator,
+                match style {
+                    "spaceDelimited" => " ",
+                    "pipeDelimited" => "|",
+                    _ => ",",
+                },
             )
         };
 
@@ -344,20 +325,17 @@ impl<'a> Spec<'a> {
     /// An OpenAPI 3 request body, preferring JSON.
     fn request_body(&self, operation: &'a Value, headers: &mut Vec<Field>) -> Option<Body> {
         let content = self.resolve(&operation["requestBody"])["content"].as_object()?;
-        let (media_type, media) = content
-            .iter()
-            .find(|(media_type, _)| media_type.contains("json"))
-            .or_else(|| {
-                content.iter().find(|(media_type, _)| {
-                    media_type.as_str() == "application/x-www-form-urlencoded"
-                })
-            })
-            .or_else(|| {
-                content
-                    .iter()
-                    .find(|(media_type, _)| media_type.starts_with("multipart/form-data"))
-            })
-            .or_else(|| content.iter().next())?;
+        let (media_type, media) = content.iter().min_by_key(|(media_type, _)| {
+            if media_type.contains("json") {
+                0
+            } else if media_type.as_str() == "application/x-www-form-urlencoded" {
+                1
+            } else if media_type.starts_with("multipart/form-data") {
+                2
+            } else {
+                3
+            }
+        })?;
 
         let example = media["examples"]
             .as_object()
@@ -393,7 +371,7 @@ impl<'a> Spec<'a> {
             } else {
                 self.resolve(&self.document["components"]["securitySchemes"][scheme_name])
             };
-            let credential = format!("{{{{{scheme_name}}}}}");
+            let credential = variable(scheme_name);
             let bearer = match scheme["type"].as_str() {
                 Some("http") => scheme["scheme"]
                     .as_str()
@@ -514,6 +492,16 @@ impl<'a> Spec<'a> {
     }
 }
 
+/// Swagger 2.0's `collectionFormat` item separator.
+fn collection_separator(parameter: &Value) -> &'static str {
+    match parameter["collectionFormat"].as_str() {
+        Some("ssv") => " ",
+        Some("tsv") => "\t",
+        Some("pipes") => "|",
+        _ => ",",
+    }
+}
+
 /// A variable named after a parameter, for the user to fill in.
 fn variable(name: &str) -> String {
     format!("{{{{{name}}}}}")
@@ -577,28 +565,29 @@ fn encode(media_type: &str, value: &Value, headers: &mut Vec<Field>) -> Option<B
     };
 
     if media_type == "application/x-www-form-urlencoded" {
-        Some(Body::UrlEncoded { fields: fields() })
-    } else if media_type.starts_with("multipart/form-data") {
-        Some(multipart(fields()))
-    } else {
-        let (language, text) = if media_type.contains("json") {
-            (RawLanguage::Json, serde_json::to_string_pretty(value).ok()?)
-        } else if let Value::String(text) = value {
-            let language = if media_type.contains("xml") {
-                RawLanguage::Xml
-            } else {
-                RawLanguage::Text
-            };
-            (language, text.clone())
-        } else {
-            return None;
-        };
-
-        if media_type != language.content_type() {
-            set_content_type(headers, media_type);
-        }
-        Some(Body::Raw { language, text })
+        return Some(Body::UrlEncoded { fields: fields() });
     }
+    if media_type.starts_with("multipart/form-data") {
+        return Some(multipart(fields()));
+    }
+
+    let (language, text) = if media_type.contains("json") {
+        (RawLanguage::Json, serde_json::to_string_pretty(value).ok()?)
+    } else if let Value::String(text) = value {
+        let language = if media_type.contains("xml") {
+            RawLanguage::Xml
+        } else {
+            RawLanguage::Text
+        };
+        (language, text.clone())
+    } else {
+        return None;
+    };
+
+    if media_type != language.content_type() {
+        set_content_type(headers, media_type);
+    }
+    Some(Body::Raw { language, text })
 }
 
 /// A multipart form of text fields.

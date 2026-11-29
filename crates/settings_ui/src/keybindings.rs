@@ -1,4 +1,3 @@
-mod keycaps;
 mod page;
 mod recorder;
 mod row;

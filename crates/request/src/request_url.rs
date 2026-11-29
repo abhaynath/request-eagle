@@ -317,27 +317,53 @@ fn decode(text: &str) -> String {
     })
 }
 
+/// Drop any fragment and append `pairs` to `url`'s query.
+pub(crate) fn append_query<K: AsRef<str>, V: AsRef<str>>(
+    url: &mut url::Url,
+    pairs: impl IntoIterator<Item = (K, V)>,
+) {
+    url.set_fragment(None);
+    let mut pairs = pairs.into_iter().peekable();
+    if pairs.peek().is_some() {
+        url.query_pairs_mut().extend_pairs(pairs);
+    }
+}
+
 /// Form-encode the text around `{{variables}}`.
-fn form_encode(text: &str) -> String {
+pub(crate) fn form_encode(text: &str) -> String {
     around_variables(text, |part| {
         form_urlencoded::byte_serialize(part.as_bytes()).collect()
     })
 }
 
+pub(crate) enum TemplatePart<'a> {
+    Literal(&'a str),
+    Reference { raw: &'a str, inner: &'a str },
+}
+
+/// Split `text` into surrounding literals and closed `{{reference}}` segments.
+pub(crate) fn for_each_template_part(mut text: &str, mut on_part: impl FnMut(TemplatePart<'_>)) {
+    while let Some(start) = text.find("{{")
+        && let Some(length) = text[start + 2..].find("}}")
+    {
+        let end = start + 2 + length + 2;
+        on_part(TemplatePart::Literal(&text[..start]));
+        on_part(TemplatePart::Reference {
+            raw: &text[start..end],
+            inner: &text[start + 2..start + 2 + length],
+        });
+        text = &text[end..];
+    }
+
+    on_part(TemplatePart::Literal(text));
+}
+
 /// Apply `map` to the text around `{{variables}}`, which stay as written.
 fn around_variables(text: &str, mut map: impl FnMut(&str) -> String) -> String {
     let mut mapped = String::new();
-    let mut remaining = text;
-
-    while let Some(start) = remaining.find("{{")
-        && let Some(end) = remaining[start..].find("}}")
-    {
-        let end = start + end + 2;
-        mapped.push_str(&map(&remaining[..start]));
-        mapped.push_str(&remaining[start..end]);
-        remaining = &remaining[end..];
-    }
-
-    mapped.push_str(&map(remaining));
+    for_each_template_part(text, |part| match part {
+        TemplatePart::Literal(literal) => mapped.push_str(&map(literal)),
+        TemplatePart::Reference { raw, .. } => mapped.push_str(raw),
+    });
     mapped
 }

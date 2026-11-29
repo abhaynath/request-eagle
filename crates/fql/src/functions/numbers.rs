@@ -1,159 +1,45 @@
 use super::formatting;
-use super::registry::{Args, Builtin};
-use super::strings::builtin;
+use super::registry::{Args, builtins};
 use crate::error::Result;
 use crate::value::{Value, format_number};
 
-pub(super) static FUNCTIONS: &[Builtin] = &[
-    builtin(
-        "number",
-        "$number(arg)",
-        "Casts a string or boolean to a number; strings may be 0x hex, 0o octal or 0b binary",
-        1,
-        1,
-        true,
-        number,
-    ),
-    builtin("abs", "$abs(number)", "The absolute value", 1, 1, true, abs),
-    builtin("floor", "$floor(number)", "Rounds down", 1, 1, true, floor),
-    builtin("ceil", "$ceil(number)", "Rounds up", 1, 1, true, ceil),
-    builtin(
-        "round",
-        "$round(number[, precision])",
-        "Rounds half to even, to precision decimal places",
-        1,
-        2,
-        true,
-        round,
-    ),
-    builtin(
-        "power",
-        "$power(base, exponent)",
-        "base raised to exponent",
-        2,
-        2,
-        true,
-        power,
-    ),
-    builtin("sqrt", "$sqrt(number)", "The square root", 1, 1, true, sqrt),
-    builtin(
-        "random",
-        "$random()",
-        "A random number from 0 up to 1",
-        0,
-        0,
-        false,
-        random,
-    ),
-    builtin(
-        "formatNumber",
-        "$formatNumber(number, picture[, options])",
-        "Formats a number with an XPath picture such as \"#,##0.00\"",
-        2,
-        3,
-        true,
-        format_number_,
-    ),
-    builtin(
-        "formatBase",
-        "$formatBase(number[, radix])",
-        "The number in base radix, from 2 to 36",
-        1,
-        2,
-        true,
-        format_base,
-    ),
-    builtin(
-        "formatInteger",
-        "$formatInteger(number, picture)",
-        "Formats an integer as digits, words (\"w\") or roman numerals (\"I\")",
-        2,
-        2,
-        true,
-        format_integer,
-    ),
-    builtin(
-        "parseInteger",
-        "$parseInteger(string, picture)",
-        "Reads an integer written as $formatInteger writes it",
-        2,
-        2,
-        true,
-        parse_integer,
-    ),
-    builtin(
-        "sum",
-        "$sum(array)",
-        "The sum of an array of numbers",
-        1,
-        1,
-        false,
-        sum,
-    ),
-    builtin(
-        "max",
-        "$max(array)",
-        "The largest number of an array",
-        1,
-        1,
-        false,
-        max,
-    ),
-    builtin(
-        "min",
-        "$min(array)",
-        "The smallest number of an array",
-        1,
-        1,
-        false,
-        min,
-    ),
-    builtin(
-        "average",
-        "$average(array)",
-        "The mean of an array of numbers",
-        1,
-        1,
-        false,
-        average,
-    ),
-    builtin(
-        "count",
-        "$count(array)",
-        "The number of items",
-        1,
-        1,
-        false,
-        count,
-    ),
-    builtin(
-        "boolean",
-        "$boolean(arg)",
-        "Casts a value to a boolean",
-        1,
-        1,
-        true,
-        boolean,
-    ),
-    builtin(
-        "not",
-        "$not(arg)",
-        "The boolean opposite of a value",
-        1,
-        1,
-        true,
-        not,
-    ),
-    builtin(
-        "exists",
-        "$exists(arg)",
-        "Whether a value is defined",
-        1,
-        1,
-        false,
-        exists,
-    ),
-];
+builtins! {
+    "number" "(arg)" [ctx] => number,
+        "Casts a string or boolean to a number; strings may be 0x hex, 0o octal or 0b binary";
+    "abs" "(number)" [ctx] => |a| unary(a, f64::abs), "The absolute value";
+    "floor" "(number)" [ctx] => |a| unary(a, f64::floor), "Rounds down";
+    "ceil" "(number)" [ctx] => |a| unary(a, f64::ceil), "Rounds up";
+    "round" "(number[, precision])" [ctx "n", "n?"] => round,
+        "Rounds half to even, to precision decimal places";
+    "power" "(base, exponent)" [ctx "n", "n"] => power, "base raised to exponent";
+    "sqrt" "(number)" [ctx] => sqrt, "The square root";
+    "random" "()" [0] => |a| Ok(Value::Number(a.evaluation.random())),
+        "A random number from 0 up to 1";
+    "formatNumber" "(number, picture[, options])" [ctx "n", "s", "o?"] => format_number_,
+        "Formats a number with an XPath picture such as \"#,##0.00\"";
+    "formatBase" "(number[, radix])" [ctx "n", "n?"] => format_base,
+        "The number in base radix, from 2 to 36";
+    "formatInteger" "(number, picture)" [ctx "n", "s"] => format_integer,
+        "Formats an integer as digits, words (\"w\") or roman numerals (\"I\")";
+    "parseInteger" "(string, picture)" [ctx "s", "s"] => parse_integer,
+        "Reads an integer written as $formatInteger writes it";
+    "sum" "(array)" [1] => |a| Ok(a.numbers(0)?.map_or(Value::Undefined, |n| Value::Number(n.iter().sum()))),
+        "The sum of an array of numbers";
+    "max" "(array)" [1] => |a| aggregate(a, |n| n.iter().copied().reduce(f64::max)),
+        "The largest number of an array";
+    "min" "(array)" [1] => |a| aggregate(a, |n| n.iter().copied().reduce(f64::min)),
+        "The smallest number of an array";
+    "average" "(array)" [1] => |a| aggregate(a, |n| (!n.is_empty()).then(|| n.iter().sum::<f64>() / n.len() as f64)),
+        "The mean of an array of numbers";
+    "count" "(array)" [1] => |a| Ok(Value::Number(a.array(0).map_or(0, |v| v.len()) as f64)),
+        "The number of items";
+    "boolean" "(arg)" [ctx] => |a| Ok(a.get(0).truthy().map_or(Value::Undefined, Value::Bool)),
+        "Casts a value to a boolean";
+    "not" "(arg)" [ctx] => |a| Ok(a.get(0).truthy().map_or(Value::Undefined, |v| Value::Bool(!v))),
+        "The boolean opposite of a value";
+    "exists" "(arg)" [1] => |a| Ok(Value::Bool(!a.get(0).is_undefined())),
+        "Whether a value is defined";
+}
 
 pub(super) fn checked<'a>(
     args: &Args<'a, '_>,
@@ -167,11 +53,21 @@ pub(super) fn checked<'a>(
     }
 }
 
-fn unary<'a>(args: &Args<'a, '_>, operation: impl Fn(f64) -> f64) -> Result<Value<'a>> {
+fn unary<'a>(args: &Args<'a, '_>, operation: fn(f64) -> f64) -> Result<Value<'a>> {
     match args.number(0)? {
         Some(number) => checked(args, operation(number), "D1001"),
         None => Ok(Value::Undefined),
     }
+}
+
+fn aggregate<'a>(
+    args: &Args<'a, '_>,
+    reduce: impl FnOnce(&[f64]) -> Option<f64>,
+) -> Result<Value<'a>> {
+    Ok(args
+        .numbers(0)?
+        .and_then(|numbers| reduce(&numbers))
+        .map_or(Value::Undefined, Value::Number))
 }
 
 fn number<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -192,79 +88,30 @@ fn number<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
 }
 
 /// A number written as JSON, or as 0x hex, 0o octal or 0b binary.
-pub(super) fn parse_number(text: &str) -> Option<f64> {
+fn parse_number(text: &str) -> Option<f64> {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(digits) => (true, digits),
         None => (false, text),
     };
-    let radix = |prefix: [&str; 2], radix: u32| {
-        prefix
-            .iter()
+    for (prefixes, base) in [(["0x", "0X"], 16), (["0o", "0O"], 8), (["0b", "0B"], 2)] {
+        if let Some(number) = prefixes
+            .into_iter()
             .find_map(|prefix| digits.strip_prefix(prefix))
-            .and_then(|digits| u64::from_str_radix(digits, radix).ok())
-            .map(|number| {
-                if negative {
-                    -(number as f64)
-                } else {
-                    number as f64
-                }
-            })
-    };
-    if let Some(number) = radix(["0x", "0X"], 16)
-        .or_else(|| radix(["0o", "0O"], 8))
-        .or_else(|| radix(["0b", "0B"], 2))
-    {
-        return Some(number);
+            .and_then(|digits| u64::from_str_radix(digits, base).ok())
+        {
+            return Some(if negative {
+                -(number as f64)
+            } else {
+                number as f64
+            });
+        }
     }
 
-    // JSON's number syntax, without leading zeros or a bare point.
-    let valid = {
-        let bytes = digits.as_bytes();
-        let mut index = 0;
-        let integer_start = index;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-        let integer = &digits[integer_start..index];
-        let mut valid = !integer.is_empty() && (integer == "0" || !integer.starts_with('0'));
-        if valid && index < bytes.len() && bytes[index] == b'.' {
-            index += 1;
-            let fraction_start = index;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                index += 1;
-            }
-            valid = index > fraction_start;
-        }
-        if valid && index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
-            index += 1;
-            if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
-                index += 1;
-            }
-            let exponent_start = index;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                index += 1;
-            }
-            valid = index > exponent_start;
-        }
-        valid && index == bytes.len()
-    };
-
-    valid
-        .then(|| text.parse::<f64>().ok())
+    (!text.bytes().any(|byte| byte.is_ascii_whitespace()))
+        .then(|| serde_json::from_str::<serde_json::Number>(text).ok())
         .flatten()
+        .and_then(|number| number.as_f64())
         .filter(|number| number.is_finite())
-}
-
-fn abs<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    unary(args, f64::abs)
-}
-
-fn floor<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    unary(args, f64::floor)
-}
-
-fn ceil<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    unary(args, f64::ceil)
 }
 
 fn round<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -324,10 +171,6 @@ fn sqrt<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     }
 }
 
-fn random<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(Value::Number(args.evaluation.random()))
-}
-
 fn format_number_<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     let Some(number) = args.number(0)? else {
         return Ok(Value::Undefined);
@@ -335,9 +178,7 @@ fn format_number_<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     let picture = args.string(1)?.ok_or_else(|| args.mismatch(1))?;
     let options = args.object(2)?;
 
-    formatting::format_number(number, picture, options.as_ref())
-        .map(Value::string)
-        .map_err(|error| error.or_at(args.position))
+    formatting::format_number(number, picture, options.as_ref()).map(Value::string)
 }
 
 fn format_base<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -367,9 +208,7 @@ fn format_integer<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     };
     let picture = args.string(1)?.ok_or_else(|| args.mismatch(1))?;
 
-    formatting::format_integer(number.floor() as i64, picture)
-        .map(Value::string)
-        .map_err(|error| error.or_at(args.position))
+    formatting::format_integer(number.floor() as i64, picture).map(Value::string)
 }
 
 fn parse_integer<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -380,60 +219,4 @@ fn parse_integer<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
 
     formatting::parse_integer(text, picture)
         .map(|number| number.map_or(Value::Undefined, |number| Value::Number(number as f64)))
-        .map_err(|error| error.or_at(args.position))
-}
-
-fn sum<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(match args.numbers(0)? {
-        Some(numbers) => Value::Number(numbers.iter().sum()),
-        None => Value::Undefined,
-    })
-}
-
-fn max<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(match args.numbers(0)? {
-        Some(numbers) if !numbers.is_empty() => {
-            Value::Number(numbers.iter().copied().fold(f64::NEG_INFINITY, f64::max))
-        }
-        _ => Value::Undefined,
-    })
-}
-
-fn min<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(match args.numbers(0)? {
-        Some(numbers) if !numbers.is_empty() => {
-            Value::Number(numbers.iter().copied().fold(f64::INFINITY, f64::min))
-        }
-        _ => Value::Undefined,
-    })
-}
-
-fn average<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(match args.numbers(0)? {
-        Some(numbers) if !numbers.is_empty() => {
-            Value::Number(numbers.iter().sum::<f64>() / numbers.len() as f64)
-        }
-        _ => Value::Undefined,
-    })
-}
-
-fn count<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(Value::Number(
-        args.array(0).map_or(0, |items| items.len()) as f64
-    ))
-}
-
-fn boolean<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args.get(0).truthy().map_or(Value::Undefined, Value::Bool))
-}
-
-fn not<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args
-        .get(0)
-        .truthy()
-        .map_or(Value::Undefined, |value| Value::Bool(!value)))
-}
-
-fn exists<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(Value::Bool(!args.get(0).is_undefined()))
 }

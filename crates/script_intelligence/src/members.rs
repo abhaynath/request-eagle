@@ -38,22 +38,12 @@ pub(crate) fn completions(
         return None;
     }
 
-    let typed_start = before
-        .char_indices()
-        .rev()
-        .take_while(|(_, ch)| is_identifier(*ch))
-        .last()
-        .map_or(offset, |(index, _)| index);
+    let typed_start = before.trim_end_matches(is_identifier).len();
     let typed = &before[typed_start..];
     let path = before[..typed_start].strip_suffix('.')?;
-
-    let path_start = path
-        .char_indices()
-        .rev()
-        .take_while(|(_, ch)| is_identifier(*ch) || *ch == '.')
-        .last()
-        .map_or(path.len(), |(index, _)| index);
-    let path = &path[path_start..];
+    let path = &path[path
+        .trim_end_matches(|ch| is_identifier(ch) || ch == '.')
+        .len()..];
     if path != "pm" && !path.starts_with("pm.") {
         return None;
     }

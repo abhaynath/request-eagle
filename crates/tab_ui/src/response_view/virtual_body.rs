@@ -5,6 +5,7 @@ use gpui_kit::component::{ActiveTheme, native_menu::NativeMenu};
 use gpui_kit::*;
 
 use super::search::Matches;
+use crate::ui;
 
 const FONT_SIZE: Rems = rems(0.875);
 const ROW_HEIGHT: Rems = rems(1.25);
@@ -103,13 +104,27 @@ impl VirtualBody {
         cx.notify();
     }
 
+    fn row_height(&self) -> Pixels {
+        ROW_HEIGHT.to_pixels(self.rem_size)
+    }
+
+    fn font_size(&self) -> Pixels {
+        FONT_SIZE.to_pixels(self.rem_size)
+    }
+
     /// The index of the line that contains `offset`.
     fn line_at(&self, offset: usize) -> usize {
         self.lines.partition_point(|start| *start <= offset) - 1
     }
 
+    fn row_at(&self, offset: usize) -> usize {
+        self.rows
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1)
+    }
+
     fn first_row(&self) -> usize {
-        (self.scroll.y / ROW_HEIGHT.to_pixels(self.rem_size)).floor() as usize
+        (self.scroll.y / self.row_height()).floor() as usize
     }
 
     fn row_range(&self, row: usize) -> Range<usize> {
@@ -125,8 +140,7 @@ impl VirtualBody {
     }
 
     fn max_scroll_y(&self) -> Pixels {
-        (ROW_HEIGHT.to_pixels(self.rem_size) * self.rows.len() - self.bounds.size.height)
-            .max(px(0.))
+        (self.row_height() * self.rows.len() - self.bounds.size.height).max(px(0.))
     }
 
     fn clamp_scroll(&mut self) {
@@ -134,10 +148,9 @@ impl VirtualBody {
         self.scroll.x = if self.wrap {
             px(0.)
         } else {
-            self.scroll.x.clamp(
-                px(0.),
-                FONT_SIZE.to_pixels(self.rem_size) * self.max_line_bytes,
-            )
+            self.scroll
+                .x
+                .clamp(px(0.), self.font_size() * self.max_line_bytes)
         };
     }
 
@@ -152,6 +165,8 @@ impl VirtualBody {
         let anchor = self.row_range(self.first_row()).start;
         self.rem_size = rem_size;
         self.bounds = bounds;
+        let font_size = self.font_size();
+        let row_height = self.row_height();
 
         if changed {
             self.font = font;
@@ -160,7 +175,7 @@ impl VirtualBody {
             let mut offset = 0;
             let mut wrapper = window
                 .text_system()
-                .line_wrapper(self.font.clone(), FONT_SIZE.to_pixels(self.rem_size));
+                .line_wrapper(self.font.clone(), font_size);
             for line in self.source.split_inclusive('\n') {
                 let content = line.strip_suffix('\n').unwrap_or(line);
                 let content = content.strip_suffix('\r').unwrap_or(content);
@@ -181,26 +196,18 @@ impl VirtualBody {
                 }
             }
             self.layout_width = Some(width);
-            let row = self
-                .rows
-                .partition_point(|start| *start <= anchor)
-                .saturating_sub(1);
-            self.scroll.y = ROW_HEIGHT.to_pixels(self.rem_size) * row;
+            self.scroll.y = row_height * self.row_at(anchor);
         }
 
         if let Some(offset) = self.reveal.take() {
-            let row = self
-                .rows
-                .partition_point(|start| *start <= offset)
-                .saturating_sub(1);
-            self.scroll.y = ROW_HEIGHT.to_pixels(self.rem_size) * row - bounds.size.height / 2.;
+            self.scroll.y = row_height * self.row_at(offset) - bounds.size.height / 2.;
             if !self.wrap {
                 let prefix = &self.source[self.lines[self.line_at(offset)]..offset];
                 let cell = window
                     .text_system()
                     .advance(
                         window.text_system().resolve_font(&self.font),
-                        FONT_SIZE.to_pixels(self.rem_size),
+                        font_size,
                         'm',
                     )
                     .map(|size| size.width)
@@ -211,20 +218,20 @@ impl VirtualBody {
         self.clamp_scroll();
         self.painted.clear();
         let start = self.first_row();
-        let end = (start
-            + (bounds.size.height / ROW_HEIGHT.to_pixels(self.rem_size)).ceil() as usize
-            + 1)
-        .min(self.rows.len());
+        let end =
+            (start + (bounds.size.height / row_height).ceil() as usize + 1).min(self.rows.len());
+        let mut wrapper = (!self.wrap).then(|| {
+            window
+                .text_system()
+                .line_wrapper(self.font.clone(), font_size)
+        });
 
         for row in start..end {
             let mut range = self.row_range(row);
-            if !self.wrap {
+            if let Some(wrapper) = &mut wrapper {
                 // Clip before shaping, so horizontal scrolling also has bounded
                 // glyph allocation. Work on borrowed text, never copy a full line.
                 let text = &self.source[range.clone()];
-                let mut wrapper = window
-                    .text_system()
-                    .line_wrapper(self.font.clone(), FONT_SIZE.to_pixels(self.rem_size));
                 let left = if self.scroll.x > px(0.) {
                     wrapper
                         .should_truncate_line(text, self.scroll.x, "", TruncateFrom::End)
@@ -244,18 +251,16 @@ impl VirtualBody {
                 color: cx.theme().foreground,
                 ..Default::default()
             };
-            let line = window.text_system().shape_line(
-                text,
-                FONT_SIZE.to_pixels(self.rem_size),
-                std::slice::from_ref(&run),
-                None,
-            );
+            let line =
+                window
+                    .text_system()
+                    .shape_line(text, font_size, std::slice::from_ref(&run), None);
             let line_index = self.line_at(range.start);
             let number = if self.lines[line_index] == range.start {
                 let number: SharedString = (line_index + 1).to_string().into();
                 Some(window.text_system().shape_line(
                     number.clone(),
-                    FONT_SIZE.to_pixels(self.rem_size),
+                    font_size,
                     &[TextRun {
                         len: number.len(),
                         color: cx.theme().muted_foreground,
@@ -272,15 +277,14 @@ impl VirtualBody {
                 number,
                 origin: point(
                     bounds.left() + GUTTER.to_pixels(self.rem_size),
-                    bounds.top() + ROW_HEIGHT.to_pixels(self.rem_size) * row - self.scroll.y,
+                    bounds.top() + row_height * row - self.scroll.y,
                 ),
             });
         }
     }
 
     fn scrollbar_thumb(&self) -> Bounds<Pixels> {
-        let total =
-            (ROW_HEIGHT.to_pixels(self.rem_size) * self.rows.len()).max(self.bounds.size.height);
+        let total = (self.row_height() * self.rows.len()).max(self.bounds.size.height);
         let height = (self.bounds.size.height * (self.bounds.size.height / total))
             .max(rems(1.5).to_pixels(self.rem_size))
             .min(self.bounds.size.height);
@@ -300,6 +304,8 @@ impl VirtualBody {
     }
 
     fn paint(&self, window: &mut Window, cx: &mut App) {
+        let row_height = self.row_height();
+
         window.with_content_mask(
             Some(ContentMask {
                 bounds: self.bounds,
@@ -315,7 +321,7 @@ impl VirtualBody {
                             window.paint_quad(fill(
                                 Bounds::new(
                                     row.origin + point(left, px(0.)),
-                                    size(right - left, ROW_HEIGHT.to_pixels(self.rem_size)),
+                                    size(right - left, row_height),
                                 ),
                                 color,
                             ));
@@ -331,28 +337,16 @@ impl VirtualBody {
                     }
                     highlight(self.selection.clone(), cx.theme().selection);
 
-                    let _ = row.line.paint(
-                        row.origin,
-                        ROW_HEIGHT.to_pixels(self.rem_size),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+                    let _ =
+                        row.line
+                            .paint(row.origin, row_height, TextAlign::Left, None, window, cx);
                     if let Some(number) = &row.number {
                         let origin = point(
                             self.bounds.left() + (GUTTER - rems(1.)).to_pixels(self.rem_size)
                                 - number.width(),
                             row.origin.y,
                         );
-                        let _ = number.paint(
-                            origin,
-                            ROW_HEIGHT.to_pixels(self.rem_size),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        let _ = number.paint(origin, row_height, TextAlign::Left, None, window, cx);
                     }
                 }
                 if self.max_scroll_y() > px(0.) {
@@ -366,10 +360,12 @@ impl VirtualBody {
     }
 
     fn offset_at(&self, position: Point<Pixels>) -> usize {
-        let Some(row) = self.painted.iter().min_by_key(|row| {
-            ((row.origin.y + ROW_HEIGHT.to_pixels(self.rem_size) / 2. - position.y).abs() / px(1.))
-                as usize
-        }) else {
+        let half_row = self.row_height() / 2.;
+        let Some(row) = self
+            .painted
+            .iter()
+            .min_by_key(|row| ((row.origin.y + half_row - position.y).abs() / px(1.)) as usize)
+        else {
             return 0;
         };
         row.range.start + row.line.closest_index_for_x(position.x - row.origin.x)
@@ -414,13 +410,24 @@ impl VirtualBody {
         } else if self.dragging {
             self.select_to(self.offset_at(event.position));
             if event.position.y < self.bounds.top() {
-                self.scroll.y -= ROW_HEIGHT.to_pixels(self.rem_size);
+                self.scroll.y -= self.row_height();
             }
             if event.position.y > self.bounds.bottom() {
-                self.scroll.y += ROW_HEIGHT.to_pixels(self.rem_size);
+                self.scroll.y += self.row_height();
             }
             self.clamp_scroll();
         }
+        cx.notify();
+    }
+
+    fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.dragging = false;
+        self.dragging_scrollbar = false;
+    }
+
+    fn scroll_page(&mut self, direction: f32, cx: &mut Context<Self>) {
+        self.scroll.y += self.bounds.size.height * direction;
+        self.clamp_scroll();
         cx.notify();
     }
 
@@ -445,14 +452,9 @@ impl Render for VirtualBody {
             .track_focus(&self.focus)
             .aria_label("Response body")
             .cursor_text()
-            .bg(cx
-                .theme()
-                .highlight_theme
-                .style
-                .editor_background
-                .unwrap_or_else(|| cx.theme().input_background()))
+            .bg(ui::editor_bg(cx))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                let delta = event.delta.pixel_delta(ROW_HEIGHT.to_pixels(this.rem_size));
+                let delta = event.delta.pixel_delta(this.row_height());
                 this.scroll.y -= delta.y;
                 this.scroll.x -= delta.x;
                 this.clamp_scroll();
@@ -470,20 +472,8 @@ impl Render for VirtualBody {
                 }),
             )
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.dragging = false;
-                    this.dragging_scrollbar = false;
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.dragging = false;
-                    this.dragging_scrollbar = false;
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_drag))
             .on_action(cx.listener(|this, _: &input::Copy, _, cx| {
                 if !this.selection.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -504,16 +494,8 @@ impl Render for VirtualBody {
                     this.move_to(this.source.len(), cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &input::MovePageDown, _, cx| {
-                this.scroll.y += this.bounds.size.height;
-                this.clamp_scroll();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &input::MovePageUp, _, cx| {
-                this.scroll.y -= this.bounds.size.height;
-                this.clamp_scroll();
-                cx.notify();
-            }))
+            .on_action(cx.listener(|this, _: &input::MovePageDown, _, cx| this.scroll_page(1., cx)))
+            .on_action(cx.listener(|this, _: &input::MovePageUp, _, cx| this.scroll_page(-1., cx)))
             .child(
                 canvas(
                     move |bounds, window, cx| {

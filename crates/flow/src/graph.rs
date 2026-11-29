@@ -57,19 +57,20 @@ impl Graph {
                     input: connection.input.clone(),
                     back: false,
                 });
-            if has_duplicate_ids {
-                // Invalid flows with repeated IDs are rejected by `Flow::check`;
-                // if run directly, every block sharing `connection.to` waits so
-                // an earlier duplicate cannot auto-start behind an incoming wire.
-                for (block_index, block) in flow.blocks.iter().enumerate() {
-                    if block.id == connection.to
-                        && !connected[block_index].contains(&connection.input)
-                    {
-                        connected[block_index].push(connection.input.clone());
-                    }
+            // Invalid flows with repeated IDs are rejected by `Flow::check`;
+            // if run directly, every block sharing `connection.to` waits so
+            // an earlier duplicate cannot auto-start behind an incoming wire.
+            let range = if has_duplicate_ids {
+                0..count
+            } else {
+                to..to + 1
+            };
+            for block in range {
+                if flow.blocks[block].id == connection.to
+                    && !connected[block].contains(&connection.input)
+                {
+                    connected[block].push(connection.input.clone());
                 }
-            } else if !connected[to].contains(&connection.input) {
-                connected[to].push(connection.input.clone());
             }
             if !successors[from].contains(&to) {
                 successors[from].push(to);
@@ -164,21 +165,17 @@ fn cycles(successors: &[Vec<usize>]) -> Vec<Option<u64>> {
         }
 
         let mut path = vec![(root, 0)];
-        order[root] = next_order;
-        low[root] = next_order;
-        next_order += 1;
-        stack.push(root);
-        on_stack[root] = true;
-
         while let Some(&mut (block, ref mut next)) = path.last_mut() {
+            if order[block] == usize::MAX {
+                order[block] = next_order;
+                low[block] = next_order;
+                next_order += 1;
+                stack.push(block);
+                on_stack[block] = true;
+            }
             if let Some(&successor) = successors[block].get(*next) {
                 *next += 1;
                 if order[successor] == usize::MAX {
-                    order[successor] = next_order;
-                    low[successor] = next_order;
-                    next_order += 1;
-                    stack.push(successor);
-                    on_stack[successor] = true;
                     path.push((successor, 0));
                 } else if on_stack[successor] {
                     low[block] = low[block].min(order[successor]);
@@ -192,20 +189,18 @@ fn cycles(successors: &[Vec<usize>]) -> Vec<Option<u64>> {
             }
 
             if low[block] == order[block] {
-                let mut members = Vec::new();
-                while let Some(member) = stack.pop() {
+                let start = stack
+                    .iter()
+                    .rposition(|&member| member == block)
+                    .expect("block is on stack");
+                let looped = stack.len() - start > 1 || successors[block].contains(&block);
+                for member in stack.drain(start..) {
                     on_stack[member] = false;
-                    members.push(member);
-                    if member == block {
-                        break;
-                    }
-                }
-
-                let looped = members.len() > 1 || successors[block].contains(&block);
-                if looped {
-                    for member in members {
+                    if looped {
                         cycle[member] = Some(CYCLE | components);
                     }
+                }
+                if looped {
                     components += 1;
                 }
             }
@@ -230,9 +225,9 @@ fn back_edges(successors: &[Vec<usize>]) -> Vec<(usize, usize)> {
     for &target in successors.iter().flatten() {
         entered[target] = true;
     }
-    let (mut roots, rest): (Vec<usize>, Vec<usize>) =
-        (0..count).partition(|&block| !entered[block]);
-    roots.extend(rest);
+    let roots = (0..count)
+        .filter(|&block| !entered[block])
+        .chain((0..count).filter(|&block| entered[block]));
 
     for root in roots {
         if state[root] != 0 {

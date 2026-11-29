@@ -90,23 +90,22 @@ impl OptionMenu {
             .iter()
             .any(|choice| choice.value == *current)
             .then_some(current);
-        let select = |state: &mut SelectState<OptionChoices>,
-                      window: &mut Window,
-                      cx: &mut Context<SelectState<OptionChoices>>| {
+        let items_changed = self.choices != choices;
+        if !items_changed && self.state.read(cx).selected_value() == selected {
+            return;
+        }
+
+        self.state.update(cx, |state, cx| {
+            if items_changed {
+                state.set_items(SearchableVec::new(choices.clone()), window, cx);
+            }
             match selected {
                 Some(value) => state.set_selected_value(value, window, cx),
                 None => state.set_selected_index(None, window, cx),
             }
-        };
-
-        if self.choices != choices {
-            self.state.update(cx, |state, cx| {
-                state.set_items(SearchableVec::new(choices.clone()), window, cx);
-                select(state, window, cx);
-            });
+        });
+        if items_changed {
             self.choices = choices;
-        } else if self.state.read(cx).selected_value() != selected {
-            self.state.update(cx, |state, cx| select(state, window, cx));
         }
     }
 }

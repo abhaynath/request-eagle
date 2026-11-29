@@ -10,11 +10,13 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use super::{
     FlowEditor,
-    actions::*,
-    editor::{Drag, Hover, PortRef, connection_between},
+    editor::{
+        AddBlock, ArrangeBlocks, CopyBlocks, DeleteSelection, Drag, DuplicateBlocks, Hover,
+        PasteBlocks, PortRef, RedoFlowEdit, SelectAllBlocks, StopFlow, UndoFlowEdit, ZoomIn,
+        ZoomOut, ZoomToFit, connection_between,
+    },
     geometry,
     picker::Picker,
-    zoom::Zoom,
 };
 use crate::SendRequest;
 
@@ -233,14 +235,7 @@ impl FlowEditor {
             return true;
         };
 
-        let speed = |inside: Pixels| {
-            let inside = f32::from(inside);
-            if inside < EDGE {
-                EDGE_SPEED * (1. - inside.max(0.) / EDGE)
-            } else {
-                0.
-            }
-        };
+        let speed = |inside: Pixels| (EDGE - f32::from(inside).max(0.)).max(0.) / EDGE * EDGE_SPEED;
         let bounds = self.view;
         let dx = speed(pointer.x - bounds.left()) - speed(bounds.right() - pointer.x);
         let dy = speed(pointer.y - bounds.top()) - speed(bounds.bottom() - pointer.y);
@@ -322,12 +317,11 @@ impl FlowEditor {
                 let height = (size.height + pointer.y - start.y)
                     .max(NOTE_MIN.height)
                     .round();
-                let id = block.clone();
                 if let Some(BlockKind::Note {
                     width: note_width,
                     height: note_height,
                     ..
-                }) = self.flow.block_mut(&id).map(|block| &mut block.kind)
+                }) = self.flow.block_mut(block).map(|block| &mut block.kind)
                 {
                     *note_width = Some(width);
                     *note_height = Some(height);
@@ -401,13 +395,9 @@ impl FlowEditor {
                     (None, _) => {}
                 }
             }
-            Drag::Move { moved: true, .. } => {
+            Drag::Move { moved: true, .. } | Drag::Resize { resized: true, .. } => {
                 self.history.seal();
-                // Blocks moved by hand stay where they were put.
-                self.pending_reveal = None;
-            }
-            Drag::Resize { resized: true, .. } => {
-                self.history.seal();
+                // Blocks moved or resized by hand stay where they were put.
                 self.pending_reveal = None;
             }
             _ => {}
@@ -431,18 +421,11 @@ impl FlowEditor {
     /// Where a port is on the canvas.
     fn port_position(&self, port: &PortRef) -> Option<Point<f32>> {
         let layout = self.layouts.get(&port.block)?;
-        let ports = if port.output {
-            &layout.outputs
-        } else {
-            &layout.inputs
-        };
-        let index = ports.iter().position(|name| *name == port.port)?;
-
-        Some(if port.output {
-            layout.output_position(index)
-        } else {
-            layout.input_position(index)
-        })
+        let index = layout
+            .ports(port.output)
+            .iter()
+            .position(|name| *name == port.port)?;
+        Some(layout.port_position(index, port.output))
     }
 
     /// The connection being drawn, from its port to where it ends: the
@@ -477,12 +460,7 @@ impl FlowEditor {
     /// The first port of a block on the given side that has no connection,
     /// or its first port.
     fn free_port(&self, block: &str, output: bool) -> Option<PortRef> {
-        let layout = self.layouts.get(block)?;
-        let ports = if output {
-            &layout.outputs
-        } else {
-            &layout.inputs
-        };
+        let ports = self.layouts.get(block)?.ports(output);
         let port = ports
             .iter()
             .find(|port| output || self.flow.connection_into(block, port).is_none())
@@ -532,6 +510,54 @@ impl FlowEditor {
         cx.notify();
     }
 
+    fn on_canvas_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if self.picker.take().is_none() {
+                    self.set_selection(Vec::new(), window, cx);
+                }
+                cx.notify();
+            }
+            // Backspace deletes through the rebindable action; the Delete key
+            // of full keyboards does too.
+            "delete" if self.picker.is_none() => self.delete_selection(window, cx),
+            "left" | "right" | "up" | "down" if !self.selection.is_empty() => {
+                let step = if event.keystroke.modifiers.shift {
+                    32.
+                } else {
+                    8.
+                };
+                let (dx, dy) = match event.keystroke.key.as_str() {
+                    "left" => (-step, 0.),
+                    "right" => (step, 0.),
+                    "up" => (0., -step),
+                    _ => (0., step),
+                };
+                // Nudging a Note takes the blocks it frames along.
+                let selection = self.moving_blocks();
+                // Repeated presses are one edit to undo.
+                self.edit(
+                    Some("nudge".to_owned()),
+                    |flow| {
+                        for id in &selection {
+                            if let Some(block) = flow.block_mut(id) {
+                                block.x += dx;
+                                block.y += dy;
+                            }
+                        }
+                    },
+                    cx,
+                );
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn render_canvas(
         &mut self,
         window: &mut Window,
@@ -545,15 +571,15 @@ impl FlowEditor {
         // Notes are built first, so they lie behind the blocks they frame.
         let visible = (self.view.size.width > px(0.))
             .then(|| self.viewport.visible(self.view.size, self.rem));
-        let (notes, others): (Vec<_>, Vec<_>) = self
-            .flow
-            .blocks
-            .iter()
-            .enumerate()
-            .partition(|(_, block)| matches!(block.kind, BlockKind::Note { .. }));
-        let blocks: Vec<AnyElement> = notes
+        let blocks: Vec<AnyElement> = [true, false]
             .into_iter()
-            .chain(others)
+            .flat_map(|notes| {
+                self.flow
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, block)| matches!(block.kind, BlockKind::Note { .. }) == notes)
+            })
             .filter_map(|(index, block)| {
                 let layout = self.layouts.get(&block.id)?;
                 if let Some(visible) = &visible
@@ -600,8 +626,14 @@ impl FlowEditor {
             .on_action(
                 cx.listener(|this, _: &DuplicateBlocks, window, cx| this.duplicate(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &UndoFlowEdit, window, cx| this.undo(window, cx)))
-            .on_action(cx.listener(|this, _: &RedoFlowEdit, window, cx| this.redo(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &UndoFlowEdit, window, cx| {
+                    this.step_history(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &RedoFlowEdit, window, cx| {
+                this.step_history(false, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &AddBlock, window, cx| {
                 let at = this.add_position();
                 this.open_picker(at, None, window, cx);
@@ -611,48 +643,7 @@ impl FlowEditor {
             .on_action(cx.listener(|this, _: &ZoomToFit, window, cx| this.zoom_to_fit(window, cx)))
             .on_action(cx.listener(|this, _: &ArrangeBlocks, window, cx| this.arrange(window, cx)))
             .on_action(cx.listener(|this, _: &StopFlow, window, cx| this.stop(window, cx)))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "escape" => {
-                        if this.picker.take().is_none() {
-                            this.set_selection(Vec::new(), window, cx);
-                        }
-                        cx.notify();
-                    }
-                    // Backspace deletes through the rebindable action; the
-                    // Delete key of full keyboards does too.
-                    "delete" if this.picker.is_none() => this.delete_selection(window, cx),
-                    "left" | "right" | "up" | "down" if !this.selection.is_empty() => {
-                        let step = if event.keystroke.modifiers.shift {
-                            32.
-                        } else {
-                            8.
-                        };
-                        let (dx, dy) = match event.keystroke.key.as_str() {
-                            "left" => (-step, 0.),
-                            "right" => (step, 0.),
-                            "up" => (0., -step),
-                            _ => (0., step),
-                        };
-                        // Nudging a Note takes the blocks it frames along.
-                        let selection = this.moving_blocks();
-                        // Repeated presses are one edit to undo.
-                        this.edit(
-                            Some("nudge".to_owned()),
-                            |flow| {
-                                for id in &selection {
-                                    if let Some(block) = flow.block_mut(id) {
-                                        block.x += dx;
-                                        block.y += dy;
-                                    }
-                                }
-                            },
-                            cx,
-                        );
-                    }
-                    _ => {}
-                }
-            }))
+            .on_key_down(cx.listener(Self::on_canvas_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -710,16 +701,12 @@ impl FlowEditor {
                         let entity = entity.clone();
                         move |bounds, window, cx| {
                             let _ = entity.update(cx, |this, _| {
-                                let resized = this.view.size != bounds.size;
+                                let mut redraw = this.view.size != bounds.size;
                                 this.view = bounds;
                                 if !this.fitted && bounds.size.width > px(0.) {
                                     this.fitted = true;
-                                    this.fit_on_open();
-                                    // Changes made while drawing show in the next frame.
-                                    window.request_animation_frame();
-                                } else if resized {
-                                    // What was culled for the old size may now be in view.
-                                    window.request_animation_frame();
+                                    this.fit_viewport();
+                                    redraw = true;
                                 }
 
                                 // Bring a block into view once the canvas has
@@ -729,6 +716,11 @@ impl FlowEditor {
                                     && let Some(id) = this.pending_reveal.take()
                                     && this.reveal_now(&id)
                                 {
+                                    redraw = true;
+                                }
+
+                                if redraw {
+                                    // Changes made while drawing show in the next frame.
                                     window.request_animation_frame();
                                 }
                             });
@@ -750,18 +742,7 @@ impl FlowEditor {
                             }
                         });
 
-                        for (curves, color, width) in &wires {
-                            paint_curves(
-                                bounds.origin,
-                                curves,
-                                viewport,
-                                rem,
-                                *color,
-                                *width,
-                                false,
-                                window,
-                            );
-                        }
+                        paint_wires(bounds.origin, &wires, viewport, rem, window);
                         if let Some(pending) = &pending {
                             // Like Postman, a connection that is not joined
                             // to anything yet is dashed and ends in a ring
@@ -841,10 +822,14 @@ impl FlowEditor {
                 .inset_0()
                 .size_full(),
             )
-            .child(Zoom::new(
-                self.rem * self.viewport.zoom,
-                div().absolute().inset_0().children(blocks),
-            ))
+            .child(Zoom {
+                rem_size: self.rem * self.viewport.zoom,
+                child: div()
+                    .absolute()
+                    .inset_0()
+                    .children(blocks)
+                    .into_any_element(),
+            })
             // The connections of what is selected or under the pointer are
             // drawn over the blocks too, so they can be followed past them.
             .when(!emphasized.is_empty(), |this| {
@@ -852,18 +837,7 @@ impl FlowEditor {
                     canvas(
                         |_, _, _| {},
                         move |bounds, _, window, _| {
-                            for (curves, color, width) in &emphasized {
-                                paint_curves(
-                                    bounds.origin,
-                                    curves,
-                                    viewport,
-                                    rem,
-                                    *color,
-                                    *width,
-                                    false,
-                                    window,
-                                );
-                            }
+                            paint_wires(bounds.origin, &emphasized, viewport, rem, window);
                         },
                     )
                     .absolute()
@@ -889,13 +863,6 @@ impl FlowEditor {
                 this.child(self.render_picker(picker, window, cx))
             })
             .into_any_element()
-    }
-
-    /// Show the whole flow the first time the canvas has a size.
-    fn fit_on_open(&mut self) {
-        if let Some(content) = geometry::union(self.layouts.values().map(|layout| layout.bounds)) {
-            self.viewport = geometry::Viewport::fit(content, self.view.size, self.rem);
-        }
     }
 
     /// The curves of every connection in view with the color and width to
@@ -978,26 +945,25 @@ impl FlowEditor {
             .gap_1()
             .border_b_1()
             .border_color(theme.border)
-            .child(if running {
-                Button::new("flow-stop")
-                    .debug_selector(|| "flow-stop".into())
-                    .small()
-                    .danger()
-                    .icon(Icon::default().path("icons/square.svg"))
-                    .label("Stop")
-                    .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
-                    .into_any_element()
-            } else {
-                Button::new("flow-run")
-                    .debug_selector(|| "flow-run".into())
-                    .small()
-                    .primary()
-                    .icon(Icon::default().path("icons/play.svg"))
-                    .label("Run")
-                    .tooltip_with_action("Run the flow", &SendRequest, Some("FlowCanvas"))
-                    .on_click(cx.listener(|this, _, window, cx| this.run(window, cx)))
-                    .into_any_element()
-            })
+            .child(
+                if running {
+                    Button::new("flow-stop")
+                        .debug_selector(|| "flow-stop".into())
+                        .danger()
+                        .icon(Icon::default().path("icons/square.svg"))
+                        .label("Stop")
+                        .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
+                } else {
+                    Button::new("flow-run")
+                        .debug_selector(|| "flow-run".into())
+                        .primary()
+                        .icon(Icon::default().path("icons/play.svg"))
+                        .label("Run")
+                        .tooltip_with_action("Run the flow", &SendRequest, Some("FlowCanvas"))
+                        .on_click(cx.listener(|this, _, window, cx| this.run(window, cx)))
+                }
+                .small(),
+            )
             .child(
                 Button::new("flow-add-block")
                     .debug_selector(|| "flow-add-block".into())
@@ -1013,46 +979,39 @@ impl FlowEditor {
             )
             .child(div().w_px().h_4().mx_1().bg(theme.border))
             .child(
-                Button::new("flow-undo")
-                    .small()
-                    .ghost()
-                    .icon(Icon::default().path("icons/undo-2.svg"))
-                    .accessibility_label("Undo")
+                icon_button("flow-undo", "icons/undo-2.svg", "Undo")
                     .disabled(!self.history.can_undo())
                     .tooltip_with_action("Undo", &UndoFlowEdit, Some("FlowCanvas"))
-                    .on_click(cx.listener(|this, _, window, cx| this.undo(window, cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.step_history(true, window, cx)),
+                    ),
             )
             .child(
-                Button::new("flow-redo")
-                    .small()
-                    .ghost()
-                    .icon(Icon::default().path("icons/redo-2.svg"))
-                    .accessibility_label("Redo")
+                icon_button("flow-redo", "icons/redo-2.svg", "Redo")
                     .disabled(!self.history.can_redo())
                     .tooltip_with_action("Redo", &RedoFlowEdit, Some("FlowCanvas"))
-                    .on_click(cx.listener(|this, _, window, cx| this.redo(window, cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.step_history(false, window, cx)),
+                    ),
             )
             .child(
-                Button::new("flow-arrange")
-                    .debug_selector(|| "flow-arrange".into())
-                    .small()
-                    .ghost()
-                    .icon(Icon::default().path("icons/layout-dashboard.svg"))
-                    .accessibility_label("Arrange blocks")
-                    .tooltip_with_action(
-                        "Arrange blocks left to right",
-                        &ArrangeBlocks,
-                        Some("FlowCanvas"),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.arrange(window, cx))),
+                icon_button(
+                    "flow-arrange",
+                    "icons/layout-dashboard.svg",
+                    "Arrange blocks",
+                )
+                .debug_selector(|| "flow-arrange".into())
+                .tooltip_with_action(
+                    "Arrange blocks left to right",
+                    &ArrangeBlocks,
+                    Some("FlowCanvas"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.arrange(window, cx))),
             )
             .child(div().flex_1())
             .when_some(
                 self.run.summary.as_ref().filter(|_| !running),
                 |this, summary| {
-                    let failed = summary.failures > 0
-                        || summary.stopped.is_some()
-                        || self.run.failed_requests > 0;
                     this.child(
                         div()
                             .debug_selector(|| "flow-run-summary".into())
@@ -1061,7 +1020,7 @@ impl FlowEditor {
                             .truncate()
                             .px_1()
                             .text_xs()
-                            .text_color(if failed {
+                            .text_color(if self.run.failed(summary) {
                                 theme.danger
                             } else {
                                 theme.muted_foreground
@@ -1077,11 +1036,7 @@ impl FlowEditor {
                 },
             )
             .child(
-                Button::new("flow-zoom-out")
-                    .small()
-                    .ghost()
-                    .icon(Icon::default().path("icons/zoom-out.svg"))
-                    .accessibility_label("Zoom out")
+                icon_button("flow-zoom-out", "icons/zoom-out.svg", "Zoom out")
                     .tooltip_with_action("Zoom out", &ZoomOut, Some("FlowCanvas"))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_step(false, cx))),
             )
@@ -1095,31 +1050,19 @@ impl FlowEditor {
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_to(1., cx))),
             )
             .child(
-                Button::new("flow-zoom-in")
-                    .small()
-                    .ghost()
-                    .icon(Icon::default().path("icons/zoom-in.svg"))
-                    .accessibility_label("Zoom in")
+                icon_button("flow-zoom-in", "icons/zoom-in.svg", "Zoom in")
                     .tooltip_with_action("Zoom in", &ZoomIn, Some("FlowCanvas"))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_step(true, cx))),
             )
             .child(
-                Button::new("flow-fit")
-                    .small()
-                    .ghost()
-                    .icon(Icon::default().path("icons/scan.svg"))
-                    .accessibility_label("Zoom to fit")
+                icon_button("flow-fit", "icons/scan.svg", "Zoom to fit")
                     .tooltip_with_action("Show the whole flow", &ZoomToFit, Some("FlowCanvas"))
                     .on_click(cx.listener(|this, _, window, cx| this.zoom_to_fit(window, cx))),
             )
             .child(
-                Button::new("flow-log")
+                icon_button("flow-log", "icons/panel-bottom.svg", "Run log")
                     .debug_selector(|| "flow-log-toggle".into())
-                    .small()
-                    .ghost()
                     .selected(self.log_open)
-                    .icon(Icon::default().path("icons/panel-bottom.svg"))
-                    .accessibility_label("Run log")
                     .tooltip("Show or hide the run log")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.log_open = !this.log_open;
@@ -1128,6 +1071,15 @@ impl FlowEditor {
                     })),
             )
     }
+}
+
+/// A small ghost toolbar icon button.
+fn icon_button(id: &'static str, icon: &'static str, label: &'static str) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .icon(Icon::default().path(icon))
+        .accessibility_label(label)
 }
 
 /// Dots every few canvas pixels, fewer when zoomed out so there are never
@@ -1159,6 +1111,19 @@ fn paint_grid(
             x += step;
         }
         y += step;
+    }
+}
+
+/// Paint a slice of solid wire layers.
+fn paint_wires(
+    origin: Point<Pixels>,
+    wires: &[WirePaint],
+    viewport: geometry::Viewport,
+    rem: Pixels,
+    window: &mut Window,
+) {
+    for (curves, color, width) in wires {
+        paint_curves(origin, curves, viewport, rem, *color, *width, false, window);
     }
 }
 
@@ -1205,4 +1170,68 @@ fn paint_wire_end(center: Point<Pixels>, scale: f32, color: Hsla, fill: Hsla, wi
         color,
         BorderStyle::Solid,
     ));
+}
+
+/// Lays out and paints its child with another interface font size, which
+/// scales everything the child measures in rems. The canvas zooms its blocks
+/// this way, so their text and controls stay sharp at every zoom.
+struct Zoom {
+    rem_size: Pixels,
+    child: AnyElement,
+}
+
+impl Element for Zoom {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let layout = window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.request_layout(window, cx)
+        });
+
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_rem_size(Some(self.rem_size), |window| {
+            self.child.paint(window, cx);
+        });
+    }
 }

@@ -2,12 +2,22 @@ use anyhow::Result;
 
 use crate::credentials::{Secret, unavailable};
 
-pub(crate) async fn read(secret: Secret, id: &str) -> Result<Option<Vec<u8>>> {
-    let result: Result<_> = async {
+async fn with_keyring<T, Fut>(operation: impl FnOnce(oo7::Keyring) -> Fut) -> Result<T>
+where
+    Fut: Future<Output = Result<T, oo7::Error>>,
+{
+    async {
         let keyring = oo7::Keyring::new().await?;
         keyring.unlock().await?;
-        let items = keyring.search_items(&attributes(secret, id)).await?;
+        operation(keyring).await
+    }
+    .await
+    .map_err(|_| unavailable())
+}
 
+pub(crate) async fn read(secret: Secret, id: &str) -> Result<Option<Vec<u8>>> {
+    with_keyring(|keyring| async move {
+        let items = keyring.search_items(&attributes(secret, id)).await?;
         match items.first() {
             Some(item) => {
                 item.unlock().await?;
@@ -15,36 +25,22 @@ pub(crate) async fn read(secret: Secret, id: &str) -> Result<Option<Vec<u8>>> {
             }
             None => Ok(None),
         }
-    }
-    .await;
-
-    result.map_err(|_| unavailable())
+    })
+    .await
 }
 
 pub(crate) async fn write(secret: Secret, id: &str, value: &[u8]) -> Result<()> {
-    let result: Result<()> = async {
-        let keyring = oo7::Keyring::new().await?;
-        keyring.unlock().await?;
+    with_keyring(|keyring| async move {
         keyring
             .create_item(label(secret), &attributes(secret, id), value, true)
             .await?;
         Ok(())
-    }
-    .await;
-
-    result.map_err(|_| unavailable())
+    })
+    .await
 }
 
 pub(crate) async fn delete(secret: Secret, id: &str) -> Result<()> {
-    let result: Result<()> = async {
-        let keyring = oo7::Keyring::new().await?;
-        keyring.unlock().await?;
-        keyring.delete(&attributes(secret, id)).await?;
-        Ok(())
-    }
-    .await;
-
-    result.map_err(|_| unavailable())
+    with_keyring(|keyring| async move { keyring.delete(&attributes(secret, id)).await }).await
 }
 
 fn label(secret: Secret) -> &'static str {

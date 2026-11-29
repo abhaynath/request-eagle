@@ -93,13 +93,7 @@ impl GrpcRequest {
         if let GrpcDefinition::ProtoFile { path, import_paths } = definition {
             // Imports resolve from the import paths, then from the file's
             // directory, and the first of them that contains the file names it.
-            let mut includes = import_paths;
-            if let Some(directory) = path.parent()
-                && !directory.as_os_str().is_empty()
-                && !includes.iter().any(|include| include == directory)
-            {
-                includes.push(directory.to_path_buf());
-            }
+            let includes = crate::grpc::proto_include_paths(&path, import_paths);
             let name = includes
                 .iter()
                 .find_map(|include| path.strip_prefix(include).ok())

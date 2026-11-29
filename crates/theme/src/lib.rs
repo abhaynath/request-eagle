@@ -8,4 +8,4 @@ mod registry;
 pub use appearance::apply_preferences;
 pub use keycaps::shortcut_keycaps;
 pub use method::{method_color, method_label, protocol_icon};
-pub use registry::{apply, init, themes};
+pub use registry::{init, themes};

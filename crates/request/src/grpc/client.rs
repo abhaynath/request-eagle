@@ -31,12 +31,8 @@ const REFLECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Construct a new client when request preferences change.
 #[derive(Clone)]
 pub struct GrpcClient {
-    verify_certificates: bool,
     /// Largest response message; zero preferences mean no limit.
     max_message_bytes: usize,
-    /// Applies to unary calls and reflection. Streams stay open until the
-    /// server ends them or the call is cancelled.
-    timeout: Option<Duration>,
     preferences: RequestPreferences,
     /// Holds the cookies of scripts' HTTP requests.
     cookies: Option<CookieJar>,
@@ -47,10 +43,8 @@ pub struct GrpcClient {
 impl GrpcClient {
     pub fn new(preferences: &RequestPreferences) -> Self {
         Self {
-            verify_certificates: preferences.ssl_certificate_verification,
-            max_message_bytes: message_limit(preferences.max_response_size_mb),
-            timeout: (preferences.timeout_ms != 0)
-                .then(|| Duration::from_millis(preferences.timeout_ms)),
+            max_message_bytes: crate::preferences::mib_to_usize(preferences.max_response_size_mb)
+                .unwrap_or(usize::MAX),
             preferences: preferences.clone(),
             cookies: None,
             script_executor: Arc::default(),
@@ -72,7 +66,7 @@ impl GrpcClient {
         target.verify_certificates = request
             .settings
             .verify_certificates
-            .unwrap_or(self.verify_certificates);
+            .unwrap_or(self.preferences.ssl_certificate_verification);
         target.server_name = (!server_name.is_empty()).then(|| server_name.to_owned());
         target.ca_certificates = self.preferences.ca_certificates.clone();
         target.client_certificate = target
@@ -92,11 +86,8 @@ impl GrpcClient {
 
     /// The request's timeout, or the preference's when it has none.
     fn timeout(&self, request: &GrpcRequest) -> Option<Duration> {
-        match request.settings.timeout_ms {
-            Some(0) => None,
-            Some(timeout) => Some(Duration::from_millis(timeout)),
-            None => self.timeout,
-        }
+        self.preferences
+            .effective_timeout(request.settings.timeout_ms)
     }
 
     /// Load the request's services, from its `.proto` file or the server.
@@ -145,21 +136,12 @@ impl GrpcClient {
                     on_runtime(async move {
                         let load = async {
                             let channel = transport::connect(&target, request_timeout).await?;
-
-                            // A TLS server resets a plaintext connection.
-                            match reflection::load(channel, metadata).await {
-                                Err(GrpcError::Connect(_))
-                                    if transport::expects_tls(&target).await =>
-                                {
-                                    Err(GrpcError::TlsRequired)
-                                }
-                                result => result,
-                            }
+                            let result = reflection::load(channel, metadata).await;
+                            let failed = matches!(result, Err(GrpcError::Connect(_)));
+                            check_tls_required(&target, failed, result).await
                         };
 
-                        tokio::time::timeout(timeout, load)
-                            .await
-                            .unwrap_or(Err(GrpcError::Timeout { timeout }))
+                        with_grpc_timeout(timeout, load).await
                     })
                     .await
                 }
@@ -332,10 +314,12 @@ impl GrpcClient {
 
         let timeout = self.timeout(request);
         let output = method.output();
-        let max_message_bytes = match request.settings.max_response_message_mb {
-            Some(megabytes) => message_limit(megabytes),
-            None => self.max_message_bytes,
-        };
+        let max_message_bytes = request
+            .settings
+            .max_response_message_mb
+            .map_or(self.max_message_bytes, |megabytes| {
+                crate::preferences::mib_to_usize(megabytes).unwrap_or(usize::MAX)
+            });
         let started = Instant::now();
         let task = reqwest_client::runtime().spawn(async move {
             let run = async {
@@ -349,24 +333,18 @@ impl GrpcClient {
                     include_defaults,
                 };
 
-                // A TLS server resets a plaintext call without a status.
-                match call::run(call_target, outgoing, &events).await {
-                    Err(status)
-                        if transport::connection_error(&status).is_some()
-                            && transport::expects_tls(&target).await =>
-                    {
-                        Err(GrpcError::TlsRequired)
-                    }
-                    result => Ok(result),
-                }
+                let result = call::run(call_target, outgoing, &events).await;
+                let failed = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|status| transport::connection_error(status).is_some());
+                check_tls_required(&target, failed, Ok(result)).await
             };
 
             // A stream stays open as long as the user keeps it open.
             let result = match timeout {
                 Some(timeout) if !kind.streams_requests() && !kind.streams_responses() => {
-                    tokio::time::timeout(timeout, run)
-                        .await
-                        .unwrap_or(Err(GrpcError::Timeout { timeout }))
+                    with_grpc_timeout(timeout, run).await
                 }
                 _ => run.await,
             };
@@ -409,6 +387,29 @@ impl PreparedCall {
     }
 }
 
+/// A TLS server resets a plaintext connection without a status; detect that
+/// and explain it clearly.
+async fn check_tls_required<T>(
+    target: &Target,
+    connection_failed: bool,
+    result: Result<T, GrpcError>,
+) -> Result<T, GrpcError> {
+    if connection_failed && transport::expects_tls(target).await {
+        Err(GrpcError::TlsRequired)
+    } else {
+        result
+    }
+}
+
+async fn with_grpc_timeout<T>(
+    timeout: Duration,
+    future: impl Future<Output = Result<T, GrpcError>>,
+) -> Result<T, GrpcError> {
+    tokio::time::timeout(timeout, future)
+        .await
+        .unwrap_or(Err(GrpcError::Timeout { timeout }))
+}
+
 /// The selected method's descriptor and kind.
 fn method(
     request: &GrpcRequest,
@@ -423,19 +424,9 @@ fn method(
     let descriptor = definition
         .descriptor(path)
         .ok_or_else(|| GrpcError::UnknownMethod(path.to_owned()))?;
-    let kind = definition
-        .method(path)
-        .map_or(MethodKind::Unary, |method| method.kind);
+    let kind = MethodKind::of(&descriptor);
 
     Ok((descriptor, kind))
-}
-
-/// A limit in MiB as bytes; zero is unlimited.
-fn message_limit(megabytes: u64) -> usize {
-    match megabytes {
-        0 => usize::MAX,
-        megabytes => usize::try_from(megabytes.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX),
-    }
 }
 
 enum Definition {

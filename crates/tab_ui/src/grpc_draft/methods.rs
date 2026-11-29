@@ -65,6 +65,11 @@ impl SearchableListItem for MethodItem {
     }
 }
 
+/// The service's own name without its protobuf package prefix.
+pub(super) fn short_service_name(service: &str) -> &str {
+    service.rsplit('.').next().unwrap_or(service)
+}
+
 /// `Service / Method`, with the kind icon when the definition is loaded.
 pub(super) fn method_title(
     service: &str,
@@ -72,7 +77,7 @@ pub(super) fn method_title(
     kind: Option<MethodKind>,
 ) -> impl IntoElement + use<> {
     // Show the service's own name; the package is in the picker's heading.
-    let service = service.rsplit('.').next().unwrap_or(service).to_owned();
+    let service = short_service_name(service).to_owned();
     let method = method.to_owned();
 
     h_flex()

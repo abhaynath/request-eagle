@@ -1,5 +1,5 @@
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, IconNamed, Selectable as _, Sizable as _, button::*, h_flex,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, button::*, h_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
@@ -8,24 +8,9 @@ use crate::git_panel::GitPanel;
 use crate::git_state::GitState;
 use agent_panel::ToggleAgentPanel;
 
-pub(crate) const TOGGLE_SIDEBAR_BUTTON: &str = "toggle-sidebar";
+const TOGGLE_SIDEBAR_BUTTON: &str = "toggle-sidebar";
 
-enum SidebarIcon {
-    Visible,
-    Hidden,
-}
-
-impl IconNamed for SidebarIcon {
-    fn path(self) -> SharedString {
-        // Tabler icons: `layout-sidebar` (filled) and `layout-sidebar-inactive`.
-        match self {
-            Self::Visible => "icons/layout-sidebar-filled.svg".into(),
-            Self::Hidden => "icons/layout-sidebar-inactive.svg".into(),
-        }
-    }
-}
-
-pub struct BottomPanel {
+pub(crate) struct BottomPanel {
     sidebar_visible: Entity<bool>,
     agent_panel_visible: Entity<bool>,
     git: Entity<GitState>,
@@ -87,24 +72,17 @@ impl BottomPanel {
             ),
             (None, repositories) => Some(format!("{} repositories", repositories.len())),
         };
+        let icon = if troubled {
+            Icon::new(IconName::TriangleAlert).text_color(theme.warning)
+        } else {
+            Icon::default().path("icons/git-branch.svg")
+        };
 
-        Button::new("git-status")
+        status_button("git-status", icon, "Git", ToggleGitPanel)
             .debug_selector(|| "git-status".into())
-            .ghost()
-            .small()
-            .map(|button| {
-                if troubled {
-                    button.icon(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
-                } else {
-                    button.icon(Icon::default().path("icons/git-branch.svg"))
-                }
-            })
             .loading(state.running.is_some())
             .when_some(label, |button, label| button.label(label))
             .selected(self.git_panel.read(cx).open)
-            .accessibility_label("Git")
-            .tooltip_with_action("Git", &ToggleGitPanel, None)
-            .on_click(|_, window, cx| window.dispatch_action(ToggleGitPanel.boxed_clone(), cx))
             // In the label's size, so that the counts share its baseline.
             .when(tracking && (ahead > 0 || behind > 0), |button| {
                 button
@@ -123,6 +101,23 @@ impl BottomPanel {
     }
 }
 
+fn status_button<A: Action>(
+    id: &'static str,
+    icon: impl Into<Icon>,
+    label: &'static str,
+    action: A,
+) -> Button {
+    let dispatched = action.boxed_clone();
+
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(icon.into())
+        .accessibility_label(label)
+        .tooltip_with_action(label, &action, None)
+        .on_click(move |_, window, cx| window.dispatch_action(dispatched.boxed_clone(), cx))
+}
+
 /// Commits to pull or to push, as an arrow with their count.
 fn count(arrow: IconName, count: u32, color: Hsla) -> impl IntoElement {
     h_flex()
@@ -135,10 +130,11 @@ fn count(arrow: IconName, count: u32, color: Hsla) -> impl IntoElement {
 
 impl Render for BottomPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let icon = if *self.sidebar_visible.read(cx) {
-            SidebarIcon::Visible
+        // Tabler icons: `layout-sidebar` (filled) and `layout-sidebar-inactive`.
+        let sidebar_icon = if *self.sidebar_visible.read(cx) {
+            "icons/layout-sidebar-filled.svg"
         } else {
-            SidebarIcon::Hidden
+            "icons/layout-sidebar-inactive.svg"
         };
 
         div()
@@ -155,56 +151,40 @@ impl Render for BottomPanel {
                 div()
                     .flex_none()
                     .debug_selector(|| TOGGLE_SIDEBAR_BUTTON.to_string())
-                    .child(
-                        Button::new(TOGGLE_SIDEBAR_BUTTON)
-                            .ghost()
-                            .small()
-                            .icon(icon)
-                            .accessibility_label("Toggle sidebar")
-                            .tooltip_with_action("Toggle sidebar", &ToggleLeftSidebar, None)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(ToggleLeftSidebar.boxed_clone(), cx);
-                            }),
-                    ),
+                    .child(status_button(
+                        TOGGLE_SIDEBAR_BUTTON,
+                        Icon::default().path(sidebar_icon),
+                        "Toggle sidebar",
+                        ToggleLeftSidebar,
+                    )),
             )
             .child(div().flex_none().child(self.git_status(cx)))
             .child(div().flex_1())
             .child(
-                Button::new("toggle-agent-panel")
-                    .debug_selector(|| "toggle-agent-panel".into())
-                    .ghost()
-                    .small()
-                    .icon(Icon::default().path("icons/sparkles.svg"))
-                    .label("Agent")
-                    .selected(*self.agent_panel_visible.read(cx))
-                    .accessibility_label("Agent")
-                    .tooltip_with_action("Agent", &ToggleAgentPanel, None)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(ToggleAgentPanel.boxed_clone(), cx);
-                    }),
+                status_button(
+                    "toggle-agent-panel",
+                    Icon::default().path("icons/sparkles.svg"),
+                    "Agent",
+                    ToggleAgentPanel,
+                )
+                .debug_selector(|| "toggle-agent-panel".into())
+                .label("Agent")
+                .selected(*self.agent_panel_visible.read(cx)),
             )
             .child(
-                Button::new("open-cookies")
-                    .debug_selector(|| "open-cookies".into())
-                    .ghost()
-                    .small()
-                    .icon(Icon::default().path("icons/cookie.svg"))
-                    .accessibility_label("Cookies")
-                    .tooltip_with_action("Cookies", &OpenCookies, None)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(OpenCookies.boxed_clone(), cx);
-                    }),
+                status_button(
+                    "open-cookies",
+                    Icon::default().path("icons/cookie.svg"),
+                    "Cookies",
+                    OpenCookies,
+                )
+                .debug_selector(|| "open-cookies".into()),
             )
-            .child(
-                Button::new("open-settings")
-                    .ghost()
-                    .small()
-                    .icon(gpui_kit::component::IconName::Settings2)
-                    .accessibility_label("Settings")
-                    .tooltip_with_action("Settings", &OpenSettings, None)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(OpenSettings.boxed_clone(), cx);
-                    }),
-            )
+            .child(status_button(
+                "open-settings",
+                IconName::Settings2,
+                "Settings",
+                OpenSettings,
+            ))
     }
 }

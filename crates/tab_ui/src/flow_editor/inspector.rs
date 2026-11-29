@@ -1,14 +1,15 @@
 use std::{sync::Arc, time::Duration};
 
 use flow::{
-    Block, BlockKind, BlockRun, BlockType, DisplayFormat, Field, Flow, StartInput, TemplateFormat,
+    Block, BlockKind, BlockRun, BlockType, Connection, DisplayFormat, Field, Flow, StartInput,
+    TemplateFormat,
 };
-use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
+use gpui_kit::base::input::DiagnosticSeverity;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Editor, EditorState, Input, InputEvent, InputState, Position},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     switch::Switch,
     v_flex,
 };
@@ -17,7 +18,10 @@ use request_eagle_theme::method_label;
 use serde_json::Value;
 
 use super::{
-    CreateHttpRequest, FlowEditor, blocks, editor::FlowRequest, preview, run::format_duration,
+    CreateHttpRequest, FlowEditor, blocks,
+    editor::FlowRequest,
+    picker, preview,
+    run::{self, format_duration},
 };
 
 /// How long the FQL preview waits for typing to pause before evaluating.
@@ -56,6 +60,143 @@ pub(super) enum List {
     Outputs,
 }
 
+impl List {
+    fn meta(self) -> (&'static str, Option<&'static str>, &'static str) {
+        match self {
+            Self::Variables => (
+                "Variables",
+                Some("Each is an input; FQL reads it by name, such as value1.body."),
+                "Add variable",
+            ),
+            Self::Conditions => ("Conditions", None, "Add condition"),
+            Self::Fields => (
+                "Fields",
+                Some(
+                    "Each key is an input. Without a connection it holds its value, read as JSON when it is JSON.",
+                ),
+                "Add field",
+            ),
+            Self::Items => ("Items", None, "Add item"),
+            Self::Outputs => (
+                "Outputs",
+                Some("What runs return under each name, such as from the CLI."),
+                "Add output",
+            ),
+        }
+    }
+}
+
+/// `(setting, label, placeholder, code_language, note)` for a block's primary editor.
+type FieldSpec = (
+    Setting,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+/// Static inspector descriptor for a block's primary editor, shared by
+/// `build_inspector` and `render_inspector`.
+fn primary_spec(kind: &BlockKind) -> Option<FieldSpec> {
+    Some(match kind {
+        BlockKind::Start { .. } => (
+            Setting::StartInput,
+            "Input",
+            "{\"key\": \"value\"}",
+            Some("json"),
+            Some(
+                "JSON the Start block sends when you run the flow here. Input that is not valid JSON is sent as text. The CLI can send other input.",
+            ),
+        ),
+        BlockKind::Evaluate { .. } => (
+            Setting::Expression,
+            "Expression",
+            "value1.body.items[status = 'active'].id",
+            Some("text"),
+            Some("FQL, the JSONata-based language of Postman Flows."),
+        ),
+        BlockKind::If { .. } => (
+            Setting::Condition(0),
+            "Condition",
+            "value1.http.status = 200",
+            Some("text"),
+            Some("Data goes out of Then when this is true, of Else otherwise."),
+        ),
+        BlockKind::Validate { .. } => (
+            Setting::Schema,
+            "JSON Schema",
+            "{\"type\": \"object\"}",
+            Some("json"),
+            None,
+        ),
+        BlockKind::Delay { .. } => (
+            Setting::Milliseconds,
+            "Milliseconds",
+            "Milliseconds",
+            None,
+            None,
+        ),
+        BlockKind::String { .. } => (Setting::Text, "Value", "Text", Some("text"), None),
+        BlockKind::Number { .. } => (Setting::Number, "Value", "0", None, None),
+        BlockKind::Date { .. } => (
+            Setting::Date,
+            "ISO 8601 date",
+            "2024-05-01T09:30:00Z",
+            None,
+            None,
+        ),
+        BlockKind::Select { .. } => (
+            Setting::Path,
+            "Path",
+            "body.items.0.id",
+            None,
+            Some(
+                "Dotted keys and list indexes, such as body.items.0.id. Empty selects everything.",
+            ),
+        ),
+        BlockKind::Template { .. } => (
+            Setting::Template,
+            "Template",
+            "Hello {{value1}}",
+            Some("text"),
+            Some("{{name}} fills in a variable; {{#list}}…{{/list}} repeats for each item."),
+        ),
+        BlockKind::SetVariable { .. } | BlockKind::GetVariable { .. } => {
+            (Setting::Name, "Name", "Variable name", None, None)
+        }
+        BlockKind::Note { .. } => (
+            Setting::Note,
+            "Text",
+            "Write a note",
+            Some("text"),
+            Some(
+                "The first line is its heading. Drag its corner to frame blocks; they move with it.",
+            ),
+        ),
+        _ => return None,
+    })
+}
+
+/// Initial editor text for the block's primary setting.
+fn primary_value(kind: &BlockKind) -> String {
+    match kind {
+        BlockKind::Start { input: s }
+        | BlockKind::Evaluate { expression: s, .. }
+        | BlockKind::If { condition: s, .. }
+        | BlockKind::Validate { schema: s }
+        | BlockKind::String { value: s }
+        | BlockKind::Date { value: s }
+        | BlockKind::Select { path: s }
+        | BlockKind::Template { template: s, .. }
+        | BlockKind::SetVariable { name: s }
+        | BlockKind::GetVariable { name: s }
+        | BlockKind::Note { text: s, .. } => s.clone(),
+        BlockKind::Delay { milliseconds } => milliseconds.to_string(),
+        BlockKind::Number { value } => value.to_string(),
+        _ => String::new(),
+    }
+}
+
 enum Editing {
     Line(Entity<InputState>),
     Code(Entity<EditorState>),
@@ -71,6 +212,7 @@ impl Editing {
 }
 
 /// The settings and last run of the selected block.
+#[derive(Default)]
 pub(super) struct Inspector {
     pub block: String,
     editors: Vec<(Setting, Editing)>,
@@ -117,26 +259,24 @@ impl Inspector {
 }
 
 impl FlowEditor {
+    fn inspector_for(&mut self, id: &str) -> Option<&mut Inspector> {
+        self.inspector
+            .as_mut()
+            .filter(|inspector| inspector.block == id)
+    }
+
     /// Show the settings of the selected block, when one block is selected.
     pub(super) fn sync_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = match self.selection.as_slice() {
-            [id] => Some(id.clone()),
-            _ => None,
-        };
-
-        match selected {
-            Some(id)
-                if self
-                    .inspector
-                    .as_ref()
-                    .is_some_and(|inspector| inspector.block == id) => {}
-            Some(id) => {
+        match self.selection.as_slice() {
+            [id] if self.inspector.as_ref().is_some_and(|i| i.block == *id) => {}
+            [id] => {
+                let id = id.clone();
                 self.inspector = Some(self.build_inspector(&id, window, cx));
                 self.update_preview(&id, cx);
                 // The inspector may open over the block.
                 self.pending_reveal = Some(id);
             }
-            None => self.inspector = None,
+            _ => self.inspector = None,
         }
     }
 
@@ -150,11 +290,7 @@ impl FlowEditor {
         cx: &mut Context<Self>,
     ) {
         let view = Some(self.run_view(&run, window, cx));
-        if let Some(inspector) = self
-            .inspector
-            .as_mut()
-            .filter(|inspector| inspector.block == id)
-        {
+        if let Some(inspector) = self.inspector_for(id) {
             inspector.run = view;
             inspector.chosen_run = Some((at, Some(run)));
         }
@@ -163,11 +299,7 @@ impl FlowEditor {
 
     /// Show that the data of a run chosen in the run log was let go.
     pub(super) fn show_released(&mut self, id: &str, at: Duration, cx: &mut Context<Self>) {
-        if let Some(inspector) = self
-            .inspector
-            .as_mut()
-            .filter(|inspector| inspector.block == id)
-        {
+        if let Some(inspector) = self.inspector_for(id) {
             inspector.run = None;
             inspector.chosen_run = Some((at, None));
         }
@@ -176,11 +308,7 @@ impl FlowEditor {
 
     /// Show the latest run in the inspector.
     pub(super) fn refresh_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self
-            .inspector
-            .as_ref()
-            .map(|inspector| inspector.block.clone())
-        else {
+        let Some(id) = self.inspector.as_ref().map(|i| i.block.clone()) else {
             return;
         };
 
@@ -215,35 +343,10 @@ impl FlowEditor {
     ) -> Inspector {
         let mut inspector = Inspector {
             block: id.to_owned(),
-            editors: Vec::new(),
-            request_search: None,
-            preview: None,
-            preview_task: None,
-            run: None,
-            chosen_run: None,
-            choosing_request: false,
-            errors: Vec::new(),
-            start_input: None,
-            _subscriptions: Vec::new(),
+            ..Inspector::default()
         };
         let Some(block) = self.flow.block(id).cloned() else {
             return inspector;
-        };
-
-        let mut line = |setting: Setting,
-                        value: &str,
-                        placeholder: &str,
-                        window: &mut Window,
-                        cx: &mut Context<Self>| {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(placeholder.to_owned())
-                    .default_value(value.to_owned())
-            });
-            inspector
-                ._subscriptions
-                .push(subscribe_line(&input, id, setting, cx));
-            inspector.editors.push((setting, Editing::Line(input)));
         };
 
         // An HTTP Request block goes by its request's name until titled.
@@ -254,176 +357,131 @@ impl FlowEditor {
             },
             cx,
         );
-        line(
+        let mut specs: Vec<(Setting, String, &str, Option<&'static str>)> = vec![(
             Setting::Title,
-            block.title.as_deref().unwrap_or_default(),
+            block.title.clone().unwrap_or_default(),
             &untitled,
-            window,
-            cx,
-        );
+            None,
+        )];
+        fn push_list(
+            specs: &mut Vec<(Setting, String, &str, Option<&'static str>)>,
+            items: &[String],
+            setting: fn(usize) -> Setting,
+            placeholder: &'static str,
+            lang: Option<&'static str>,
+        ) {
+            specs.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (setting(i), s.clone(), placeholder, lang)),
+            );
+        }
 
         if let Some(variables) = block.kind.variables() {
-            for (index, variable) in variables.iter().enumerate() {
-                line(
-                    Setting::Variable(index),
-                    variable,
-                    "Variable name",
-                    window,
-                    cx,
-                );
-            }
+            push_list(
+                &mut specs,
+                variables,
+                Setting::Variable,
+                "Variable name",
+                None,
+            );
+        }
+
+        if let Some((setting, _, placeholder, language, _)) = primary_spec(&block.kind) {
+            specs.push((setting, primary_value(&block.kind), placeholder, language));
         }
 
         match &block.kind {
-            BlockKind::Delay { milliseconds } => line(
-                Setting::Milliseconds,
-                &milliseconds.to_string(),
-                "Milliseconds",
-                window,
-                cx,
-            ),
-            BlockKind::Number { value } => {
-                line(Setting::Number, &value.to_string(), "0", window, cx)
+            BlockKind::HttpRequest { .. } => {
+                let search =
+                    cx.new(|cx| InputState::new(window, cx).placeholder("Search saved requests"));
+                inspector._subscriptions.push(cx.subscribe(
+                    &search,
+                    |_, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    },
+                ));
+                inspector.request_search = Some(search);
             }
-            BlockKind::Date { value } => {
-                line(Setting::Date, value, "2024-05-01T09:30:00Z", window, cx)
-            }
-            BlockKind::Select { path } => line(Setting::Path, path, "body.items.0.id", window, cx),
-            BlockKind::SetVariable { name } | BlockKind::GetVariable { name } => {
-                line(Setting::Name, name, "Variable name", window, cx)
+            BlockKind::Condition { conditions, .. } => {
+                push_list(
+                    &mut specs,
+                    conditions,
+                    Setting::Condition,
+                    "value1 > 10",
+                    Some("text"),
+                );
             }
             BlockKind::Record { fields } => {
-                for (index, field) in fields.iter().enumerate() {
-                    line(Setting::FieldKey(index), &field.key, "Key", window, cx);
-                    line(
-                        Setting::FieldValue(index),
-                        &field.value,
+                for (i, field) in fields.iter().enumerate() {
+                    specs.push((Setting::FieldKey(i), field.key.clone(), "Key", None));
+                    specs.push((
+                        Setting::FieldValue(i),
+                        field.value.clone(),
                         "Default value",
-                        window,
-                        cx,
-                    );
+                        None,
+                    ));
                 }
             }
             BlockKind::List { items } => {
-                for (index, item) in items.iter().enumerate() {
-                    line(Setting::Item(index), item, "Default value", window, cx);
-                }
+                push_list(&mut specs, items, Setting::Item, "Default value", None)
             }
             BlockKind::Output { names } => {
-                for (index, name) in names.iter().enumerate() {
-                    line(Setting::Output(index), name, "Output name", window, cx);
-                }
+                push_list(&mut specs, names, Setting::Output, "Output name", None)
             }
             _ => {}
         }
 
-        let mut code = |setting: Setting,
-                        value: &str,
-                        language: &str,
-                        placeholder: &str,
-                        window: &mut Window,
-                        cx: &mut Context<Self>| {
-            let editor = cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language(language.to_owned())
-                    .line_number(false)
-                    .folding(false)
-                    .soft_wrap(true)
-                    .placeholder(placeholder.to_owned())
-                    .default_value(value.to_owned())
-            });
-            inspector
-                ._subscriptions
-                .push(subscribe_code(&editor, id, setting, cx));
-            inspector.editors.push((setting, Editing::Code(editor)));
-        };
-
-        match &block.kind {
-            BlockKind::Start { input } => code(
-                Setting::StartInput,
-                input,
-                "json",
-                "{\"key\": \"value\"}",
-                window,
-                cx,
-            ),
-            BlockKind::Evaluate { expression, .. } => code(
-                Setting::Expression,
-                expression,
-                "text",
-                "value1.body.items[status = 'active'].id",
-                window,
-                cx,
-            ),
-            BlockKind::If { condition, .. } => code(
-                Setting::Condition(0),
-                condition,
-                "text",
-                "value1.http.status = 200",
-                window,
-                cx,
-            ),
-            BlockKind::Condition { conditions, .. } => {
-                for (index, condition) in conditions.iter().enumerate() {
-                    code(
-                        Setting::Condition(index),
-                        condition,
-                        "text",
-                        "value1 > 10",
-                        window,
+        for (setting, value, placeholder, language) in specs {
+            match language {
+                None => {
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(placeholder.to_owned())
+                            .default_value(value)
+                    });
+                    inspector._subscriptions.push(subscribe_setting(
+                        &input,
+                        id,
+                        setting,
+                        |input: &InputState| input.value().to_string(),
                         cx,
-                    );
+                    ));
+                    inspector.editors.push((setting, Editing::Line(input)));
+                }
+                Some(language) => {
+                    let editor = cx.new(|cx| {
+                        EditorState::new(window, cx)
+                            .language(language.to_owned())
+                            .line_number(false)
+                            .folding(false)
+                            .soft_wrap(true)
+                            .placeholder(placeholder.to_owned())
+                            .default_value(value)
+                    });
+                    inspector._subscriptions.push(subscribe_setting(
+                        &editor,
+                        id,
+                        setting,
+                        |editor: &EditorState| editor.value().to_string(),
+                        cx,
+                    ));
+                    inspector.editors.push((setting, Editing::Code(editor)));
                 }
             }
-            BlockKind::Validate { schema } => code(
-                Setting::Schema,
-                schema,
-                "json",
-                "{\"type\": \"object\"}",
-                window,
-                cx,
-            ),
-            BlockKind::String { value } => code(Setting::Text, value, "text", "Text", window, cx),
-            BlockKind::Template { template, .. } => code(
-                Setting::Template,
-                template,
-                "text",
-                "Hello {{value1}}",
-                window,
-                cx,
-            ),
-            BlockKind::Note { text, .. } => {
-                code(Setting::Note, text, "text", "Write a note", window, cx)
-            }
-            _ => {}
         }
 
         if let BlockKind::Start { input } = &block.kind {
-            let status = StartInput::check(input);
-            if let Some(Editing::Code(editor)) = inspector.editor(Setting::StartInput) {
-                underline_start_input(editor, &status, cx);
-            }
-            inspector.start_input = Some(status);
-        }
-
-        if matches!(block.kind, BlockKind::HttpRequest { .. }) {
-            let search =
-                cx.new(|cx| InputState::new(window, cx).placeholder("Search saved requests"));
-            inspector
-                ._subscriptions
-                .push(cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                }));
-            inspector.request_search = Some(search);
+            sync_start_input(&mut inspector, input, cx);
         }
 
         inspector.run = self.last_run_view(id, window, cx);
         inspector
     }
 
-    /// A read-only view of the block's last run.
     fn last_run_view(
         &self,
         id: &str,
@@ -441,19 +499,19 @@ impl FlowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
-        let object = |values: &[(String, std::sync::Arc<Value>)]| {
-            Value::Object(
-                values
-                    .iter()
-                    .map(|(name, value)| (name.clone(), (**value).clone()))
-                    .collect(),
-            )
+        let object = |values: &[(String, Arc<Value>)]| -> Value {
+            values
+                .iter()
+                .map(|(name, value)| (name.clone(), (**value).clone()))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
         };
         // What a block sent matters most, so it comes first. Large responses
         // would make the view slow to lay out.
-        let mut shown = serde_json::Map::new();
-        shown.insert("outputs".to_owned(), object(&run.outputs));
-        shown.insert("inputs".to_owned(), object(&run.inputs));
+        let shown = serde_json::Map::from_iter([
+            ("outputs".to_owned(), object(&run.outputs)),
+            ("inputs".to_owned(), object(&run.inputs)),
+        ]);
         let text = preview::json(&Value::Object(shown), true, 256 * 1024);
 
         cx.new(|cx| {
@@ -472,11 +530,7 @@ impl FlowEditor {
     /// while, so it happens in the background once typing pauses.
     fn update_preview(&mut self, id: &str, cx: &mut Context<Self>) {
         let job = self.preview_input(id);
-        let Some(inspector) = self
-            .inspector
-            .as_mut()
-            .filter(|inspector| inspector.block == id)
-        else {
+        let Some(inspector) = self.inspector_for(id) else {
             return;
         };
 
@@ -507,11 +561,7 @@ impl FlowEditor {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if let Some(inspector) = this
-                    .inspector
-                    .as_mut()
-                    .filter(|inspector| inspector.block == id)
-                {
+                if let Some(inspector) = this.inspector_for(&id) {
                     inspector.preview = Some(preview);
                     cx.notify();
                 }
@@ -536,11 +586,7 @@ impl FlowEditor {
             Ok(expression) => expression,
             Err(error) => return Some(Err(error.to_string())),
         };
-        let run = self
-            .run
-            .blocks
-            .get(id)
-            .and_then(|status| status.last.as_ref())?;
+        let run = self.run.blocks.get(id)?.last.as_ref()?;
         let input = Value::Object(
             run.inputs
                 .iter()
@@ -569,11 +615,7 @@ impl FlowEditor {
         let id = id.to_owned();
         let error = invalid(&self.flow, &id, setting, &value);
 
-        if let Some(inspector) = self
-            .inspector
-            .as_mut()
-            .filter(|inspector| inspector.block == id)
-        {
+        if let Some(inspector) = self.inspector_for(&id) {
             inspector.errors.retain(|(other, _)| *other != setting);
             if let Some(error) = &error {
                 inspector.errors.push((setting, error.clone()));
@@ -586,29 +628,17 @@ impl FlowEditor {
 
         self.edit(key, |flow| apply(flow, &id, setting, value), cx);
         if setting == Setting::StartInput {
-            self.update_start_input(&id, cx);
+            if let Some(BlockKind::Start { input }) = self.flow.block(&id).map(|b| &b.kind) {
+                let input = input.clone();
+                if let Some(inspector) = self.inspector_for(&id) {
+                    sync_start_input(inspector, &input, cx);
+                }
+            }
         } else if matches!(
             setting,
             Setting::Expression | Setting::Condition(_) | Setting::Variable(_)
         ) {
             self.update_preview(&id, cx);
-        }
-    }
-
-    fn update_start_input(&mut self, id: &str, cx: &mut Context<Self>) {
-        let status = match self.flow.block(id).map(|block| &block.kind) {
-            Some(BlockKind::Start { input }) => StartInput::check(input),
-            _ => return,
-        };
-        if let Some(inspector) = self
-            .inspector
-            .as_mut()
-            .filter(|inspector| inspector.block == id)
-        {
-            if let Some(Editing::Code(editor)) = inspector.editor(Setting::StartInput) {
-                underline_start_input(editor, &status, cx);
-            }
-            inspector.start_input = Some(status);
         }
     }
 
@@ -629,21 +659,6 @@ impl FlowEditor {
             },
             cx,
         );
-    }
-
-    /// Show a Display block's data another way, redrawing what it shows
-    /// without running the flow again.
-    fn set_display_format(&mut self, id: &str, format: DisplayFormat, cx: &mut Context<Self>) {
-        self.set_kind(
-            id,
-            |kind| {
-                if let BlockKind::Display { format: current } = kind {
-                    *current = format;
-                }
-            },
-            cx,
-        );
-        self.refresh_displays();
     }
 
     /// Add an entry to one of a block's lists, or remove one, keeping the
@@ -676,77 +691,7 @@ impl FlowEditor {
             .gap_3();
 
         if let Some(connection) = &self.selected_connection {
-            let title = |id: &str| {
-                self.flow
-                    .block(id)
-                    .map(|block| self.block_title(block, cx))
-                    .unwrap_or_default()
-            };
-            let connection = connection.clone();
-            // What the connection carried last, if its output sent.
-            let carried = self
-                .run
-                .blocks
-                .get(&connection.from)
-                .and_then(|status| status.outputs.get(&connection.output))
-                .map(|value| preview::pretty(value));
-            return Some(
-                panel
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(section_title("Connection")))
-                            .child(
-                                Button::new("flow-delete-connection")
-                                    .debug_selector(|| "flow-delete-connection".into())
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(Icon::default().path("icons/trash.svg"))
-                                    .accessibility_label("Delete connection")
-                                    .tooltip("Delete connection")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.delete_selection(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .text_sm()
-                            .child(format!(
-                                "From {} · {}",
-                                title(&connection.from),
-                                blocks::port_label(&connection.output.clone().into())
-                            ))
-                            .child(format!(
-                                "To {} · {}",
-                                title(&connection.to),
-                                blocks::port_label(&connection.input.clone().into())
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(section_title("Last value"))
-                            .child(match carried {
-                                Some(value) => div()
-                                    .debug_selector(|| "flow-connection-value".into())
-                                    .p_2()
-                                    .max_h(rems(24.))
-                                    .overflow_hidden()
-                                    .rounded(theme.radius_tokens().md)
-                                    .bg(theme.muted)
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
-                                    .child(value),
-                                None => div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Nothing went through it in the last run."),
-                            }),
-                    )
-                    .into_any_element(),
-            );
+            return Some(self.render_connection_inspector(panel, connection, cx));
         }
 
         if self.selection.len() > 1 {
@@ -786,113 +731,84 @@ impl FlowEditor {
         let block_type = block.kind.block_type();
         let id = block.id.clone();
 
-        let field =
-            |setting: Setting| -> Option<AnyElement> {
-                match inspector.editor(setting)? {
-                    Editing::Line(input) => {
-                        let error = inspector
-                            .errors
-                            .iter()
-                            .find(|(other, _)| *other == setting)
-                            .map(|(_, error)| error.clone());
-                        Some(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(Input::new(input))
-                                .children(error.map(|error| {
-                                    div().text_xs().text_color(theme.danger).child(error)
-                                }))
-                                .into_any_element(),
+        let field = |setting: Setting| -> Option<AnyElement> {
+            match inspector.editor(setting)? {
+                Editing::Line(input) => Some(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(Input::new(input))
+                        .children(
+                            inspector
+                                .errors
+                                .iter()
+                                .find(|(other, _)| *other == setting)
+                                .map(|(_, error)| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.danger)
+                                        .child(error.clone())
+                                }),
                         )
-                    }
-                    Editing::Code(editor) => Some(
-                        div()
-                            .h(code_height(setting, &editor.read(cx).value()))
-                            .rounded(theme.radius_tokens().md)
-                            .border_1()
-                            .border_color(theme.border)
-                            .overflow_hidden()
-                            .child(Editor::new(editor).h_full().bordered(false).text_sm())
-                            .into_any_element(),
-                    ),
-                }
-            };
+                        .into_any_element(),
+                ),
+                Editing::Code(editor) => Some(
+                    code_editor_box(
+                        code_height(setting, &editor.read(cx).value()),
+                        Editor::new(editor).text_sm(),
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
+            }
+        };
+        let simple_list = |list: List, len: usize, setting: fn(usize) -> Setting| {
+            list_section(&id, list, len, |i, r| list_row(field(setting(i)), r), cx)
+        };
 
-        let mut panel =
-            panel
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Icon::default()
-                                .path(blocks::icon(block_type))
-                                .size_4()
-                                .text_color(blocks::color(block_type, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(block_type.name()),
-                        )
-                        .child(
-                            Button::new("flow-delete-block")
-                                .debug_selector(|| "flow-delete-block".into())
-                                .xsmall()
-                                .ghost()
-                                .icon(Icon::default().path("icons/trash.svg"))
-                                .accessibility_label("Delete block")
-                                .tooltip("Delete block")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.delete_selection(window, cx)
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(block_type.description()),
-                )
-                // A Note's first line is its heading, so it needs no title.
-                .when(block_type != BlockType::Note, |this| {
-                    this.child(labeled("Title", field(Setting::Title)))
-                });
-
-        if let Some(variables) = block.kind.variables() {
-            let rows = (0..variables.len()).map(|index| {
-                list_row(
-                    field(Setting::Variable(index)),
-                    remove_button(&id, List::Variables, index, cx),
-                )
-            });
-            panel = panel.child(
-                v_flex()
-                    .gap_1()
-                    .child(section_title("Variables"))
+        let mut panel = panel
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::default()
+                            .path(blocks::icon(block_type))
+                            .size_4()
+                            .text_color(blocks::color(block_type, cx)),
+                    )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Each is an input; FQL reads it by name, such as value1.body."),
+                            .flex_1()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(block_type.name()),
                     )
-                    .children(rows)
-                    .child(add_button(&id, List::Variables, "Add variable", cx)),
-            );
+                    .child(delete_button("flow-delete-block", "Delete block", cx)),
+            )
+            .child(muted_note(block_type.description(), cx))
+            // A Note's first line is its heading, so it needs no title.
+            .when(block_type != BlockType::Note, |this| {
+                this.child(labeled("Title", field(Setting::Title)))
+            });
+
+        if let Some(variables) = block.kind.variables() {
+            panel = panel.child(simple_list(
+                List::Variables,
+                variables.len(),
+                Setting::Variable,
+            ));
         }
 
-        panel = match &block.kind {
-            BlockKind::Start { .. } => panel.child(
-                v_flex()
-                    .gap_1()
-                    .child(section_title("Input"))
-                    .children(field(Setting::StartInput))
-                    .when_some(
-                        inspector.start_input.as_ref().and_then(start_input_notice),
-                        |this, notice| {
+        if let Some((setting, label, _, _, note)) = primary_spec(&block.kind) {
+            let notice = (setting == Setting::StartInput)
+                .then(|| inspector.start_input.as_ref().and_then(start_input_notice))
+                .flatten();
+            let show_preview = matches!(setting, Setting::Expression | Setting::Condition(_));
+            panel = panel
+                .child(
+                    labeled(label, field(setting))
+                        .when_some(notice, |this, notice| {
                             this.child(
                                 div()
                                     .debug_selector(|| "flow-start-input-notice".into())
@@ -900,62 +816,65 @@ impl FlowEditor {
                                     .text_color(theme.warning)
                                     .child(notice),
                             )
-                        },
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("JSON the Start block sends when you run the flow here. Input that is not valid JSON is sent as text. The CLI can send other input."),
-                    ),
-            ),
+                        })
+                        .when_some(note, |this, note| this.child(muted_note(note, cx))),
+                )
+                .when(show_preview, |this| {
+                    this.children(self.preview_element(inspector, cx))
+                });
+        }
+
+        panel = match &block.kind {
             BlockKind::HttpRequest { request } => panel
                 .when(blocks::http_runs_on_start_at(&self.flow, index), |this| {
                     this.child(auto_start_hint(cx))
                 })
                 .child(self.request_chooser(&id, request, inspector, cx)),
-            BlockKind::Evaluate { .. } => panel
-                .child(labeled_note("Expression", field(Setting::Expression), "FQL, the JSONata-based language of Postman Flows.", cx))
-                .child(self.preview_element(inspector, cx)),
-            BlockKind::If { .. } => panel
-                .child(labeled_note("Condition", field(Setting::Condition(0)), "Data goes out of Then when this is true, of Else otherwise.", cx))
-                .child(self.preview_element(inspector, cx)),
-            BlockKind::Condition { conditions, .. } => panel.child(
-                v_flex()
-                    .gap_1()
-                    .child(section_title("Conditions"))
-                    .children((0..conditions.len()).map(|index| {
-                        v_flex()
-                            .gap_1()
-                            .child(list_row(
-                                Some(div().text_xs().child(format!("Condition {}", index + 1)).into_any_element()),
-                                remove_button(&id, List::Conditions, index, cx),
-                            ))
-                            .children(field(Setting::Condition(index)))
-                    }))
-                    .child(add_button(&id, List::Conditions, "Add condition", cx)),
-            ),
-            BlockKind::Validate { .. } => panel.child(labeled("JSON Schema", field(Setting::Schema))),
-            BlockKind::Delay { .. } => panel.child(labeled("Milliseconds", field(Setting::Milliseconds))),
-            BlockKind::Display { format } => panel.child(labeled(
-                "Format",
-                Some(
-                    h_flex()
+            BlockKind::Condition { conditions, .. } => panel.child(list_section(
+                &id,
+                List::Conditions,
+                conditions.len(),
+                |i, remove| {
+                    v_flex()
                         .gap_1()
-                        .children(DisplayFormat::ALL.into_iter().map(|option| {
-                            let id = id.clone();
-                            Button::new(SharedString::from(format!("display-format-{}", option.label())))
-                                .selected(*format == option)
-                                .label(option.label())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_display_format(&id, option, cx);
-                                }))
-                        }))
-                        .into_any_element(),
-                ),
+                        .child(list_row(
+                            Some(
+                                div()
+                                    .text_xs()
+                                    .child(format!("Condition {}", i + 1))
+                                    .into_any_element(),
+                            ),
+                            remove,
+                        ))
+                        .children(field(Setting::Condition(i)))
+                        .into_any_element()
+                },
+                cx,
             )),
-            BlockKind::String { .. } => panel.child(labeled("Value", field(Setting::Text))),
-            BlockKind::Number { .. } => panel.child(labeled("Value", field(Setting::Number))),
+            BlockKind::Display { format } => {
+                let id = id.clone();
+                panel.child(labeled(
+                    "Format",
+                    Some(toggle_group(
+                        "display-format",
+                        DisplayFormat::ALL.map(|option| (option, option.label())),
+                        *format,
+                        move |this, option, cx| {
+                            this.set_kind(
+                                &id,
+                                |kind| {
+                                    if let BlockKind::Display { format } = kind {
+                                        *format = option;
+                                    }
+                                },
+                                cx,
+                            );
+                            this.refresh_displays();
+                        },
+                        cx,
+                    )),
+                ))
+            }
             BlockKind::Boolean { value } => {
                 let id = id.clone();
                 let checked = *value;
@@ -964,200 +883,188 @@ impl FlowEditor {
                         .checked(checked)
                         .label(if checked { "True" } else { "False" })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_kind(&id, |kind| {
-                                if let BlockKind::Boolean { value } = kind {
-                                    *value = !*value;
-                                }
-                            }, cx);
+                            this.set_kind(
+                                &id,
+                                |kind| {
+                                    if let BlockKind::Boolean { value } = kind {
+                                        *value = !*value;
+                                    }
+                                },
+                                cx,
+                            );
                         })),
                 )
             }
-            BlockKind::Date { .. } => panel.child(labeled("ISO 8601 date", field(Setting::Date))),
-            BlockKind::Select { .. } => panel.child(labeled_note(
-                "Path",
-                field(Setting::Path),
-                "Dotted keys and list indexes, such as body.items.0.id. Empty selects everything.",
-                cx,
-            )),
-            BlockKind::Record { fields } => panel.child(
-                v_flex()
-                    .gap_1()
-                    .child(section_title("Fields"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Each key is an input. Without a connection it holds its value, read as JSON when it is JSON."),
-                    )
-                    .children((0..fields.len()).map(|index| {
-                        list_row(
-                            Some(
-                                h_flex()
-                                    .gap_1()
-                                    .children(field(Setting::FieldKey(index)))
-                                    .children(field(Setting::FieldValue(index)))
-                                    .into_any_element(),
-                            ),
-                            remove_button(&id, List::Fields, index, cx),
-                        )
-                    }))
-                    .child(add_button(&id, List::Fields, "Add field", cx)),
-            ),
-            BlockKind::List { items } => panel.child(
-                v_flex()
-                    .gap_1()
-                    .child(section_title("Items"))
-                    .children((0..items.len()).map(|index| {
-                        list_row(field(Setting::Item(index)), remove_button(&id, List::Items, index, cx))
-                    }))
-                    .child(add_button(&id, List::Items, "Add item", cx)),
-            ),
-            BlockKind::Template { format, .. } => {
-                let format = *format;
-                panel
-                    .child(labeled_note(
-                        "Template",
-                        field(Setting::Template),
-                        "{{name}} fills in a variable; {{#list}}…{{/list}} repeats for each item.",
-                        cx,
-                    ))
-                    .child(labeled(
-                        "Sends",
+            BlockKind::Record { fields } => panel.child(list_section(
+                &id,
+                List::Fields,
+                fields.len(),
+                |i, remove| {
+                    list_row(
                         Some(
                             h_flex()
                                 .gap_1()
-                                .children([(TemplateFormat::Text, "Text"), (TemplateFormat::Json, "JSON")].map(|(option, label)| {
-                                    let id = id.clone();
-                                    Button::new(SharedString::from(format!("template-format-{label}")))
-                                        .selected(format == option)
-                                        .label(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_kind(&id, |kind| {
-                                                if let BlockKind::Template { format, .. } = kind {
-                                                    *format = option;
-                                                }
-                                            }, cx);
-                                        }))
-                                }))
+                                .children(field(Setting::FieldKey(i)))
+                                .children(field(Setting::FieldValue(i)))
                                 .into_any_element(),
                         ),
-                    ))
-            }
-            BlockKind::SetVariable { .. } | BlockKind::GetVariable { .. } => {
-                panel.child(labeled("Name", field(Setting::Name)))
-            }
-            BlockKind::Output { names } => panel.child(
-                v_flex()
-                    .gap_1()
-                    .child(section_title("Outputs"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("What runs return under each name, such as from the CLI."),
+                        remove,
                     )
-                    .children((0..names.len()).map(|index| {
-                        list_row(field(Setting::Output(index)), remove_button(&id, List::Outputs, index, cx))
-                    }))
-                    .child(add_button(&id, List::Outputs, "Add output", cx)),
-            ),
-            BlockKind::Note { .. } => panel.child(labeled_note(
-                "Text",
-                field(Setting::Note),
-                "The first line is its heading. Drag its corner to frame blocks; they move with it.",
+                },
                 cx,
             )),
-            BlockKind::Or
-            | BlockKind::Repeat
-            | BlockKind::For
-            | BlockKind::Collect
-            | BlockKind::Log
-            | BlockKind::Null
-            | BlockKind::Now => panel,
+            BlockKind::List { items } => {
+                panel.child(simple_list(List::Items, items.len(), Setting::Item))
+            }
+            BlockKind::Template { format, .. } => {
+                let id = id.clone();
+                panel.child(labeled(
+                    "Sends",
+                    Some(toggle_group(
+                        "template-format",
+                        [
+                            (TemplateFormat::Text, "Text"),
+                            (TemplateFormat::Json, "JSON"),
+                        ],
+                        *format,
+                        move |this, option, cx| {
+                            this.set_kind(
+                                &id,
+                                |kind| {
+                                    if let BlockKind::Template { format, .. } = kind {
+                                        *format = option;
+                                    }
+                                },
+                                cx,
+                            );
+                        },
+                        cx,
+                    )),
+                ))
+            }
+            BlockKind::Output { names } => {
+                panel.child(simple_list(List::Outputs, names.len(), Setting::Output))
+            }
+            _ => panel,
         };
 
-        // The run chosen in the run log, or the last one.
-        let shown = inspector
+        Some(
+            panel
+                .children(self.render_run_section(inspector, cx))
+                .into_any_element(),
+        )
+    }
+
+    fn render_connection_inspector(
+        &self,
+        panel: Stateful<Div>,
+        connection: &Connection,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let endpoint = |prefix: &str, id: &str, port: &str| {
+            let name = self
+                .flow
+                .block(id)
+                .map(|block| self.block_title(block, cx))
+                .unwrap_or_default();
+            format!(
+                "{prefix} {name} · {}",
+                blocks::port_label(&port.to_owned().into())
+            )
+        };
+        // What the connection carried last, if its output sent.
+        let carried = self
+            .run
+            .blocks
+            .get(&connection.from)
+            .and_then(|status| status.outputs.get(&connection.output))
+            .map(|value| preview::pretty(value));
+
+        panel
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(section_title("Connection")))
+                    .child(delete_button(
+                        "flow-delete-connection",
+                        "Delete connection",
+                        cx,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .text_sm()
+                    .child(endpoint("From", &connection.from, &connection.output))
+                    .child(endpoint("To", &connection.to, &connection.input)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(section_title("Last value"))
+                    .child(match carried {
+                        Some(value) => mono_box("flow-connection-value", value, cx)
+                            .max_h(rems(24.))
+                            .overflow_hidden(),
+                        None => muted_note("Nothing went through it in the last run.", cx),
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The run chosen in the run log, or the block's last run.
+    fn render_run_section(&self, inspector: &Inspector, cx: &App) -> Option<Div> {
+        let (at, shown) = inspector
             .chosen_run
             .as_ref()
             .map(|(at, run)| (Some(*at), run.clone()))
             .or_else(|| {
                 let last = self.run.blocks.get(&inspector.block)?.last.clone()?;
                 Some((None, Some(last)))
-            });
+            })?;
 
-        Some(
-            panel
-                .when_some(shown, |this, (at, shown)| {
-                    let title = match at {
-                        Some(at) => format!("Run at {:.3}s", at.as_secs_f64()),
-                        None => "Last run".to_owned(),
-                    };
-                    let details = match (shown, inspector.run.as_ref()) {
-                        // A run that arrived since the inspector opened
-                        // shows once the flow's run ends.
-                        (Some(_), None) => return this,
-                        (Some(shown), Some(run)) => v_flex()
-                            .gap_1()
-                            .child(run_summary(&shown, cx))
-                            .child(
-                                div()
-                                    .h(rems(16.))
-                                    .rounded(theme.radius_tokens().md)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .overflow_hidden()
-                                    .child(
-                                        Editor::new(run)
-                                            .h_full()
-                                            .bordered(false)
-                                            .readonly(true)
-                                            .text_xs(),
-                                    ),
-                            )
-                            .into_any_element(),
-                        (None, _) => div()
-                            .debug_selector(|| "flow-run-released".into())
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "This run's data was let go to keep memory in check. \
-                                 Later runs keep theirs.",
-                            )
-                            .into_any_element(),
-                    };
+        let title = match at {
+            Some(at) => format!("Run at {:.3}s", at.as_secs_f64()),
+            None => "Last run".to_owned(),
+        };
+        let details = match (shown, inspector.run.as_ref()) {
+            // A run that arrived since the inspector opened shows once the flow's run ends.
+            (Some(_), None) => return None,
+            (Some(shown), Some(run)) => {
+                v_flex()
+                    .gap_1()
+                    .child(run_summary(&shown, cx))
+                    .child(code_editor_box(
+                        rems(16.),
+                        Editor::new(run).readonly(true).text_xs(),
+                        cx,
+                    ))
+            }
+            (None, _) => muted_note(
+                "This run's data was let go to keep memory in check. Later runs keep theirs.",
+                cx,
+            )
+            .debug_selector(|| "flow-run-released".into()),
+        };
 
-                    this.child(v_flex().gap_1().child(section_title(&title)).child(details))
-                })
-                .into_any_element(),
-        )
+        Some(v_flex().gap_1().child(section_title(&title)).child(details))
     }
 
-    fn preview_element(&self, inspector: &Inspector, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-
-        match &inspector.preview {
-            None => div().into_any_element(),
-            Some(Ok(result)) => v_flex()
-                .gap_1()
-                .child(section_title("Result with the last inputs"))
-                .child(
-                    div()
-                        .debug_selector(|| "flow-fql-preview".into())
-                        .p_2()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.muted)
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .child(result.clone()),
-                )
-                .into_any_element(),
-            Some(Err(error)) => div()
-                .debug_selector(|| "flow-fql-error".into())
-                .text_xs()
-                .text_color(theme.danger)
-                .child(error.clone())
-                .into_any_element(),
+    fn preview_element(&self, inspector: &Inspector, cx: &App) -> Option<Div> {
+        match inspector.preview.as_ref()? {
+            Ok(result) => Some(
+                v_flex()
+                    .gap_1()
+                    .child(section_title("Result with the last inputs"))
+                    .child(mono_box("flow-fql-preview", result.clone(), cx)),
+            ),
+            Err(error) => Some(
+                div()
+                    .debug_selector(|| "flow-fql-error".into())
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            ),
         }
     }
 
@@ -1174,14 +1081,12 @@ impl FlowEditor {
             .flatten();
 
         // Once a request is chosen, the others are listed only to change it.
-        let listing = chosen.is_none() || inspector.choosing_request;
-        let list = listing.then(|| {
+        let list = (chosen.is_none() || inspector.choosing_request).then(|| {
             let query = inspector
                 .request_search
                 .as_ref()
                 .map(|search| search.read(cx).value().to_string())
                 .unwrap_or_default();
-
             request_list(FlowRequest::all(self.collections.read(cx)), &query)
         });
         let no_saved_requests = matches!(list, Some(RequestList::NoSavedRequests));
@@ -1209,6 +1114,89 @@ impl FlowEditor {
                 }))
         });
 
+        let summary = match &chosen {
+            Some(request) => Some(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded(theme.radius_tokens().md)
+                    .bg(theme.muted)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(method_label(request.request.method.as_str(), cx))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(request.name.clone()),
+                            ),
+                    )
+                    .child(muted_note(request.request.path.clone(), cx).text_ellipsis())
+                    .child(muted_note(
+                        match flow::request_variables(&request.request, &request.collection_auth) {
+                            variables if variables.is_empty() => "No variables to fill".to_owned(),
+                            variables => format!("Inputs: {}", variables.join(", ")),
+                        },
+                        cx,
+                    )),
+            ),
+            None if !current.is_empty() || !no_saved_requests => {
+                let (color, message) = if !current.is_empty() {
+                    (theme.danger, "The chosen request is no longer saved.")
+                } else {
+                    (
+                        theme.muted_foreground,
+                        "Choose the saved request this block sends.",
+                    )
+                };
+                Some(div().text_sm().text_color(color).child(message))
+            }
+            None => None,
+        };
+
+        let results = match list {
+            Some(RequestList::NoMatches) => Some(
+                v_flex()
+                    .debug_selector(|| "flow-no-matching-requests".into())
+                    .gap_1()
+                    .py_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("No saved HTTP requests match.")
+                    .child("Try a different name, URL, or collection."),
+            ),
+            Some(RequestList::Matches(matches)) => Some(v_flex().gap_px().children(
+                matches.into_iter().enumerate().map(|(index, request)| {
+                    let block = id.to_owned();
+                    let request_id = request.id.clone();
+                    picker::request_row(
+                        "flow-request-option",
+                        index,
+                        request.id == current,
+                        &request,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let request_id = request_id.clone();
+                        this.set_kind(
+                            &block,
+                            |kind| {
+                                if let BlockKind::HttpRequest { request } = kind {
+                                    *request = request_id;
+                                }
+                            },
+                            cx,
+                        );
+                        if let Some(inspector) = &mut this.inspector {
+                            inspector.choosing_request = false;
+                        }
+                    }))
+                }),
+            )),
+            _ => None,
+        };
+
         v_flex()
             .gap_2()
             .child(
@@ -1217,143 +1205,22 @@ impl FlowEditor {
                     .child(div().flex_1().child(section_title("Request")))
                     .children(toggle),
             )
-            .children(match &chosen {
-                Some(request) => Some(
-                    v_flex()
-                        .gap_1()
-                        .p_2()
-                        .rounded(theme.radius_tokens().md)
-                        .bg(theme.muted)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(method_label(request.request.method.as_str(), cx))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(request.name.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .text_ellipsis()
-                                .child(SharedString::from(request.request.path.clone())),
-                        )
-                        .child(
-                            div().text_xs().text_color(theme.muted_foreground).child(
-                                match flow::request_variables(
-                                    &request.request,
-                                    &request.collection_auth,
-                                ) {
-                                    variables if variables.is_empty() => {
-                                        "No variables to fill".to_owned()
-                                    }
-                                    variables => format!("Inputs: {}", variables.join(", ")),
-                                },
-                            ),
-                        )
-                        .into_any_element(),
-                ),
-                None if !current.is_empty() => Some(
-                    div()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child("The chosen request is no longer saved.")
-                        .into_any_element(),
-                ),
-                None if !no_saved_requests => Some(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("Choose the saved request this block sends.")
-                        .into_any_element(),
-                ),
-                None => None,
-            })
+            .children(summary)
             .when(no_saved_requests, |this| {
                 this.child(self.empty_requests_guidance(cx))
             })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Success sends 2xx responses, Fail the others. Every variable of the request is an input; a connected value replaces its own."),
-            )
-            .when_some(list, |this, list| match list {
-                RequestList::NoSavedRequests => this,
-                RequestList::NoMatches => this
-                    .children(
-                        inspector
-                            .request_search
-                            .as_ref()
-                            .map(|search| Input::new(search).prefix(IconName::Search)),
-                    )
-                    .child(
-                        v_flex()
-                            .debug_selector(|| "flow-no-matching-requests".into())
-                            .gap_1()
-                            .py_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("No saved HTTP requests match.")
-                            .child("Try a different name, URL, or collection."),
-                    ),
-                RequestList::Matches(matches) => this
-                    .children(
-                        inspector
-                            .request_search
-                            .as_ref()
-                            .map(|search| Input::new(search).prefix(IconName::Search)),
-                    )
-                    .child(v_flex().gap_px().children(matches.into_iter().enumerate().map(
-                        |(index, request)| {
-                            let block = id.to_owned();
-                            let request_id = request.id.clone();
-                            let selected = request.id == current;
-                            h_flex()
-                                .id(("flow-request-option", index))
-                                .debug_selector(move || format!("flow-request-option-{index}"))
-                                .h_8()
-                                .px_2()
-                                .gap_2()
-                                .rounded(theme.radius_tokens().md)
-                                .text_sm()
-                                .when(selected, |this| this.bg(theme.accent))
-                                .hover(|this| this.bg(theme.accent.opacity(0.7)))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .child(method_label(request.request.method.as_str(), cx)),
-                                )
-                                .child(div().flex_none().child(request.name.clone()))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_ellipsis()
-                                        .text_color(theme.muted_foreground)
-                                        .child(request.location.clone()),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let request_id = request_id.clone();
-                                    this.set_kind(
-                                        &block,
-                                        |kind| {
-                                            if let BlockKind::HttpRequest { request } = kind {
-                                                *request = request_id;
-                                            }
-                                        },
-                                        cx,
-                                    );
-                                    if let Some(inspector) = &mut this.inspector {
-                                        inspector.choosing_request = false;
-                                    }
-                                }))
-                        },
-                    ))),
+            .child(muted_note(
+                "Success sends 2xx responses, Fail the others. Every variable of the request is an input; a connected value replaces its own.",
+                cx,
+            ))
+            .when_some(results, |this, results| {
+                this.children(
+                    inspector
+                        .request_search
+                        .as_ref()
+                        .map(|search| Input::new(search).prefix(IconName::Search)),
+                )
+                .child(results)
             })
             .into_any_element()
     }
@@ -1376,9 +1243,9 @@ impl FlowEditor {
                             .font_weight(FontWeight::MEDIUM)
                             .child("No saved HTTP requests yet"),
                     )
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                        "Create an HTTP request and save it to a collection, then return \
-                                 here to choose it.",
+                    .child(muted_note(
+                        "Create an HTTP request and save it to a collection, then return here to choose it.",
+                        cx,
                     )),
             )
             .child(
@@ -1391,9 +1258,7 @@ impl FlowEditor {
                         .icon(IconName::Plus)
                         .label("Create request")
                         .tooltip("Open a new HTTP request tab")
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(CreateHttpRequest);
-                        })),
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(CreateHttpRequest))),
                 ),
             )
             .into_any_element()
@@ -1420,12 +1285,7 @@ pub(super) fn request_list(requests: Vec<FlowRequest>, query: &str) -> RequestLi
     let query = query.trim().to_lowercase();
     let matches: Vec<_> = requests
         .into_iter()
-        .filter(|request| {
-            query.is_empty()
-                || request.name.to_lowercase().contains(&query)
-                || request.request.path.to_lowercase().contains(&query)
-                || request.location.to_lowercase().contains(&query)
-        })
+        .filter(|request| request.matches(&query))
         .take(30)
         .collect();
 
@@ -1436,38 +1296,22 @@ pub(super) fn request_list(requests: Vec<FlowRequest>, query: &str) -> RequestLi
     }
 }
 
-fn subscribe_line(
-    input: &Entity<InputState>,
+fn subscribe_setting<T: EventEmitter<InputEvent> + 'static>(
+    entity: &Entity<T>,
     id: &str,
     setting: Setting,
+    value: fn(&T) -> String,
     cx: &mut Context<FlowEditor>,
 ) -> Subscription {
     let id = id.to_owned();
-    cx.subscribe(input, move |this, input, event: &InputEvent, cx| {
+    cx.subscribe(entity, move |this, entity, event: &InputEvent, cx| {
         if matches!(event, InputEvent::Change) {
-            let value = input.read(cx).value().to_string();
-            this.apply_setting(&id, setting, value, cx);
+            let text = value(entity.read(cx));
+            this.apply_setting(&id, setting, text, cx);
         }
     })
 }
 
-fn subscribe_code(
-    editor: &Entity<EditorState>,
-    id: &str,
-    setting: Setting,
-    cx: &mut Context<FlowEditor>,
-) -> Subscription {
-    let id = id.to_owned();
-    cx.subscribe(editor, move |this, editor, event: &InputEvent, cx| {
-        if matches!(event, InputEvent::Change) {
-            let value = editor.read(cx).value().to_string();
-            this.apply_setting(&id, setting, value, cx);
-        }
-    })
-}
-
-/// Set a block's setting to text typed into its editor. Renaming a port
-/// keeps its connections.
 /// Why `value` cannot be a setting of a block. The block keeps its previous
 /// value meanwhile, so a port being renamed keeps its connections rather
 /// than sharing another port's name for a keystroke.
@@ -1507,141 +1351,162 @@ pub(super) fn invalid(flow: &Flow, id: &str, setting: Setting, value: &str) -> O
     }
 }
 
+/// Set a block's setting to text typed into its editor. Renaming a port
+/// keeps its connections.
 pub(super) fn apply(flow: &mut Flow, id: &str, setting: Setting, value: String) {
-    let mut renamed = None;
-    {
+    let renamed = {
         let Some(block) = flow.block_mut(id) else {
             return;
         };
+        let rename = |slot: &mut String, value: String| {
+            let next = value.trim().to_owned();
+            (std::mem::replace(slot, next.clone()), next)
+        };
 
         match (setting, &mut block.kind) {
-            (Setting::Title, _) => block.title = (!value.trim().is_empty()).then_some(value),
-            (Setting::StartInput, BlockKind::Start { input }) => *input = value,
-            (Setting::Expression, BlockKind::Evaluate { expression, .. }) => *expression = value,
-            (Setting::Condition(_), BlockKind::If { condition, .. }) => *condition = value,
-            (Setting::Condition(index), BlockKind::Condition { conditions, .. }) => {
-                if let Some(condition) = conditions.get_mut(index) {
-                    *condition = value;
-                }
+            (Setting::Title, _) => {
+                block.title = (!value.trim().is_empty()).then_some(value);
+                None
             }
-            (Setting::Variable(index), kind) => {
-                if let Some(variable) = kind
-                    .variables_mut()
-                    .and_then(|variables| variables.get_mut(index))
-                {
-                    renamed = Some((
-                        false,
-                        std::mem::replace(variable, value.trim().to_owned()),
-                        value.trim().to_owned(),
-                    ));
-                }
-            }
-            (Setting::Schema, BlockKind::Validate { schema }) => *schema = value,
             (Setting::Milliseconds, BlockKind::Delay { milliseconds }) => {
                 if let Ok(parsed) = value.trim().parse() {
                     *milliseconds = parsed;
                 }
+                None
             }
-            (Setting::Text, BlockKind::String { value: text }) => *text = value,
             (Setting::Number, BlockKind::Number { value: number }) => {
                 if let Ok(parsed) = value.trim().parse::<f64>()
                     && parsed.is_finite()
                 {
                     *number = parsed;
                 }
+                None
             }
-            (Setting::Date, BlockKind::Date { value: date }) => *date = value,
-            (Setting::Path, BlockKind::Select { path }) => *path = value,
-            (Setting::FieldKey(index), BlockKind::Record { fields }) => {
-                if let Some(field) = fields.get_mut(index) {
-                    let key = value.trim().to_owned();
-                    renamed = Some((false, std::mem::replace(&mut field.key, key.clone()), key));
+            (Setting::Variable(i), kind) => kind
+                .variables_mut()
+                .and_then(|v| v.get_mut(i))
+                .map(|slot| rename(slot, value)),
+            (Setting::FieldKey(i), BlockKind::Record { fields }) => {
+                fields.get_mut(i).map(|field| rename(&mut field.key, value))
+            }
+            (Setting::Output(i), BlockKind::Output { names }) => {
+                names.get_mut(i).map(|slot| rename(slot, value))
+            }
+            (setting, kind) => {
+                let slot = match (setting, kind) {
+                    (Setting::StartInput, BlockKind::Start { input }) => Some(input),
+                    (Setting::Expression, BlockKind::Evaluate { expression, .. }) => {
+                        Some(expression)
+                    }
+                    (Setting::Condition(_), BlockKind::If { condition, .. }) => Some(condition),
+                    (Setting::Condition(i), BlockKind::Condition { conditions, .. }) => {
+                        conditions.get_mut(i)
+                    }
+                    (Setting::Schema, BlockKind::Validate { schema }) => Some(schema),
+                    (Setting::Text, BlockKind::String { value })
+                    | (Setting::Date, BlockKind::Date { value }) => Some(value),
+                    (Setting::Path, BlockKind::Select { path }) => Some(path),
+                    (Setting::FieldValue(i), BlockKind::Record { fields }) => {
+                        fields.get_mut(i).map(|field| &mut field.value)
+                    }
+                    (Setting::Item(i), BlockKind::List { items }) => items.get_mut(i),
+                    (Setting::Template, BlockKind::Template { template, .. }) => Some(template),
+                    (
+                        Setting::Name,
+                        BlockKind::SetVariable { name } | BlockKind::GetVariable { name },
+                    ) => Some(name),
+                    (Setting::Note, BlockKind::Note { text, .. }) => Some(text),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    *slot = value;
                 }
+                None
             }
-            (Setting::FieldValue(index), BlockKind::Record { fields }) => {
-                if let Some(field) = fields.get_mut(index) {
-                    field.value = value;
-                }
-            }
-            (Setting::Item(index), BlockKind::List { items }) => {
-                if let Some(item) = items.get_mut(index) {
-                    *item = value;
-                }
-            }
-            (Setting::Template, BlockKind::Template { template, .. }) => *template = value,
-            (Setting::Name, BlockKind::SetVariable { name } | BlockKind::GetVariable { name }) => {
-                *name = value
-            }
-            (Setting::Output(index), BlockKind::Output { names }) => {
-                if let Some(name) = names.get_mut(index) {
-                    let value = value.trim().to_owned();
-                    renamed = Some((false, std::mem::replace(name, value.clone()), value));
-                }
-            }
-            (Setting::Note, BlockKind::Note { text, .. }) => *text = value,
-            _ => {}
         }
-    }
+    };
 
-    if let Some((output, from, to)) = renamed {
-        flow.rename_port(id, output, &from, &to);
+    if let Some((from, to)) = renamed {
+        flow.rename_port(id, false, &from, &to);
     }
+}
+
+fn next_unique_name(prefix: &str, mut taken: impl FnMut(&str) -> bool) -> String {
+    (1..)
+        .map(|number| format!("{prefix}{number}"))
+        .find(|name| !taken(name))
+        .unwrap_or_default()
 }
 
 /// Add to a block's list, or remove its `remove`th entry. Ports numbered
 /// after a removed one move up, and so do their connections.
 pub(super) fn change_list(flow: &mut Flow, id: &str, list: List, remove: Option<usize>) {
-    let Some(block) = flow.block(id) else {
+    let Some(block) = flow.block_mut(id) else {
         return;
     };
-    // The port that goes with an entry: its name and whether it is an output.
-    let port = |kind: &BlockKind, index: usize| -> Option<(bool, String)> {
-        match (list, kind) {
-            (List::Variables, kind) => kind
-                .variables()?
-                .get(index)
-                .map(|name| (false, name.clone())),
-            (List::Conditions, BlockKind::Condition { .. }) => {
-                Some((true, format!("condition{}", index + 1)))
-            }
-            (List::Fields, BlockKind::Record { fields }) => {
-                fields.get(index).map(|field| (false, field.key.clone()))
-            }
-            (List::Items, BlockKind::List { .. }) => Some((false, format!("item{}", index + 1))),
-            (List::Outputs, BlockKind::Output { names }) => {
-                names.get(index).map(|name| (false, name.clone()))
+
+    let removed = match (list, &mut block.kind) {
+        (List::Variables, kind) | (List::Outputs, kind) => {
+            let (prefix, vec) = match (list, kind) {
+                (List::Variables, kind) => ("value", kind.variables_mut()),
+                (List::Outputs, BlockKind::Output { names }) => ("output", Some(names)),
+                _ => ("", None),
+            };
+            vec.and_then(|v| match remove {
+                Some(i) if i < v.len() => Some((false, v.remove(i), None)),
+                None => {
+                    let name = next_unique_name(prefix, |n| v.iter().any(|x| x == n));
+                    v.push(name);
+                    None
+                }
+                _ => None,
+            })
+        }
+        (List::Fields, BlockKind::Record { fields }) => match remove {
+            Some(i) if i < fields.len() => Some((false, fields.remove(i).key, None)),
+            None => {
+                let key = next_unique_name("key", |k| fields.iter().any(|f| f.key == k));
+                fields.push(Field {
+                    key,
+                    value: String::new(),
+                });
+                None
             }
             _ => None,
+        },
+        (List::Conditions, BlockKind::Condition { conditions: v, .. })
+        | (List::Items, BlockKind::List { items: v }) => {
+            let (output, prefix) = if list == List::Conditions {
+                (true, "condition")
+            } else {
+                (false, "item")
+            };
+            match remove {
+                Some(i) if i < v.len() => {
+                    let len = v.len();
+                    v.remove(i);
+                    Some((output, format!("{prefix}{}", i + 1), Some((prefix, len))))
+                }
+                None => {
+                    v.push(String::new());
+                    None
+                }
+                _ => None,
+            }
         }
-    };
-    // Conditions and items have numbered ports, which follow their place.
-    let numbered = match list {
-        List::Conditions => Some("condition"),
-        List::Items => Some("item"),
         _ => None,
     };
-    let length = match (list, &block.kind) {
-        (List::Variables, kind) => kind.variables().map_or(0, Vec::len),
-        (List::Conditions, BlockKind::Condition { conditions, .. }) => conditions.len(),
-        (List::Fields, BlockKind::Record { fields }) => fields.len(),
-        (List::Items, BlockKind::List { items }) => items.len(),
-        (List::Outputs, BlockKind::Output { names }) => names.len(),
-        _ => 0,
-    };
 
-    if let Some(index) = remove {
-        let Some((output, name)) = port(&block.kind, index) else {
-            return;
-        };
-        flow.connections.retain(|connection| {
+    if let (Some(index), Some((output, name, numbered))) = (remove, removed) {
+        flow.connections.retain(|c| {
             if output {
-                !(connection.from == id && connection.output == name)
+                !(c.from == id && c.output == name)
             } else {
-                !(connection.to == id && connection.input == name)
+                !(c.to == id && c.input == name)
             }
         });
-        if let Some(prefix) = numbered {
-            for later in index + 1..length {
+        if let Some((prefix, len)) = numbered {
+            for later in index + 1..len {
                 flow.rename_port(
                     id,
                     output,
@@ -1650,68 +1515,6 @@ pub(super) fn change_list(flow: &mut Flow, id: &str, list: List, remove: Option<
                 );
             }
         }
-    }
-
-    let Some(block) = flow.block_mut(id) else {
-        return;
-    };
-    match (list, &mut block.kind) {
-        (List::Variables, kind) => {
-            if let Some(variables) = kind.variables_mut() {
-                match remove {
-                    Some(index) => {
-                        variables.remove(index);
-                    }
-                    None => {
-                        let name = (1..)
-                            .map(|number| format!("value{number}"))
-                            .find(|name| !variables.contains(name))
-                            .unwrap_or_default();
-                        variables.push(name);
-                    }
-                }
-            }
-        }
-        (List::Conditions, BlockKind::Condition { conditions, .. }) => match remove {
-            Some(index) => {
-                conditions.remove(index);
-            }
-            None => conditions.push(String::new()),
-        },
-        (List::Fields, BlockKind::Record { fields }) => match remove {
-            Some(index) => {
-                fields.remove(index);
-            }
-            None => {
-                let key = (1..)
-                    .map(|number| format!("key{number}"))
-                    .find(|key| !fields.iter().any(|field| field.key == *key))
-                    .unwrap_or_default();
-                fields.push(Field {
-                    key,
-                    value: String::new(),
-                });
-            }
-        },
-        (List::Items, BlockKind::List { items }) => match remove {
-            Some(index) => {
-                items.remove(index);
-            }
-            None => items.push(String::new()),
-        },
-        (List::Outputs, BlockKind::Output { names }) => match remove {
-            Some(index) => {
-                names.remove(index);
-            }
-            None => {
-                let name = (1..)
-                    .map(|number| format!("output{number}"))
-                    .find(|name| !names.contains(name))
-                    .unwrap_or_default();
-                names.push(name);
-            }
-        },
-        _ => {}
     }
 }
 
@@ -1749,50 +1552,31 @@ fn run_summary(run: &BlockRun, cx: &App) -> AnyElement {
             .into_any_element();
     }
 
-    let failed = run.outputs.iter().any(|(name, _)| name == "fail");
-    let http = run
-        .outputs
-        .first()
-        .and_then(|(_, value)| value.pointer("/http/status"))
-        .and_then(Value::as_u64);
-    let chip = |text: String, color: Hsla| {
-        div()
-            .px_1p5()
-            .rounded(theme.radius_tokens().sm)
-            .bg(color.opacity(0.14))
-            .text_color(color)
-            .font_weight(FontWeight::MEDIUM)
-            .child(text)
-    };
+    let failed = run::sent_fail(&run.outputs);
+    let http = run::http_status(&run.outputs);
 
     row.when_some(http, |this, status| {
-        this.child(chip(
+        this.child(crate::ui::status_badge(
             format!("HTTP {status}"),
             if failed { theme.danger } else { theme.success },
+            cx,
         ))
     })
     .children(run.outputs.iter().map(|(name, _)| {
-        chip(
+        crate::ui::status_badge(
             format!("→ {}", blocks::port_label(&name.clone().into())),
             if name == "fail" {
                 theme.danger
             } else {
                 theme.muted_foreground
             },
+            cx,
         )
     }))
     .when(run.outputs.is_empty(), |this| {
-        this.child(
-            div()
-                .text_color(theme.muted_foreground)
-                .child("Sent nothing on"),
-        )
+        this.child(muted_note("Sent nothing on", cx))
     })
-    .child(
-        div()
-            .text_color(theme.muted_foreground)
-            .child(format_duration(run.elapsed)),
-    )
+    .child(muted_note(format_duration(run.elapsed), cx))
     .when_some(run.notice.clone(), |this, notice| {
         this.child(
             div()
@@ -1818,32 +1602,22 @@ pub(super) fn start_input_notice(input: &StartInput) -> Option<String> {
     }
 }
 
-/// Underline where a malformed JSON Start input stops being JSON; hovering the
-/// underline shows the warning.
-fn underline_start_input(editor: &Entity<EditorState>, input: &StartInput, cx: &mut App) {
-    let message = start_input_notice(input);
-
-    editor.update(cx, |editor, cx| {
-        // The editor keeps the popover of an underline it no longer has.
-        editor.clear_diagnostic_popover(cx);
-        let Some(diagnostics) = editor.diagnostics_mut() else {
-            return;
+/// Update a Start block inspector's cached status and diagnostic underline.
+fn sync_start_input(inspector: &mut Inspector, input: &str, cx: &mut App) {
+    let status = StartInput::check(input);
+    if let Some(Editing::Code(editor)) = inspector.editor(Setting::StartInput) {
+        let diagnostic = match (&status, start_input_notice(&status)) {
+            (StartInput::InvalidJson(error), Some(message)) => Some((
+                error.line,
+                error.column,
+                DiagnosticSeverity::Warning,
+                message,
+            )),
+            _ => None,
         };
-        diagnostics.clear();
-
-        if let (StartInput::InvalidJson(error), Some(message)) = (input, message) {
-            let line = error.line.saturating_sub(1) as u32;
-            let start = error.column.saturating_sub(1) as u32;
-            diagnostics.push(
-                Diagnostic::new(
-                    Position::new(line, start)..Position::new(line, start + 1),
-                    message,
-                )
-                .with_severity(DiagnosticSeverity::Warning),
-            );
-        }
-        cx.notify();
-    });
+        crate::ui::underline_diagnostic(editor, diagnostic, cx);
+    }
+    inspector.start_input = Some(status);
 }
 
 /// Explains that an unconnected HTTP Request block starts automatically when
@@ -1880,12 +1654,7 @@ fn auto_start_hint(cx: &App) -> impl IntoElement {
                         .child(blocks::AUTO_START_LABEL),
                 ),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(blocks::AUTO_START_EXPLANATION),
-        )
+        .child(muted_note(blocks::AUTO_START_EXPLANATION, cx))
 }
 
 fn section_title(title: &str) -> impl IntoElement {
@@ -1895,64 +1664,115 @@ fn section_title(title: &str) -> impl IntoElement {
         .child(SharedString::from(title.to_owned()))
 }
 
-fn labeled(label: &'static str, control: Option<AnyElement>) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(section_title(label))
-        .children(control)
+fn muted_note(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
 }
 
-fn labeled_note(
-    label: &'static str,
-    control: Option<AnyElement>,
-    note: &'static str,
-    cx: &App,
-) -> impl IntoElement {
-    v_flex()
-        .gap_1()
-        .child(section_title(label))
-        .children(control)
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(note),
-        )
+fn mono_box(selector: &'static str, text: String, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .debug_selector(move || selector.into())
+        .p_2()
+        .rounded(theme.radius_tokens().md)
+        .bg(theme.muted)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .child(text)
 }
 
-fn list_row(control: Option<AnyElement>, remove: AnyElement) -> impl IntoElement {
-    h_flex()
-        .gap_1()
-        .child(div().flex_1().min_w_0().children(control))
-        .child(remove)
+fn code_editor_box(height: Rems, editor: Editor, cx: &App) -> Div {
+    div()
+        .h(height)
+        .rounded(cx.theme().radius_tokens().md)
+        .border_1()
+        .border_color(cx.theme().border)
+        .overflow_hidden()
+        .child(editor.h_full().bordered(false))
 }
 
-fn remove_button(id: &str, list: List, index: usize, cx: &Context<FlowEditor>) -> AnyElement {
-    let id = id.to_owned();
-    Button::new(SharedString::from(format!("flow-remove-{list:?}-{index}")))
+fn delete_button(id: &'static str, label: &'static str, cx: &Context<FlowEditor>) -> Button {
+    Button::new(id)
+        .debug_selector(move || id.into())
         .xsmall()
         .ghost()
-        .icon(Icon::new(IconName::Close).size_3())
-        .accessibility_label("Remove")
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.change_list(&id, list, Some(index), window, cx)
+        .icon(Icon::default().path("icons/trash.svg"))
+        .accessibility_label(label)
+        .tooltip(label)
+        .on_click(cx.listener(|this, _, window, cx| this.delete_selection(window, cx)))
+}
+
+fn labeled(label: &'static str, control: Option<AnyElement>) -> Div {
+    v_flex()
+        .gap_1()
+        .child(section_title(label))
+        .children(control)
+}
+
+fn toggle_group<T: Copy + PartialEq + 'static>(
+    prefix: &'static str,
+    options: impl IntoIterator<Item = (T, &'static str)>,
+    current: T,
+    on_select: impl Fn(&mut FlowEditor, T, &mut Context<FlowEditor>) + Clone + 'static,
+    cx: &Context<FlowEditor>,
+) -> AnyElement {
+    h_flex()
+        .gap_1()
+        .children(options.into_iter().map(|(option, label)| {
+            let on_select = on_select.clone();
+            Button::new(SharedString::from(format!("{prefix}-{label}")))
+                .selected(current == option)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| on_select(this, option, cx)))
         }))
         .into_any_element()
 }
 
-fn add_button(
+fn list_section(
     id: &str,
     list: List,
-    label: &'static str,
+    count: usize,
+    mut row: impl FnMut(usize, AnyElement) -> AnyElement,
     cx: &Context<FlowEditor>,
-) -> impl IntoElement {
-    let id = id.to_owned();
-    Button::new(SharedString::from(format!("flow-add-{list:?}")))
-        .xsmall()
-        .ghost()
-        .icon(IconName::Plus)
-        .label(label)
-        .on_click(
-            cx.listener(move |this, _, window, cx| this.change_list(&id, list, None, window, cx)),
+) -> Div {
+    let (title, note, add_label) = list.meta();
+    let add_id = id.to_owned();
+
+    v_flex()
+        .gap_1()
+        .child(section_title(title))
+        .when_some(note, |this, note| this.child(muted_note(note, cx)))
+        .children((0..count).map(|index| {
+            let id = id.to_owned();
+            let remove = Button::new(SharedString::from(format!("flow-remove-{list:?}-{index}")))
+                .xsmall()
+                .ghost()
+                .icon(Icon::new(IconName::Close).size_3())
+                .accessibility_label("Remove")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.change_list(&id, list, Some(index), window, cx)
+                }))
+                .into_any_element();
+            row(index, remove)
+        }))
+        .child(
+            Button::new(SharedString::from(format!("flow-add-{list:?}")))
+                .xsmall()
+                .ghost()
+                .icon(IconName::Plus)
+                .label(add_label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.change_list(&add_id, list, None, window, cx)
+                })),
         )
+}
+
+fn list_row(control: Option<AnyElement>, remove: AnyElement) -> AnyElement {
+    h_flex()
+        .gap_1()
+        .child(div().flex_1().min_w_0().children(control))
+        .child(remove)
+        .into_any_element()
 }

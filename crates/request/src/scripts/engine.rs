@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use environment::VariableScopes;
+use environment::{EnvironmentSession, VariableScopes};
 use rquickjs::{
     CaughtError, Context, Exception, Function, Object, Promise, Runtime, Value,
     context::EvalOptions,
@@ -22,15 +22,47 @@ use super::{
     network::Network,
     variables::{Variables, dynamic_variable},
 };
-use crate::RequestExecutor;
+use crate::{RequestExecutor, executor::race_timeout};
 
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 const WALL_LIMIT: Duration = Duration::from_secs(30);
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 500;
+pub(super) const TEXT_LIMIT: usize = 4096;
 /// The file name of the script in stack traces, which tells its frames from
 /// the sandbox's.
 const SCRIPT_FILE: &str = "script";
+
+pub(super) fn truncate(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+/// Tracks cancellation, wall-clock limit, and CPU execution limit (excluding
+/// time spent waiting on network subrequests).
+#[derive(Clone)]
+struct Deadline {
+    started: Instant,
+    waiting_ns: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Deadline {
+    fn reason(&self) -> Option<&'static str> {
+        let elapsed = self.started.elapsed();
+        if self.cancelled.load(Ordering::Relaxed) {
+            Some("Script cancelled")
+        } else if elapsed >= WALL_LIMIT {
+            Some("Script exceeded the 30 second elapsed time limit")
+        } else if elapsed.saturating_sub(Duration::from_nanos(
+            self.waiting_ns.load(Ordering::Relaxed),
+        )) >= TIME_LIMIT
+        {
+            Some("Script exceeded the 2 second time limit")
+        } else {
+            None
+        }
+    }
+}
 
 /// `R` is the protocol's request after the script changed it.
 #[derive(Deserialize)]
@@ -38,25 +70,16 @@ pub(super) struct ScriptOutput<R> {
     pub request: R,
     pub variables: Variables,
     /// What the session keeps for later requests.
-    pub changes: VariableScopes,
+    changes: VariableScopes,
     pub skip_reason: Option<String>,
     /// Set when the script called `setNextRequest`, with no name for null.
     #[serde(default)]
-    pub next_request: Option<NextRequestOutput>,
+    next_request: Option<NextRequestOutput>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct NextRequestOutput {
-    pub name: Option<String>,
-}
-
-impl NextRequestOutput {
-    pub fn into_next_request(self) -> NextRequest {
-        match self.name {
-            Some(name) => NextRequest::Request(name),
-            None => NextRequest::Stop,
-        }
-    }
+struct NextRequestOutput {
+    name: Option<String>,
 }
 
 struct Bodies {
@@ -110,46 +133,44 @@ fn body_text(bytes: &[u8]) -> Result<Cow<'_, str>, ()> {
     Ok(Cow::Owned(text))
 }
 
+pub(super) struct ScriptContext<'a> {
+    pub executor: &'a RequestExecutor,
+    pub session: Option<&'a EnvironmentSession>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
 pub(super) fn run<R: DeserializeOwned>(
     source: &str,
     phase: ScriptPhase,
     input: serde_json::Value,
     request_body: &mut Option<Bytes>,
     mut response_body: Option<&mut Vec<u8>>,
-    cancelled: Arc<AtomicBool>,
-    executor: &RequestExecutor,
+    context: ScriptContext<'_>,
 ) -> (Option<ScriptOutput<R>>, ScriptReport) {
+    let ScriptContext {
+        executor,
+        session,
+        cancelled,
+    } = context;
     // Callbacks own the buffers while QuickJS runs. Restore them after the
     // runtime is dropped, including on script errors, without copying bytes.
     let bodies = Rc::new(Bodies {
         request: request_body.take(),
         response: response_body.as_mut().map(|body| std::mem::take(*body)),
     });
-    let report = Arc::new(Mutex::new(ScriptReport {
-        phase,
-        collection: false,
-        message: None,
-        tests: Vec::new(),
-        logs: Vec::new(),
-        error: None,
-        error_line: None,
-        next_request: None,
-    }));
-    let started = Instant::now();
-    let waiting = Arc::new(AtomicU64::new(0));
+    let report = Arc::new(Mutex::new(ScriptReport::new(phase)));
+    let deadline = Deadline {
+        started: Instant::now(),
+        waiting_ns: Arc::default(),
+        cancelled,
+    };
     let result = (|| -> Result<ScriptOutput<R>, String> {
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
         runtime.set_memory_limit(MEMORY_LIMIT);
         runtime.set_max_stack_size(512 * 1024);
-        let interrupted = cancelled.clone();
-        let paused = waiting.clone();
+        let interrupt_deadline = deadline.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            interrupted.load(Ordering::Relaxed)
-                || started.elapsed() >= WALL_LIMIT
-                || started
-                    .elapsed()
-                    .saturating_sub(Duration::from_nanos(paused.load(Ordering::Relaxed)))
-                    >= TIME_LIMIT
+            interrupt_deadline.reason().is_some()
         })));
         let context = Context::full(&runtime).map_err(|error| error.to_string())?;
 
@@ -175,7 +196,7 @@ pub(super) fn run<R: DeserializeOwned>(
                     if report.logs.len() < OUTPUT_LIMIT {
                         report.logs.push(ScriptLog {
                             level,
-                            message: message.chars().take(4096).collect(),
+                            message: truncate(&message, TEXT_LIMIT),
                         });
                     }
                 })?;
@@ -187,8 +208,8 @@ pub(super) fn run<R: DeserializeOwned>(
                             report.error = Some("Script exceeded the 500 test limit".into());
                         } else {
                             report.tests.push(ScriptTest {
-                                name: name.chars().take(4096).collect(),
-                                error: error.map(|s| s.chars().take(4096).collect()),
+                                name: truncate(&name, TEXT_LIMIT),
+                                error: error.map(|s| truncate(&s, TEXT_LIMIT)),
                             });
                         }
                     })?;
@@ -233,13 +254,7 @@ pub(super) fn run<R: DeserializeOwned>(
                     .call::<_, Value>((This(main.clone()), Function::new(cx.clone(), || {})?))?;
 
                 loop {
-                    if cancelled.load(Ordering::Relaxed)
-                        || started.elapsed() >= WALL_LIMIT
-                        || started
-                            .elapsed()
-                            .saturating_sub(Duration::from_nanos(waiting.load(Ordering::Relaxed)))
-                            >= TIME_LIMIT
-                    {
+                    if deadline.reason().is_some() {
                         return Err(Exception::throw_message(&cx, "Script interrupted"));
                     }
                     if skipped.call::<_, bool>(())? {
@@ -268,11 +283,14 @@ pub(super) fn run<R: DeserializeOwned>(
                     }
 
                     let wait_started = Instant::now();
-                    let completion = smol::block_on(smol::future::or(network.next(), async {
-                        smol::Timer::after(Duration::from_millis(10)).await;
-                        None
-                    }));
-                    waiting.fetch_add(wait_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    let completion = smol::block_on(race_timeout(
+                        Duration::from_millis(10),
+                        network.next(),
+                        || None,
+                    ));
+                    deadline
+                        .waiting_ns
+                        .fetch_add(wait_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     if let Some((resolve, reject, result)) = completion {
                         match result {
                             Ok(json) => resolve.call::<_, ()>((json,))?,
@@ -288,16 +306,8 @@ pub(super) fn run<R: DeserializeOwned>(
             let evaluated = evaluate();
             network.clear();
             let serialized = evaluated.map_err(|error| {
-                if cancelled.load(Ordering::Relaxed) {
-                    "Script cancelled".to_owned()
-                } else if started.elapsed() >= WALL_LIMIT {
-                    "Script exceeded the 30 second elapsed time limit".to_owned()
-                } else if started
-                    .elapsed()
-                    .saturating_sub(Duration::from_nanos(waiting.load(Ordering::Relaxed)))
-                    >= TIME_LIMIT
-                {
-                    "Script exceeded the 2 second time limit".to_owned()
+                if let Some(reason) = deadline.reason() {
+                    reason.to_owned()
                 } else {
                     let (message, line) = describe(CaughtError::from_error(&cx, error), source);
                     report.lock().unwrap().error_line = line;
@@ -321,10 +331,29 @@ pub(super) fn run<R: DeserializeOwned>(
     }
     let mut report = report.lock().unwrap().clone();
 
+    if deadline.cancelled.load(Ordering::Relaxed) {
+        report.error = Some("Script cancelled".into());
+        report.error_line = None;
+        return (None, report);
+    }
+
     match result {
-        Ok(output) => (Some(output), report),
+        Ok(mut output) if report.error.is_none() => {
+            report.next_request = output
+                .next_request
+                .take()
+                .map(|next| next.name.map_or(NextRequest::Stop, NextRequest::Request));
+            if let Some(session) = session
+                && let Err(message) = session.apply(&output.changes)
+            {
+                report.error = Some(message.into());
+                return (None, report);
+            }
+            (Some(output), report)
+        }
+        Ok(_) => (None, report),
         Err(error) => {
-            report.error = Some(error.chars().take(4096).collect());
+            report.error = Some(truncate(&error, TEXT_LIMIT));
             (None, report)
         }
     }

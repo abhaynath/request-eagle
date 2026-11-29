@@ -7,7 +7,7 @@ use gpui_kit::*;
 
 use super::draft::GrpcDraft;
 use crate::request_settings::{
-    follow_preference, override_switch, preferences, row, rows, timeout_input, timeout_value,
+    follow_preference, preferences, row, rows, timeout_field, timeout_row, verify_certificates_row,
 };
 
 impl GrpcDraft {
@@ -18,6 +18,7 @@ impl GrpcDraft {
         }
 
         let settings = &self.request.settings;
+        let timeout_ms = settings.timeout_ms;
         let server_name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Host name")
@@ -33,7 +34,16 @@ impl GrpcDraft {
                         .unwrap_or_default(),
                 )
         });
-        let timeout = cx.new(|cx| timeout_input(settings.timeout_ms, window, cx));
+        let timeout = timeout_field(
+            timeout_ms,
+            window,
+            cx,
+            &mut self._subscriptions,
+            |this, timeout, cx| {
+                this.request.settings.timeout_ms = timeout;
+                cx.notify();
+            },
+        );
 
         self._subscriptions.push(cx.subscribe_in(
             &server_name,
@@ -58,23 +68,9 @@ impl GrpcDraft {
                 }
             },
         ));
-        self._subscriptions.push(
-            cx.subscribe(&timeout, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.request.settings.timeout_ms = timeout_value(input.read(cx));
-                    cx.notify();
-                }
-            }),
-        );
         self._subscriptions.push(follow_preference(
             &max_message,
             |preferences| preferences.max_response_size_mb.to_string(),
-            window,
-            cx,
-        ));
-        self._subscriptions.push(follow_preference(
-            &timeout,
-            |preferences| preferences.timeout_ms.to_string(),
             window,
             cx,
         ));
@@ -95,69 +91,63 @@ impl GrpcDraft {
 
         rows(
             [
-            row(
-                "Enable server certificate verification",
-                "Verify the server certificate when invoking a method over a secure connection. Follows Settings until changed here.",
-                override_switch(
+                verify_certificates_row(
                     "grpc-verify-certificates",
-                    "Enable server certificate verification",
+                    "Verify the server certificate when invoking a method over a secure connection. Follows Settings until changed here.",
                     settings.verify_certificates,
-                    preferences(cx).ssl_certificate_verification,
                     cx.listener(|this, value: &Option<bool>, window, cx| {
                         this.request.settings.verify_certificates = *value;
                         this.schedule_reflection(window, cx);
                         this.redraw(cx);
                     }),
+                    cx,
                 ),
-                cx,
-            ),
-            row(
-                "Override server name for certificate verification",
-                "Check the certificate against this name instead of the URL's host.",
-                div()
-                    .debug_selector(|| "grpc-server-name".into())
-                    .w_40()
-                    .child(Input::new(self.server_name.as_ref().unwrap())),
-                cx,
-            ),
-            row(
-                "Request timeout",
-                "How long to wait for a unary call or server reflection, in ms. Streams stay open until they end. To never time out, set to 0. Empty follows Settings.",
-                div()
-                    .debug_selector(|| "grpc-timeout".into())
-                    .w_40()
-                    .child(
-                        Input::new(self.timeout.as_ref().unwrap())
-                            .suffix(div().text_color(cx.theme().muted_foreground).child("ms")),
-                    ),
-                cx,
-            ),
-            row(
-                "Include fields with default values in the response",
-                "Show response fields with default values, such as empty strings and zeros. Turn this off to leave them out.",
-                div().debug_selector(|| "grpc-include-default-fields".into()).child(
-                Switch::new("grpc-include-default-fields")
-                    .accessibility_label("Include fields with default values in the response")
-                    .checked(include_defaults)
-                    .on_click(cx.listener(|this, checked, _, cx| {
-                        this.request.settings.include_default_fields = *checked;
-                        this.redraw(cx);
-                    })),
+                row(
+                    "Override server name for certificate verification",
+                    "Check the certificate against this name instead of the URL's host.",
+                    div()
+                        .debug_selector(|| "grpc-server-name".into())
+                        .w_40()
+                        .child(Input::new(self.server_name.as_ref().unwrap())),
+                    cx,
                 ),
-                cx,
-            ),
-            row(
-                "Maximum response message size",
-                "The largest message to receive, in MB. To receive messages of any size, set to 0. Empty follows Settings.",
-                div()
-                    .debug_selector(|| "grpc-max-message".into())
-                    .w_40()
-                    .child(
-                        Input::new(self.max_message.as_ref().unwrap())
-                            .suffix(div().text_color(cx.theme().muted_foreground).child("MB")),
-                    ),
-                cx,
-            ),
+                timeout_row(
+                    "grpc-timeout",
+                    "Request timeout",
+                    "How long to wait for a unary call or server reflection, in ms. Streams stay open until they end. To never time out, set to 0. Empty follows Settings.",
+                    self.timeout.as_ref().unwrap(),
+                    cx,
+                ),
+                row(
+                    "Include fields with default values in the response",
+                    "Show response fields with default values, such as empty strings and zeros. Turn this off to leave them out.",
+                    div()
+                        .debug_selector(|| "grpc-include-default-fields".into())
+                        .child(
+                            Switch::new("grpc-include-default-fields")
+                                .accessibility_label(
+                                    "Include fields with default values in the response",
+                                )
+                                .checked(include_defaults)
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.request.settings.include_default_fields = *checked;
+                                    this.redraw(cx);
+                                })),
+                        ),
+                    cx,
+                ),
+                row(
+                    "Maximum response message size",
+                    "The largest message to receive, in MB. To receive messages of any size, set to 0. Empty follows Settings.",
+                    div()
+                        .debug_selector(|| "grpc-max-message".into())
+                        .w_40()
+                        .child(
+                            Input::new(self.max_message.as_ref().unwrap())
+                                .suffix(div().text_color(cx.theme().muted_foreground).child("MB")),
+                        ),
+                    cx,
+                ),
             ],
             cx,
         )

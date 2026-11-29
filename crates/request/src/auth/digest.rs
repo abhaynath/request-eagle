@@ -1,8 +1,10 @@
 //! Digest access authentication (RFC 7616), which answers a challenge from
 //! the server's 401 response.
 
+use std::fmt::Write as _;
+
 use md5::{Digest as _, Md5};
-use url::Url;
+use url::{Position, Url};
 
 use super::PasswordAuth;
 use super::crypto::{hex, random_token, sha256};
@@ -77,22 +79,12 @@ impl PasswordAuth {
             None => None,
             Some(offered) => {
                 let offered: Vec<&str> = offered.split(',').map(str::trim).collect();
-                Some(if offered.contains(&"auth") {
-                    "auth"
-                } else if offered.contains(&"auth-int") {
-                    "auth-int"
-                } else {
-                    return None;
-                })
+                Some(*["auth", "auth-int"].iter().find(|q| offered.contains(q))?)
             }
         };
 
         let hash = |text: &[u8]| algorithm.hash(text);
-        let mut uri = url.path().to_owned();
-        if let Some(query) = url.query() {
-            uri.push('?');
-            uri.push_str(query);
-        }
+        let uri = &url[Position::BeforePath..Position::AfterQuery];
         let nc = "00000001";
 
         let mut ha1 = hash(format!("{}:{realm}:{}", self.username, self.password).as_bytes());
@@ -113,17 +105,17 @@ impl PasswordAuth {
             quote(&self.username),
             quote(realm),
             quote(nonce),
-            quote(&uri)
+            quote(uri),
         );
         if let Some(algorithm) = written_algorithm {
-            header.push_str(&format!(", algorithm={algorithm}"));
+            let _ = write!(header, ", algorithm={algorithm}");
         }
         if let Some(qop) = qop {
-            header.push_str(&format!(", qop={qop}, nc={nc}, cnonce={}", quote(cnonce)));
+            let _ = write!(header, ", qop={qop}, nc={nc}, cnonce={}", quote(cnonce));
         }
-        header.push_str(&format!(", response={}", quote(&response)));
+        let _ = write!(header, ", response={}", quote(&response));
         if let Some(opaque) = challenge.get("opaque") {
-            header.push_str(&format!(", opaque={}", quote(opaque)));
+            let _ = write!(header, ", opaque={}", quote(opaque));
         }
 
         Some(header)

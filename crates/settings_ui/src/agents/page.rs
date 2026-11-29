@@ -11,7 +11,10 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use preferences::{Preferences, ProviderPreferences};
 
-use crate::layout::{self, row, section};
+use crate::layout::{
+    self, KEYRING_NAME, bordered_block, error_text, page_header, page_shell, save_preferences,
+    section, stacked_field, switch_row,
+};
 
 /// How long typing in an environment variable waits before it is saved to
 /// the credential store.
@@ -38,7 +41,7 @@ pub(crate) struct AgentSettings {
     /// Inputs are being filled for the agent just selected, which is not an
     /// edit to save.
     filling: bool,
-    pub(super) error: Option<String>,
+    error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -64,20 +67,18 @@ impl AgentSettings {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let command = cx.new(|cx| InputState::new(window, cx));
         let config_directory = cx.new(|cx| InputState::new(window, cx));
-        let subscriptions = vec![
-            cx.subscribe(&command, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.save_runtime(cx);
-                }
-            }),
-            cx.subscribe(&config_directory, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.save_runtime(cx);
-                }
-            }),
-            // Models arrive as the panel's agents start.
-            cx.observe_global::<Preferences>(|_, cx| cx.notify()),
-        ];
+        let mut subscriptions: Vec<Subscription> = [&command, &config_directory]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.save_runtime(cx);
+                    }
+                })
+            })
+            .collect();
+        // Models arrive as the panel's agents start.
+        subscriptions.push(cx.observe_global::<Preferences>(|_, cx| cx.notify()));
 
         let mut settings = Self {
             selected: &AGENTS[0],
@@ -124,25 +125,28 @@ impl AgentSettings {
         cx.global::<Preferences>().agents.provider(self.selected.id)
     }
 
+    /// Change an agent's settings by ID.
+    fn update_provider_for(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut ProviderPreferences),
+    ) {
+        self.error = save_preferences(
+            "the agent settings",
+            |p| change(p.agents.providers.entry(id.to_owned()).or_default()),
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Change the selected agent's settings.
     pub(super) fn update_provider(
         &mut self,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut ProviderPreferences),
     ) {
-        let id = self.selected.id;
-        self.error = preferences::update(cx, |preferences| {
-            change(
-                preferences
-                    .agents
-                    .providers
-                    .entry(id.to_owned())
-                    .or_default(),
-            );
-        })
-        .err()
-        .map(|error| format!("Could not save the agent settings: {error}"));
-        cx.notify();
+        self.update_provider_for(self.selected.id, cx, change);
     }
 
     fn select(&mut self, agent: &'static Agent, window: &mut Window, cx: &mut Context<Self>) {
@@ -389,135 +393,120 @@ impl AgentSettings {
         }
     }
 
-    fn list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn list(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let rows: Vec<AnyElement> = AGENTS
-            .iter()
-            .map(|agent| {
-                let selected = agent == self.selected;
-                let enabled = cx.global::<Preferences>().agents.provider(agent.id).enabled;
-                let (status, attention) = self.status(agent, cx);
-                let version = self.version(agent);
-                let focus = &self.rows[agent.id];
-                let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
 
-                // The row selects the agent from the pointer or the keyboard;
-                // its switch turns the agent on and off.
-                let select = gpui_kit::base::Button::new(SharedString::from(format!(
-                    "agent-provider-select-{}",
-                    agent.id
-                )))
-                .track_focus(focus)
-                .accessibility_label(agent.name)
-                .selected(selected)
-                .flex_1()
-                .min_w_0()
-                .justify_start()
+        v_flex().w_full().children(AGENTS.iter().map(|agent| {
+            let selected = agent == self.selected;
+            let enabled = cx.global::<Preferences>().agents.provider(agent.id).enabled;
+            let (status, attention) = self.status(agent, cx);
+            let version = self.version(agent);
+            let focus = &self.rows[agent.id];
+            let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
+
+            // The row selects the agent from the pointer or the keyboard;
+            // its switch turns the agent on and off.
+            let select = gpui_kit::base::Button::new(SharedString::from(format!(
+                "agent-provider-select-{}",
+                agent.id
+            )))
+            .track_focus(focus)
+            .accessibility_label(agent.name)
+            .selected(selected)
+            .flex_1()
+            .min_w_0()
+            .justify_start()
+            .items_start()
+            .gap_3()
+            .pl_3()
+            .py_3()
+            .cursor_pointer()
+            .rounded(theme.radius_tokens().md)
+            .when(focus_visible, |this| this.focus_ring_style(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| this.select(agent, window, cx)))
+            .child(
+                Icon::default()
+                    .path(agent.icon)
+                    .size_4()
+                    .mt_0p5()
+                    .flex_none()
+                    .text_color(if enabled {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_ellipsis()
+                                    .child(agent.name),
+                            )
+                            .when_some(version, |this, version| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme.muted_foreground)
+                                        .child(version),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if attention {
+                                theme.warning
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(status),
+                    ),
+            );
+
+            h_flex()
+                .id(SharedString::from(format!("agent-provider-{}", agent.id)))
+                .debug_selector(move || format!("agent-provider-{}", agent.id))
+                .w_full()
                 .items_start()
                 .gap_3()
-                .pl_3()
-                .py_3()
-                .cursor_pointer()
-                .rounded(theme.radius_tokens().md)
-                .when(focus_visible, |this| this.focus_ring_style(window, cx))
-                .on_click(cx.listener(move |this, _, window, cx| this.select(agent, window, cx)))
+                .border_b_1()
+                .border_color(theme.border)
+                .when(selected, |this| this.bg(theme.muted))
+                .hover(|this| this.bg(theme.muted.opacity(0.6)))
+                .child(select)
                 .child(
-                    Icon::default()
-                        .path(agent.icon)
-                        .size_4()
-                        .mt_0p5()
-                        .flex_none()
-                        .text_color(if enabled {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        }),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_ellipsis()
-                                        .child(agent.name),
-                                )
-                                .when_some(version, |this, version| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_color(theme.muted_foreground)
-                                            .child(version),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if attention {
-                                    theme.warning
+                    div().flex_none().pt_3().pr_3().child(
+                        Switch::new(SharedString::from(format!("agent-enabled-{}", agent.id)))
+                            .accessibility_label(format!("Turn on {}", agent.name))
+                            .checked(enabled)
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                let checked = *checked;
+                                this.update_provider_for(agent.id, cx, |provider| {
+                                    provider.enabled = checked;
+                                });
+                                if checked {
+                                    this.check(agent, cx);
                                 } else {
-                                    theme.muted_foreground
-                                })
-                                .child(status),
-                        ),
-                );
-
-                h_flex()
-                    .id(SharedString::from(format!("agent-provider-{}", agent.id)))
-                    .debug_selector(move || format!("agent-provider-{}", agent.id))
-                    .w_full()
-                    .items_start()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .when(selected, |this| this.bg(theme.muted))
-                    .hover(|this| this.bg(theme.muted.opacity(0.6)))
-                    .child(select)
-                    .child(
-                        div().flex_none().pt_3().pr_3().child(
-                            Switch::new(SharedString::from(format!("agent-enabled-{}", agent.id)))
-                                .accessibility_label(format!("Turn on {}", agent.name))
-                                .checked(enabled)
-                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                    let checked = *checked;
-                                    this.error = preferences::update(cx, |preferences| {
-                                        preferences
-                                            .agents
-                                            .providers
-                                            .entry(agent.id.to_owned())
-                                            .or_default()
-                                            .enabled = checked;
-                                    })
-                                    .err()
-                                    .map(|error| {
-                                        format!("Could not save the agent settings: {error}")
-                                    });
-                                    if checked {
-                                        this.check(agent, cx);
-                                    } else {
-                                        this.checks.remove(agent.id);
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        v_flex().w_full().children(rows)
+                                    this.checks.remove(agent.id);
+                                }
+                            })),
+                    ),
+                )
+        }))
     }
 
     /// The selected agent's name, version and what its check found.
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let agent = self.selected;
         let theme = cx.theme();
         let check = match self.checks.get(agent.id) {
@@ -588,11 +577,12 @@ impl AgentSettings {
             .children(detail)
     }
 
-    fn permissions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn permissions(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let agent = self.selected;
         let ask = self.provider(cx).ask_before_tools;
 
-        section("Permissions").child(row(
+        section("Permissions").child(switch_row(
+            "agent-ask-before-tools",
             "Ask before running tools",
             match (ask, agent.bypass_mode) {
                 (true, _) => format!(
@@ -610,43 +600,26 @@ impl AgentSettings {
                     agent.name
                 ),
             },
-            Switch::new("agent-ask-before-tools")
-                .accessibility_label("Ask before running tools")
-                .checked(ask)
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    let checked = *checked;
-                    this.update_provider(cx, |provider| provider.ask_before_tools = checked);
-                })),
+            ask,
+            cx.listener(|this, checked, _, cx| {
+                let checked = *checked;
+                this.update_provider(cx, |provider| provider.ask_before_tools = checked);
+            }),
             cx,
         ))
     }
 
-    fn runtime(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn runtime(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let agent = self.selected;
-        let field = |title: &'static str, description: String, input: &Entity<InputState>| {
-            v_flex()
-                .w_full()
-                .py_4()
-                .gap_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                .child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description),
-                )
-                .child(Input::new(input).aria_label(title).w_full())
-        };
 
         section("Runtime")
-            .child(field(
+            .child(stacked_field(
                 "Command",
-                "The command that starts the agent's ACP server. Leave it empty for the default."
-                    .to_owned(),
-                &self.command,
+                "The command that starts the agent's ACP server. Leave it empty for the default.",
+                Input::new(&self.command).aria_label("Command").w_full(),
+                cx,
             ))
-            .child(field(
+            .child(stacked_field(
                 "Config folder",
                 format!(
                     "Where {} keeps its settings and sign-in, set with {}. Leave it empty for \
@@ -654,19 +627,15 @@ impl AgentSettings {
                     agent.name,
                     agent.config_directory.name()
                 ),
-                &self.config_directory,
+                Input::new(&self.config_directory)
+                    .aria_label("Config folder")
+                    .w_full(),
+                cx,
             ))
     }
 
-    fn environment(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn environment(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let keyring = if cfg!(target_os = "linux") {
-            "your desktop keyring"
-        } else if cfg!(windows) {
-            "Windows Credential Manager"
-        } else {
-            "macOS Keychain"
-        };
 
         let body: AnyElement = match &self.environment {
             EnvironmentState::Loading(_) => h_flex()
@@ -740,12 +709,8 @@ impl AgentSettings {
         };
 
         section("Environment").child(
-            v_flex()
-                .w_full()
-                .py_4()
+            bordered_block(cx)
                 .gap_3()
-                .border_t_1()
-                .border_color(theme.border)
                 .child(
                     h_flex()
                         .gap_2()
@@ -755,13 +720,13 @@ impl AgentSettings {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("Saving to {keyring}…")),
+                                    .child(format!("Saving to {KEYRING_NAME}…")),
                             )
                         }),
                 )
                 .child(div().text_color(theme.muted_foreground).child(format!(
                     "API keys, base URLs and other settings {} runs with. Their values are \
-                     saved in {keyring}.",
+                     saved in {KEYRING_NAME}.",
                     self.selected.name
                 )))
                 .child(body),
@@ -785,55 +750,42 @@ impl Render for AgentSettings {
             .child(self.environment(cx))
             .child(self.models(cx));
         let list = self.list(window, cx);
-        let theme = cx.theme();
+        let check_button = Button::new("agent-check-all")
+            .debug_selector(|| "agent-check-all".into())
+            .ghost()
+            .small()
+            .icon(Icon::default().path("icons/refresh-cw.svg"))
+            .label(if checking {
+                "Checking…"
+            } else {
+                "Check Again"
+            })
+            .loading(checking)
+            .disabled(checking)
+            .on_click(cx.listener(|this, _, _, cx| this.check_all(cx)))
+            .into_any_element();
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_tokens().lg;
 
-        v_flex()
+        page_shell()
             .debug_selector(|| "agent-settings".into())
-            .w_full()
-            .max_w(layout::PAGE_WIDTH)
-            .gap_6()
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Agents"),
-                            )
-                            .child(
-                                Button::new("agent-check-all")
-                                    .debug_selector(|| "agent-check-all".into())
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::default().path("icons/refresh-cw.svg"))
-                                    .label(if checking {
-                                        "Checking…"
-                                    } else {
-                                        "Check Again"
-                                    })
-                                    .loading(checking)
-                                    .disabled(checking)
-                                    .on_click(cx.listener(|this, _, _, cx| this.check_all(cx))),
-                            ),
-                    )
-                    .child(div().text_color(theme.muted_foreground).child(
-                        "The coding agents the agent panel runs. Each keeps its own sign-in, \
-                         models and tools. Changes save automatically and apply to new threads.",
-                    )),
-            )
+            .child(page_header(
+                "Agents",
+                Some(
+                    "The coding agents the agent panel runs. Each keeps its own sign-in, \
+                     models and tools. Changes save automatically and apply to new threads.",
+                ),
+                Some(check_button),
+                cx,
+            ))
             .child(
                 div()
                     .w_full()
                     .flex()
                     .when(narrow, |this| this.flex_col())
-                    .rounded(theme.radius_tokens().lg)
+                    .rounded(radius)
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .overflow_hidden()
                     .child(
                         div()
@@ -842,14 +794,12 @@ impl Render for AgentSettings {
                                 this.w(rems(16.))
                                     .flex_none()
                                     .border_r_1()
-                                    .border_color(theme.border)
+                                    .border_color(border)
                             })
                             .child(list),
                     )
                     .child(detail),
             )
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_color(cx.theme().danger).child(error))
-            })
+            .children(error_text(self.error.as_deref(), cx))
     }
 }

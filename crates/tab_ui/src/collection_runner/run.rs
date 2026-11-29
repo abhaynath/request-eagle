@@ -155,19 +155,17 @@ impl RunResult {
     /// `logs` keeps the scripts' console output.
     pub fn new(
         position: Position,
-        method: Method,
+        mut method: Method,
         result: Result<Execution, ExecutionFailure>,
         kept: Option<&mut usize>,
         logs: bool,
     ) -> Self {
-        let mut method = method;
-        let mut url = None;
-        let (outcome, mut scripts) = match result {
+        let (url, outcome, mut scripts) = match result {
             Ok(mut execution) => {
-                if let Some(sent) = &execution.sent {
-                    url = Some(crate::response_view::sent_url(sent));
+                let url = execution.sent.as_ref().map(|sent| {
                     method = sent.method;
-                }
+                    crate::response_view::sent_url(sent)
+                });
                 let scripts = std::mem::take(&mut execution.scripts);
                 let Response::Http(response) = &execution.response;
                 let (status, elapsed, size) =
@@ -182,6 +180,7 @@ impl RunResult {
                 };
 
                 (
+                    url,
                     Outcome::Response {
                         status,
                         elapsed,
@@ -197,7 +196,7 @@ impl RunResult {
                     error => Outcome::Failed(error.message_without_url()),
                 };
 
-                (outcome, failure.scripts)
+                (None, outcome, failure.scripts)
             }
         };
 
@@ -216,8 +215,24 @@ impl RunResult {
         }
     }
 
+    pub fn url<'a>(&'a self, request: &'a RunRequest) -> &'a str {
+        self.url.as_deref().unwrap_or(&request.request.path)
+    }
+
     pub fn tests(&self) -> impl Iterator<Item = &request::ScriptTest> {
         self.scripts.iter().flat_map(|report| &report.tests)
+    }
+
+    pub fn test_counts(&self) -> (usize, usize) {
+        self.tests()
+            .fold((0, 0), |(passed, failed), test| match test.error {
+                None => (passed + 1, failed),
+                Some(_) => (passed, failed + 1),
+            })
+    }
+
+    pub fn log_count(&self) -> usize {
+        self.scripts.iter().map(|report| report.logs.len()).sum()
     }
 
     /// A request that failed or whose script failed, as opposed to a test.
@@ -249,22 +264,12 @@ pub(crate) struct Totals {
 
 impl Totals {
     pub fn add(&mut self, result: &RunResult) {
-        let (mut passed, mut failed) = (0, 0);
-        for test in result.tests() {
-            match test.error {
-                None => passed += 1,
-                Some(_) => failed += 1,
-            }
-        }
+        let (passed, failed) = result.test_counts();
         self.passed += passed;
         self.failed += failed;
         self.passing_requests += usize::from(passed > 0);
         self.failing_requests += usize::from(failed > 0);
-        self.logs += result
-            .scripts
-            .iter()
-            .map(|report| report.logs.len())
-            .sum::<usize>();
+        self.logs += result.log_count();
 
         match result.outcome {
             Outcome::Response { elapsed, .. } => {

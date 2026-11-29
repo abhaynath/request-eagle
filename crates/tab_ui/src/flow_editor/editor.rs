@@ -2,7 +2,6 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
-    time::SystemTime,
 };
 
 use collection::{Collections, FileEntry, SavedLocation};
@@ -23,7 +22,31 @@ use super::{
     picker::Picker,
     run::RunState,
 };
-use crate::{Environments, variables::VariableScope};
+use crate::{
+    Environments,
+    variables::{VariableScope, VariablesVersion},
+};
+
+// Canvas shortcuts apply while the canvas has focus, not while typing in
+// one of its settings.
+gpui_kit::actions!(
+    flow_editor,
+    [
+        DeleteSelection,
+        SelectAllBlocks,
+        CopyBlocks,
+        PasteBlocks,
+        DuplicateBlocks,
+        UndoFlowEdit,
+        RedoFlowEdit,
+        AddBlock,
+        ZoomIn,
+        ZoomOut,
+        ZoomToFit,
+        ArrangeBlocks,
+        StopFlow,
+    ]
+);
 
 /// A saved HTTP request that flows can send.
 #[derive(Clone)]
@@ -82,6 +105,14 @@ impl FlowRequest {
             collection_auth: collection_auth.clone(),
         })
     }
+
+    /// Whether a lowercased, trimmed search query matches this request.
+    pub(super) fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.name.to_lowercase().contains(query)
+            || self.request.path.to_lowercase().contains(query)
+            || self.location.to_lowercase().contains(query)
+    }
 }
 
 /// An input or output of a block.
@@ -104,13 +135,27 @@ pub(super) struct RequestInfo {
     pub collection: PathBuf,
 }
 
+impl From<FlowRequest> for RequestInfo {
+    fn from(saved: FlowRequest) -> Self {
+        Self {
+            method: saved.request.method.as_str(),
+            path: SharedString::from(saved.request.path.clone()),
+            variables: flow::request_variables(&saved.request, &saved.collection_auth)
+                .into_iter()
+                .map(SharedString::from)
+                .collect(),
+            collection: saved.collection,
+            name: saved.name,
+        }
+    }
+}
+
 /// The variables a collection's requests find a value for, from the
 /// collection, the active environment and the session, and what they were
 /// read from, to tell when they change.
 struct FilledNames {
-    revision: u64,
+    version: VariablesVersion,
     active: Option<PathBuf>,
-    versions: Vec<Option<SystemTime>>,
     names: Rc<HashSet<String>>,
 }
 
@@ -130,18 +175,17 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub fn input_position(&self, index: usize) -> Point<f32> {
-        point(
-            self.bounds.origin.x,
-            self.bounds.origin.y + geometry::port_offset(index),
-        )
+    pub fn ports(&self, output: bool) -> &[SharedString] {
+        if output { &self.outputs } else { &self.inputs }
     }
 
-    pub fn output_position(&self, index: usize) -> Point<f32> {
-        point(
-            self.bounds.origin.x + self.bounds.size.width,
-            self.bounds.origin.y + geometry::port_offset(index),
-        )
+    pub fn port_position(&self, index: usize, output: bool) -> Point<f32> {
+        let x = if output {
+            self.bounds.origin.x + self.bounds.size.width
+        } else {
+            self.bounds.origin.x
+        };
+        point(x, self.bounds.origin.y + geometry::port_offset(index))
     }
 }
 
@@ -370,13 +414,12 @@ impl FlowEditor {
             if let BlockKind::HttpRequest { request: id } = &block.kind
                 && !self.request_info.contains_key(id)
             {
-                let info = FlowRequest::find(self.collections.read(cx), id)
-                    .map(|saved| self.describe_request(saved));
+                let info = FlowRequest::find(self.collections.read(cx), id).map(RequestInfo::from);
                 self.request_info.insert(id.clone(), info);
             }
         }
 
-        let collections: Vec<PathBuf> = self
+        let collections: HashSet<PathBuf> = self
             .request_info
             .values()
             .flatten()
@@ -401,27 +444,18 @@ impl FlowEditor {
         let mut start_count = 0usize;
 
         for block in &self.flow.blocks {
-            let mut inputs: Vec<SharedString> = block
-                .kind
-                .inputs()
-                .into_iter()
-                .map(|name| SharedString::from(name.into_owned()))
-                .collect();
-            let mut request = None;
-            let mut names = None;
-
-            if let BlockKind::HttpRequest { request: id } = &block.kind {
-                // Send also fills a `{{send}}` variable, so it is drawn once.
-                if let Some(Some(info)) = self.request_info.get(id) {
-                    for variable in &info.variables {
-                        if !inputs.contains(variable) {
-                            inputs.push(variable.clone());
-                        }
-                    }
-                    request = Some(info.clone());
-                    names = filled.get(&info.collection).cloned();
+            let request = match &block.kind {
+                BlockKind::HttpRequest { request: id } => {
+                    self.request_info.get(id).cloned().flatten()
                 }
+                _ => None,
+            };
+            let mut inputs = Self::block_inputs(&block.kind, request.as_ref());
+            let names = request
+                .as_ref()
+                .and_then(|info| filled.get(&info.collection).cloned());
 
+            if matches!(block.kind, BlockKind::HttpRequest { .. }) {
                 // A connected input stays while its variable is out of the
                 // request, so the connection can be seen and removed.
                 for &input in connected.get(block.id.as_str()).into_iter().flatten() {
@@ -491,57 +525,62 @@ impl FlowEditor {
         self.layouts = layouts;
     }
 
-    /// What an HTTP Request block shows of a saved request.
-    fn describe_request(&self, saved: FlowRequest) -> RequestInfo {
-        RequestInfo {
-            method: saved.request.method.as_str(),
-            path: SharedString::from(saved.request.path.clone()),
-            variables: flow::request_variables(&saved.request, &saved.collection_auth)
-                .into_iter()
-                .map(SharedString::from)
-                .collect(),
-            collection: saved.collection,
-            name: saved.name,
+    pub(super) fn collection_scope(&self, collection: &Path) -> VariableScope {
+        VariableScope::for_path(
+            Some(collection.join("environment.toml")),
+            &self.sessions,
+            self.environments.clone(),
+        )
+    }
+
+    fn request_info_for(&self, id: &str, cx: &App) -> Option<RequestInfo> {
+        match self.request_info.get(id) {
+            Some(info) => info.clone(),
+            None => FlowRequest::find(self.collections.read(cx), id).map(RequestInfo::from),
         }
+    }
+
+    fn block_inputs(kind: &BlockKind, request: Option<&RequestInfo>) -> Vec<SharedString> {
+        let mut inputs: Vec<SharedString> = kind
+            .inputs()
+            .into_iter()
+            .map(|name| SharedString::from(name.into_owned()))
+            .collect();
+
+        // Send also fills a `{{send}}` variable, so it is drawn once.
+        if let Some(info) = request {
+            for variable in &info.variables {
+                if !inputs.contains(variable) {
+                    inputs.push(variable.clone());
+                }
+            }
+        }
+        inputs
     }
 
     /// The variables a collection's requests find a value for, read again
     /// only when the session, the active environment or their files change.
     fn filled(&mut self, collection: &Path, cx: &App) -> Rc<HashSet<String>> {
-        let environment = collection.join("environment.toml");
-        let scope = VariableScope {
-            path: Some(environment.clone()),
-            session: self.sessions.for_path(Some(&environment)),
-            environments: self.environments.clone(),
-            names: None,
-        };
-        let revision = scope.session.revision();
+        let scope = self.collection_scope(collection);
+        let version = scope.version(cx);
         let active = self
             .environments
             .as_ref()
             .and_then(|environments| environments.read(cx).active_path());
-        let versions = scope.file_versions(cx);
 
         if let Some(known) = self.filled_names.get(collection)
-            && known.revision == revision
+            && known.version == version
             && known.active == active
-            && known.versions == versions
         {
             return known.names.clone();
         }
 
-        let names: Rc<HashSet<String>> = Rc::new(
-            scope
-                .values(cx)
-                .map(|values| values.into_keys().collect())
-                .unwrap_or_default(),
-        );
+        let names: Rc<HashSet<String>> = Rc::new(scope.resolved_values(cx).into_keys().collect());
         self.filled_names.insert(
             collection.to_owned(),
             FilledNames {
-                revision,
+                version,
                 active,
-                versions,
                 names: names.clone(),
             },
         );
@@ -559,16 +598,10 @@ impl FlowEditor {
         {
             return SharedString::from(title.to_owned());
         }
-        if let BlockKind::HttpRequest { request } = &block.kind {
-            let name = match self.request_info.get(request) {
-                Some(info) => info.as_ref().map(|info| info.name.clone()),
-                None => {
-                    FlowRequest::find(self.collections.read(cx), request).map(|saved| saved.name)
-                }
-            };
-            if let Some(name) = name {
-                return name;
-            }
+        if let BlockKind::HttpRequest { request } = &block.kind
+            && let Some(info) = self.request_info_for(request, cx)
+        {
+            return info.name;
         }
         SharedString::from(block.title().to_owned())
     }
@@ -576,39 +609,28 @@ impl FlowEditor {
     /// The port nearest to a canvas position, within reach of the pointer.
     pub(super) fn port_at(&self, position: Point<f32>, outputs: bool) -> Option<PortRef> {
         let reach = geometry::GRAB / self.viewport.scale(self.rem);
-        let mut nearest: Option<(f32, PortRef)> = None;
 
-        for block in &self.flow.blocks {
-            let Some(layout) = self.layouts.get(&block.id) else {
-                continue;
-            };
-            let ports = if outputs {
-                &layout.outputs
-            } else {
-                &layout.inputs
-            };
-
-            for (index, port) in ports.iter().enumerate() {
-                let at = if outputs {
-                    layout.output_position(index)
-                } else {
-                    layout.input_position(index)
-                };
-                let distance = ((at.x - position.x).powi(2) + (at.y - position.y).powi(2)).sqrt();
-                if distance <= reach && nearest.as_ref().is_none_or(|(best, _)| distance < *best) {
-                    nearest = Some((
-                        distance,
-                        PortRef {
-                            block: block.id.clone(),
-                            port: port.to_string(),
-                            output: outputs,
-                        },
-                    ));
-                }
-            }
-        }
-
-        nearest.map(|(_, port)| port)
+        self.flow
+            .blocks
+            .iter()
+            .filter_map(|block| Some((block, self.layouts.get(&block.id)?)))
+            .flat_map(|(block, layout)| {
+                layout
+                    .ports(outputs)
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, port)| {
+                        let at = layout.port_position(i, outputs);
+                        ((at.x - position.x).hypot(at.y - position.y), block, port)
+                    })
+            })
+            .filter(|(distance, _, _)| *distance <= reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, block, port)| PortRef {
+                block: block.id.clone(),
+                port: port.to_string(),
+                output: outputs,
+            })
     }
 
     /// The port a connection being drawn would join if it was dropped now.
@@ -624,14 +646,11 @@ impl FlowEditor {
     /// frame works like the canvas: its connections can be chosen and areas
     /// selected there.
     pub(super) fn block_at(&self, position: Point<f32>) -> Option<String> {
+        let point_box = Bounds::new(position, size(0., 0.));
         let at = |block: &&Block| {
-            self.layouts.get(&block.id).is_some_and(|layout| {
-                let bounds = layout.bounds;
-                position.x >= bounds.origin.x
-                    && position.x <= bounds.origin.x + bounds.size.width
-                    && position.y >= bounds.origin.y
-                    && position.y <= bounds.origin.y + bounds.size.height
-            })
+            self.layouts
+                .get(&block.id)
+                .is_some_and(|layout| geometry::contains(&layout.bounds, &point_box))
         };
         let note = |block: &&Block| matches!(block.kind, BlockKind::Note { .. });
         let grip = |block: &&Block| {
@@ -703,8 +722,8 @@ impl FlowEditor {
 
         let bottom = |layout: &Layout| layout.bounds.origin.y + layout.bounds.size.height;
         Some(geometry::route(
-            from.output_position(output),
-            to.input_position(input),
+            from.port_position(output, true),
+            to.port_position(input, false),
             (bottom(from), bottom(to)),
         ))
     }
@@ -716,21 +735,17 @@ impl FlowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_connection = None;
-        self.history.seal();
-
+        let mut selection = std::mem::take(&mut self.selection);
         if additive {
-            if let Some(index) = self.selection.iter().position(|selected| selected == id) {
-                self.selection.remove(index);
+            if let Some(index) = selection.iter().position(|selected| selected == id) {
+                selection.remove(index);
             } else {
-                self.selection.push(id.to_owned());
+                selection.push(id.to_owned());
             }
-        } else if !self.selection.iter().any(|selected| selected == id) {
-            self.selection = vec![id.to_owned()];
+        } else if !selection.iter().any(|selected| selected == id) {
+            selection = vec![id.to_owned()];
         }
-
-        self.sync_inspector(window, cx);
-        cx.notify();
+        self.set_selection(selection, window, cx);
     }
 
     pub(super) fn set_selection(
@@ -789,28 +804,27 @@ impl FlowEditor {
             None,
             |flow| {
                 // A drawn connection reaches the new block's first matching port.
-                if let Some(from) = from {
-                    let connection = if from.output {
-                        block.kind.inputs().first().map(|input| Connection {
-                            from: from.block,
-                            output: from.port,
-                            to: block.id.clone(),
-                            input: input.to_string(),
-                        })
+                let connection = from.and_then(|from| {
+                    let output = !from.output;
+                    let port = if from.output {
+                        block.kind.inputs()
                     } else {
-                        block.kind.outputs().first().map(|output| Connection {
-                            from: block.id.clone(),
-                            output: output.to_string(),
-                            to: from.block,
-                            input: from.port,
-                        })
-                    };
-                    flow.blocks.push(block);
-                    if let Some(connection) = connection {
-                        flow.connect(connection);
+                        block.kind.outputs()
                     }
-                } else {
-                    flow.blocks.push(block);
+                    .into_iter()
+                    .next()?;
+                    connection_between(
+                        from,
+                        PortRef {
+                            block: block.id.clone(),
+                            port: port.into_owned(),
+                            output,
+                        },
+                    )
+                });
+                flow.blocks.push(block);
+                if let Some(connection) = connection {
+                    flow.connect(connection);
                 }
 
                 // Like Postman, a new loop comes with the Collect block that
@@ -845,20 +859,11 @@ impl FlowEditor {
     /// The size a block is drawn at before it has run, with a row for each
     /// variable of an HTTP Request block's request.
     fn drawn_size(&self, kind: &BlockKind, cx: &App) -> Size<f32> {
-        let mut inputs: Vec<String> = kind
-            .inputs()
-            .into_iter()
-            .map(|name| name.into_owned())
-            .collect();
-        if let BlockKind::HttpRequest { request } = kind
-            && let Some(saved) = FlowRequest::find(self.collections.read(cx), request)
-        {
-            for variable in flow::request_variables(&saved.request, &saved.collection_auth) {
-                if !inputs.contains(&variable) {
-                    inputs.push(variable);
-                }
-            }
-        }
+        let request = match kind {
+            BlockKind::HttpRequest { request } => self.request_info_for(request, cx),
+            _ => None,
+        };
+        let inputs = Self::block_inputs(kind, request.as_ref());
         let rows = inputs.len().max(kind.outputs().len());
         geometry::block_size(kind, rows, false)
     }
@@ -969,19 +974,15 @@ impl FlowEditor {
         self.set_selection(pasted, window, cx);
     }
 
-    pub(super) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.history.undo(&mut self.flow) {
-            self.after_history(window, cx);
+    pub(super) fn step_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = if undo {
+            self.history.undo(&mut self.flow)
+        } else {
+            self.history.redo(&mut self.flow)
+        };
+        if !changed {
+            return;
         }
-    }
-
-    pub(super) fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.history.redo(&mut self.flow) {
-            self.after_history(window, cx);
-        }
-    }
-
-    fn after_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selection
             .retain(|id| self.flow.blocks.iter().any(|block| block.id == *id));
         self.selected_connection = None;
@@ -993,8 +994,8 @@ impl FlowEditor {
     }
 
     pub(super) fn arrange(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let layouts = &self.layouts;
-        let sizes: HashMap<String, Size<f32>> = layouts
+        let sizes: HashMap<String, Size<f32>> = self
+            .layouts
             .iter()
             .map(|(id, layout)| (id.clone(), layout.bounds.size))
             .collect();
@@ -1027,13 +1028,17 @@ impl FlowEditor {
         self.zoom_to(geometry::step_zoom(self.viewport.zoom, zoom_in), cx);
     }
 
-    pub(super) fn zoom_to_fit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let content = geometry::union(self.layouts.values().map(|layout| layout.bounds));
-        if let Some(content) = content
-            && self.view.size.width > px(0.)
+    /// Fit the viewport to all blocks when the canvas has a size.
+    pub(super) fn fit_viewport(&mut self) {
+        if self.view.size.width > px(0.)
+            && let Some(content) = geometry::union(self.layouts.values().map(|l| l.bounds))
         {
             self.viewport = Viewport::fit(content, self.view.size, self.rem);
         }
+    }
+
+    pub(super) fn zoom_to_fit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.fit_viewport();
         cx.notify();
     }
 
@@ -1062,19 +1067,14 @@ impl FlowEditor {
     /// Move the view as little as it takes to show a block. Returns whether
     /// it moved.
     pub(super) fn reveal_now(&mut self, id: &str) -> bool {
-        let Some(layout) = self.layouts.get(id) else {
+        let Some(viewport) = self.layouts.get(id).and_then(|layout| {
+            self.viewport
+                .revealing(layout.bounds, self.view.size, self.rem)
+        }) else {
             return false;
         };
-        match self
-            .viewport
-            .revealing(layout.bounds, self.view.size, self.rem)
-        {
-            Some(viewport) => {
-                self.viewport = viewport;
-                true
-            }
-            None => false,
-        }
+        self.viewport = viewport;
+        true
     }
 
     /// Where blocks added from the keyboard go: under the pointer when it
@@ -1111,10 +1111,9 @@ pub(super) fn connection_between(a: PortRef, b: PortRef) -> Option<Connection> {
 
 impl Render for FlowEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.rem = window.rem_size();
-        self.update_layouts(cx);
-
         let rem = window.rem_size();
+        self.rem = rem;
+        self.update_layouts(cx);
         let inspector = self.render_inspector(cx);
         let inspected = inspector.is_some();
         let canvas = h_resizable("flow-inspector-split")

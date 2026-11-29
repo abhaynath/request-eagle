@@ -95,27 +95,23 @@ pub(super) fn block_size(kind: &BlockKind, rows: usize, message: bool) -> Size<f
         return size(width(kind), height.unwrap_or(NOTE_SIZE.height));
     }
 
-    let body = if message && body_height(kind) < MESSAGE {
-        MESSAGE
-    } else {
-        body_height(kind)
-    };
+    let body = body_height(kind).max(if message { MESSAGE } else { 0. });
     size(width(kind), HEADER + ROW * rows as f32 + body)
 }
 
 /// The zoom a zoom button goes to from `zoom`: the next step in or out.
 pub(super) fn step_zoom(zoom: f32, zoom_in: bool) -> f32 {
     // Zooms a pinch left between steps go to the nearest step past them.
-    let next = if zoom_in {
-        ZOOM_STEPS.iter().copied().find(|step| *step > zoom + 0.005)
+    if zoom_in {
+        ZOOM_STEPS.iter().copied().find(|&step| step > zoom + 0.005)
     } else {
         ZOOM_STEPS
             .iter()
             .copied()
             .rev()
-            .find(|step| *step < zoom - 0.005)
-    };
-    next.unwrap_or(zoom)
+            .find(|&step| step < zoom - 0.005)
+    }
+    .unwrap_or(zoom)
 }
 
 /// How far down a block the port of a row is.
@@ -315,16 +311,9 @@ pub(super) fn route(from: Point<f32>, to: Point<f32>, bottoms: (f32, f32)) -> Ve
 
     let below = bottoms.0.max(bottoms.1) + LOOP_DROP;
     let bend = 48.;
-    let line = |a: Point<f32>, b: Point<f32>| {
-        [
-            a,
-            point(a.x + (b.x - a.x) / 3., a.y),
-            point(a.x + (b.x - a.x) * 2. / 3., b.y),
-            b,
-        ]
-    };
     let down = point(from.x, below);
     let up = point(to.x, below);
+    let third = (up.x - down.x) / 3.;
 
     vec![
         // Out to the right and down below the blocks.
@@ -334,38 +323,40 @@ pub(super) fn route(from: Point<f32>, to: Point<f32>, bottoms: (f32, f32)) -> Ve
             point(from.x + bend, below),
             down,
         ],
-        line(down, up),
+        [
+            down,
+            point(down.x + third, below),
+            point(down.x + third * 2., below),
+            up,
+        ],
         // Up and into the input from the left.
         [up, point(to.x - bend, below), point(to.x - bend, to.y), to],
     ]
 }
 
-/// The points along a connection's curve, for drawing and hit testing.
-pub(super) fn wire_points(curve: &[Point<f32>; 4], segments: usize) -> Vec<Point<f32>> {
-    (0..=segments)
-        .map(|step| {
-            let t = step as f32 / segments as f32;
-            let u = 1. - t;
-            let [a, b, c, d] = curve;
-            point(
-                u * u * u * a.x + 3. * u * u * t * b.x + 3. * u * t * t * c.x + t * t * t * d.x,
-                u * u * u * a.y + 3. * u * u * t * b.y + 3. * u * t * t * c.y + t * t * t * d.y,
-            )
-        })
-        .collect()
+/// A point along a cubic Bezier curve at `t` in `0..=1`.
+fn bezier(curve: &[Point<f32>; 4], t: f32) -> Point<f32> {
+    let u = 1. - t;
+    let [a, b, c, d] = curve;
+    point(
+        u * u * u * a.x + 3. * u * u * t * b.x + 3. * u * t * t * c.x + t * t * t * d.x,
+        u * u * u * a.y + 3. * u * u * t * b.y + 3. * u * t * t * c.y + t * t * t * d.y,
+    )
 }
 
 /// How far a position is from a connection's curves.
 pub(super) fn distance_to_wire(position: Point<f32>, curves: &[[Point<f32>; 4]]) -> f32 {
-    curves
-        .iter()
-        .flat_map(|curve| {
-            wire_points(curve, 32)
-                .windows(2)
-                .map(|segment| distance_to_segment(position, segment[0], segment[1]))
-                .collect::<Vec<_>>()
-        })
-        .fold(f32::INFINITY, f32::min)
+    const SEGMENTS: usize = 32;
+
+    curves.iter().fold(f32::INFINITY, |mut best, curve| {
+        let mut prev = curve[0];
+        for step in 1..=SEGMENTS {
+            let next = bezier(curve, step as f32 / SEGMENTS as f32);
+            best = best.min(distance_to_segment(position, prev, next));
+            prev = next;
+        }
+        best
+    })
 }
 
 fn distance_to_segment(position: Point<f32>, start: Point<f32>, end: Point<f32>) -> f32 {
@@ -376,9 +367,8 @@ fn distance_to_segment(position: Point<f32>, start: Point<f32>, end: Point<f32>)
     } else {
         (((position.x - start.x) * dx + (position.y - start.y) * dy) / length).clamp(0., 1.)
     };
-    let (x, y) = (start.x + t * dx, start.y + t * dy);
 
-    ((position.x - x).powi(2) + (position.y - y).powi(2)).sqrt()
+    (position.x - (start.x + t * dx)).hypot(position.y - (start.y + t * dy))
 }
 
 /// The rectangle between two corners, in either order.

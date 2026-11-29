@@ -1,5 +1,3 @@
-use super::theme_preview::ThemePreview;
-
 use gpui_kit::component::{
     button::*,
     select::{SearchableVec, Select, SelectEvent, SelectState},
@@ -8,26 +6,25 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use preferences::{AppearanceMode, AppearancePreferences, Preferences};
 
-use crate::layout;
-
-type FontList = SearchableVec<SharedString>;
+use super::theme_preview::ThemePreview;
+use crate::layout::{self, SelectOptions, error_text, page_header, page_shell, save_preferences};
 
 const THEME_CARD_WIDTH: Rems = rems(12.);
 
 #[derive(Clone)]
-pub(super) enum PageRow {
+enum PageRow {
     Header,
     Heading(bool),
     Themes(Vec<usize>),
 }
 
 pub(crate) struct AppearanceSettings {
-    font: Entity<SelectState<FontList>>,
-    pub(super) previews: Vec<ThemePreview>,
-    pub(super) theme_focus: Vec<FocusHandle>,
-    pub(super) list: gpui_kit::ListState,
-    pub(super) rows: Vec<PageRow>,
-    pub(super) columns: usize,
+    font: Entity<SelectState<SelectOptions>>,
+    previews: Vec<ThemePreview>,
+    theme_focus: Vec<FocusHandle>,
+    list: gpui_kit::ListState,
+    rows: Vec<PageRow>,
+    columns: usize,
     layout_font_size: Pixels,
     error: Option<String>,
     _font_subscription: Subscription,
@@ -62,17 +59,18 @@ impl AppearanceSettings {
             .searchable(true)
         });
 
-        let subscription = cx.subscribe(&font, |this, _, event: &SelectEvent<FontList>, cx| {
-            if let SelectEvent::Confirm(Some(font)) = event {
-                let font = if font == "Default monospace" {
-                    String::new()
-                } else {
-                    font.to_string()
-                };
+        let subscription =
+            cx.subscribe(&font, |this, _, event: &SelectEvent<SelectOptions>, cx| {
+                if let SelectEvent::Confirm(Some(font)) = event {
+                    let font = if font == "Default monospace" {
+                        String::new()
+                    } else {
+                        font.to_string()
+                    };
 
-                this.save(|appearance| appearance.editor_font = font, cx);
-            }
-        });
+                    this.save(|appearance| appearance.editor_font = font, cx);
+                }
+            });
 
         let previews = ThemePreview::catalog(cx);
         let theme_focus = previews.iter().map(|_| cx.focus_handle()).collect();
@@ -94,9 +92,7 @@ impl AppearanceSettings {
 
     fn save(&mut self, change: impl FnOnce(&mut AppearancePreferences), cx: &mut Context<Self>) {
         let had_error = self.error.is_some();
-        self.error = preferences::update(cx, |preferences| change(&mut preferences.appearance))
-            .err()
-            .map(|error| format!("Could not save appearance settings: {error}"));
+        self.error = save_preferences("appearance settings", |p| change(&mut p.appearance), cx);
 
         if had_error != self.error.is_some() && !self.rows.is_empty() {
             self.list.remeasure_items(0..1);
@@ -105,7 +101,7 @@ impl AppearanceSettings {
         cx.notify();
     }
 
-    fn mode_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn mode_buttons(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let selected = cx.global::<Preferences>().appearance.mode;
 
         h_flex().gap_2().children(
@@ -130,7 +126,7 @@ impl AppearanceSettings {
         )
     }
 
-    fn theme_cards(&self, indices: &[usize], cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn theme_cards(&self, indices: &[usize], cx: &Context<Self>) -> impl IntoElement + use<> {
         let appearance = &cx.global::<Preferences>().appearance;
 
         h_flex().gap_3().children(indices.iter().map(|&index| {
@@ -210,12 +206,12 @@ impl AppearanceSettings {
             .rows
             .iter()
             .enumerate()
-            .flat_map(|(row, item)| match item {
-                PageRow::Themes(indices) => indices
-                    .iter()
-                    .map(move |&index| (row, index))
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
+            .flat_map(|(row, item)| {
+                let indices = match item {
+                    PageRow::Themes(indices) => indices.as_slice(),
+                    _ => &[],
+                };
+                indices.iter().map(move |&index| (row, index))
             })
             .collect::<Vec<_>>();
 
@@ -245,19 +241,59 @@ impl AppearanceSettings {
         cx.notify();
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let font_size = cx.global::<Preferences>().appearance.interface_font_size;
+        let font_controls = {
+            let step = |id: &'static str,
+                        icon: IconName,
+                        label: &'static str,
+                        disabled: bool,
+                        delta: f32| {
+                Button::new(id)
+                    .outline()
+                    .icon(icon)
+                    .disabled(disabled)
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.save(|appearance| appearance.interface_font_size += delta, cx);
+                    }))
+            };
 
-        v_flex()
-            .w_full()
-            .max_w(layout::PAGE_WIDTH)
-            .gap_6()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Appearance"),
-            )
+            h_flex()
+                .gap_2()
+                .child(step(
+                    "font-size-decrease",
+                    IconName::Minus,
+                    "Decrease interface font size",
+                    font_size <= 12.,
+                    -1.,
+                ))
+                .child(
+                    div()
+                        .min_w_12()
+                        .text_center()
+                        .child(format!("{font_size:.0} px")),
+                )
+                .child(step(
+                    "font-size-increase",
+                    IconName::Plus,
+                    "Increase interface font size",
+                    font_size >= 24.,
+                    1.,
+                ))
+                .child(
+                    Button::new("font-size-reset")
+                        .ghost()
+                        .label("Reset")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save(|appearance| appearance.interface_font_size = 16., cx);
+                        })),
+                )
+        };
+
+        page_shell()
+            .child(page_header("Appearance", None, None, cx))
             .child(
                 v_flex()
                     .gap_3()
@@ -320,60 +356,10 @@ impl AppearanceSettings {
                             .flex_wrap()
                             .gap_3()
                             .child("Interface font size")
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("font-size-decrease")
-                                            .outline()
-                                            .icon(IconName::Minus)
-                                            .disabled(font_size <= 12.)
-                                            .accessibility_label("Decrease interface font size")
-                                            .tooltip("Decrease interface font size")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save(
-                                                    |appearance| appearance.interface_font_size -= 1.,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_12()
-                                            .text_center()
-                                            .child(format!("{font_size:.0} px")),
-                                    )
-                                    .child(
-                                        Button::new("font-size-increase")
-                                            .outline()
-                                            .icon(IconName::Plus)
-                                            .disabled(font_size >= 24.)
-                                            .accessibility_label("Increase interface font size")
-                                            .tooltip("Increase interface font size")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save(
-                                                    |appearance| appearance.interface_font_size += 1.,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("font-size-reset")
-                                            .ghost()
-                                            .label("Reset")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save(
-                                                    |appearance| appearance.interface_font_size = 16.,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
+                            .child(font_controls),
                     ),
             )
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_sm().text_color(cx.theme().danger).child(error))
-            })
+            .children(error_text(self.error.as_deref(), cx))
     }
 
     fn update_rows(&mut self, width: Pixels, font_size: Pixels) {
@@ -408,7 +394,7 @@ impl AppearanceSettings {
         self.list.reset(self.rows.len());
     }
 
-    fn row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(index) else {
             return div().into_any_element();
         };
@@ -459,7 +445,7 @@ impl Render for AppearanceSettings {
         let padding = layout::page_inset(window).to_pixels(window.rem_size());
         let font_size = cx.theme().font_size;
         let weak = cx.entity().downgrade();
-        let row_view = cx.entity().downgrade();
+        let row_view = weak.clone();
 
         div()
             .size_full()

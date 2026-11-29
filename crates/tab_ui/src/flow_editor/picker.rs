@@ -151,12 +151,7 @@ impl FlowEditor {
             items.extend(
                 FlowRequest::all(self.collections.read(cx))
                     .into_iter()
-                    .filter(|request| {
-                        query.is_empty()
-                            || matches(&request.name)
-                            || matches(&request.request.path)
-                            || matches(&request.location)
-                    })
+                    .filter(|request| request.matches(&query))
                     .take(REQUEST_LIMIT)
                     .map(|request| PickerItem::Request(Box::new(request))),
             );
@@ -188,12 +183,13 @@ impl FlowEditor {
         // A connection drawn to the picker reaches the new block's first
         // port where the connection was dropped.
         let position = match &picker.from {
-            Some(from) if from.output => point(
-                picker.position.x,
-                picker.position.y - geometry::port_offset(0),
-            ),
-            Some(_) => point(
-                picker.position.x - geometry::width(&kind),
+            Some(from) => point(
+                picker.position.x
+                    - if from.output {
+                        0.
+                    } else {
+                        geometry::width(&kind)
+                    },
                 picker.position.y - geometry::port_offset(0),
             ),
             None => picker.position,
@@ -211,33 +207,28 @@ impl FlowEditor {
         let Some(picker) = &self.picker else {
             return;
         };
-        let count = self.picker_items(picker, cx).len();
+        let mut items = self.picker_items(picker, cx);
 
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.picker = None;
                 window.focus(&self.focus, cx);
             }
-            "down" if count > 0 => {
+            "down" | "up" if !items.is_empty() => {
                 if let Some(picker) = &mut self.picker {
-                    picker.highlighted = (picker.highlighted + 1) % count;
-                    picker.scroll.scroll_to_item(picker.highlighted);
-                }
-            }
-            "up" if count > 0 => {
-                if let Some(picker) = &mut self.picker {
-                    picker.highlighted = (picker.highlighted + count - 1) % count;
+                    let step = if event.keystroke.key == "down" {
+                        1
+                    } else {
+                        items.len() - 1
+                    };
+                    picker.highlighted = (picker.highlighted + step) % items.len();
                     picker.scroll.scroll_to_item(picker.highlighted);
                 }
             }
             "enter" => {
-                let item = self.picker.as_ref().and_then(|picker| {
-                    self.picker_items(picker, cx)
-                        .into_iter()
-                        .nth(picker.highlighted)
-                });
-                if let Some(item) = item {
-                    self.pick(item, window, cx);
+                let index = self.picker.as_ref().map_or(usize::MAX, |p| p.highlighted);
+                if index < items.len() {
+                    self.pick(items.swap_remove(index), window, cx);
                 }
             }
             _ => return,
@@ -294,15 +285,7 @@ impl FlowEditor {
         let theme = cx.theme();
         let items = self.picker_items(picker, cx);
         let bounds = self.picker_bounds(picker);
-        // Each group is headed by its name.
-        let headings: Vec<Option<&'static str>> = items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let starts = index == 0 || items[index - 1].category() != item.category();
-                starts.then(|| CATEGORIES[item.category()])
-            })
-            .collect();
+        let mut last_category = None;
 
         v_flex()
             .id("flow-block-picker")
@@ -345,8 +328,9 @@ impl FlowEditor {
                         )
                     })
                     .children(items.into_iter().enumerate().map(|(index, item)| {
-                        let highlighted = index == picker.highlighted;
-                        let heading = headings[index].map(|heading| {
+                        let cat = item.category();
+                        let heading = (last_category != Some(cat)).then(|| {
+                            last_category = Some(cat);
                             div()
                                 .px_2()
                                 .pt_2()
@@ -354,64 +338,88 @@ impl FlowEditor {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
-                                .child(heading)
+                                .child(CATEGORIES[cat])
                         });
-                        let row =
-                            h_flex()
-                                .id(("flow-picker-item", index))
-                                .debug_selector(move || format!("flow-picker-item-{index}"))
-                                .h_8()
-                                .px_2()
-                                .gap_2()
-                                .rounded(theme.radius_tokens().md)
-                                .text_sm()
-                                .when(highlighted, |this| this.bg(theme.accent))
-                                .hover(|this| this.bg(theme.accent.opacity(0.7)))
-                                .on_click(cx.listener({
-                                    let item = item.clone();
-                                    move |this, _, window, cx| this.pick(item.clone(), window, cx)
-                                }))
-                                .child(match &item {
-                                    PickerItem::Block(block_type) => h_flex()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(
-                                            Icon::default()
-                                                .path(icon(*block_type))
-                                                .size_4()
-                                                .flex_none()
-                                                .text_color(color(*block_type, cx)),
-                                        )
-                                        .child(div().flex_none().child(block_type.name()))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_ellipsis()
-                                                .text_color(theme.muted_foreground)
-                                                .child(block_type.description()),
-                                        ),
-                                    PickerItem::Request(request) => h_flex()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(div().flex_none().child(method_label(
-                                            request.request.method.as_str(),
-                                            cx,
-                                        )))
-                                        .child(div().flex_none().child(request.name.clone()))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_ellipsis()
-                                                .text_color(theme.muted_foreground)
-                                                .child(request.location.clone()),
-                                        ),
-                                });
+                        let highlighted = index == picker.highlighted;
+                        let row = match &item {
+                            PickerItem::Block(block_type) => option_row(
+                                "flow-picker-item",
+                                index,
+                                highlighted,
+                                Icon::default()
+                                    .path(icon(*block_type))
+                                    .size_4()
+                                    .text_color(color(*block_type, cx)),
+                                block_type.name(),
+                                block_type.description(),
+                                cx,
+                            ),
+                            PickerItem::Request(request) => {
+                                request_row("flow-picker-item", index, highlighted, request, cx)
+                            }
+                        }
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.pick(item.clone(), window, cx),
+                        ));
 
                         div().children(heading).child(row)
                     })),
             )
             .into_any_element()
     }
+}
+
+/// A selectable row with a leading badge or icon, title, and muted detail,
+/// shared by the block picker and the inspector's request chooser.
+pub(super) fn option_row(
+    prefix: &'static str,
+    index: usize,
+    selected: bool,
+    leading: impl IntoElement,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+
+    h_flex()
+        .id((prefix, index))
+        .debug_selector(move || format!("{prefix}-{index}"))
+        .h_8()
+        .px_2()
+        .gap_2()
+        .rounded(theme.radius_tokens().md)
+        .text_sm()
+        .when(selected, |this| this.bg(theme.accent))
+        .hover(|this| this.bg(theme.accent.opacity(0.7)))
+        .child(h_flex().flex_none().child(leading))
+        .child(div().flex_none().child(title.into()))
+        .child(
+            div()
+                .min_w_0()
+                .text_xs()
+                .text_ellipsis()
+                .text_color(theme.muted_foreground)
+                .child(detail.into()),
+        )
+}
+
+/// A selectable row for a saved HTTP request, shared by the block picker and
+/// the inspector's request chooser.
+pub(super) fn request_row(
+    prefix: &'static str,
+    index: usize,
+    selected: bool,
+    request: &FlowRequest,
+    cx: &App,
+) -> Stateful<Div> {
+    option_row(
+        prefix,
+        index,
+        selected,
+        method_label(request.request.method.as_str(), cx),
+        request.name.clone(),
+        request.location.clone(),
+        cx,
+    )
 }

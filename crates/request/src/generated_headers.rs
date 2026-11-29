@@ -1,4 +1,3 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use url::{Position, Url};
 
@@ -17,7 +16,7 @@ pub fn generated_headers(
     headers: &[Field],
     body_bytes: usize,
 ) -> Vec<(String, String)> {
-    let has = |name: &str| Field::enabled(headers).any(|(key, _)| key.eq_ignore_ascii_case(name));
+    let has = |name: &str| Field::has_ignore_ascii_case(headers, name);
     let mut generated = Vec::new();
 
     if let Ok(url) = Url::parse(path)
@@ -38,10 +37,9 @@ pub fn generated_headers(
                 .and_then(|value| percent_decode_str(value).decode_utf8().ok());
 
             if !username.is_empty() || password.is_some() {
-                let credentials = format!("{username}:{}", password.as_deref().unwrap_or_default());
                 generated.push((
                     "Authorization".into(),
-                    format!("Basic {}", STANDARD.encode(credentials)),
+                    crate::auth::basic(&username, password.as_deref().unwrap_or_default()),
                 ));
             }
         }

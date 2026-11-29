@@ -68,30 +68,11 @@ pub(crate) fn parse(output: &str, root: &Path) -> Status {
         }
 
         // Only the one space after the kind: a path can start with spaces.
-        let (kind, fields) = record.split_at(1);
-        let fields = fields.strip_prefix(' ').unwrap_or(fields);
+        let (kind, fields) = record.split_once(' ').unwrap_or((record, ""));
         let change = match kind {
-            "1" => fields
-                .splitn(8, ' ')
-                .collect::<Vec<_>>()
-                .split_last()
-                .map(|(path, fields)| Change {
-                    path: root.join(path),
-                    original: None,
-                    kind: change_kind(fields[0]),
-                    unstaged: is_unstaged(fields[0]),
-                }),
+            "1" => parse_change(fields, 8, root, None),
             // Followed by the path it was renamed or copied from.
-            "2" => fields
-                .splitn(9, ' ')
-                .collect::<Vec<_>>()
-                .split_last()
-                .map(|(path, fields)| Change {
-                    path: root.join(path),
-                    original: records.next().map(|original| root.join(original)),
-                    kind: change_kind(fields[0]),
-                    unstaged: is_unstaged(fields[0]),
-                }),
+            "2" => parse_change(fields, 9, root, records.next()),
             "u" => {
                 status.conflicted = true;
                 fields.splitn(10, ' ').last().map(|path| Change {
@@ -117,13 +98,32 @@ pub(crate) fn parse(output: &str, root: &Path) -> Status {
     status
 }
 
-/// Whether Git's two letters, the change staged and then the one in the
-/// working tree, tell of a change in the working tree.
-fn is_unstaged(letters: &str) -> bool {
-    letters
-        .chars()
-        .nth(1)
-        .is_some_and(|unstaged| unstaged != '.')
+/// Parses a tracked porcelain-v2 record (`1` or `2`). Git's two letters name
+/// the staged change, then the working tree's, which tells what the file is now.
+fn parse_change(
+    fields: &str,
+    field_count: usize,
+    root: &Path,
+    original: Option<&str>,
+) -> Option<Change> {
+    let mut parts = fields.splitn(field_count, ' ');
+    let letters = parts.next()?;
+    let path = parts.last()?;
+    let mut chars = letters.chars();
+    let staged = chars.next().unwrap_or('.');
+    let unstaged = chars.next().unwrap_or('.');
+
+    Some(Change {
+        path: root.join(path),
+        original: original.map(|original| root.join(original)),
+        kind: match if unstaged == '.' { staged } else { unstaged } {
+            'A' | 'C' => ChangeKind::Added,
+            'D' => ChangeKind::Deleted,
+            'R' => ChangeKind::Renamed,
+            _ => ChangeKind::Modified,
+        },
+        unstaged: unstaged != '.',
+    })
 }
 
 fn read_header(header: &str, status: &mut Status) {
@@ -145,20 +145,5 @@ fn read_header(header: &str, status: &mut Status) {
             }
         }
         _ => {}
-    }
-}
-
-/// The kind of change from Git's two letters: the change staged, then the
-/// one in the working tree. The working tree's tells what the file is now.
-fn change_kind(letters: &str) -> ChangeKind {
-    let mut letters = letters.chars();
-    let staged = letters.next().unwrap_or('.');
-    let unstaged = letters.next().unwrap_or('.');
-
-    match if unstaged == '.' { staged } else { unstaged } {
-        'A' | 'C' => ChangeKind::Added,
-        'D' => ChangeKind::Deleted,
-        'R' => ChangeKind::Renamed,
-        _ => ChangeKind::Modified,
     }
 }

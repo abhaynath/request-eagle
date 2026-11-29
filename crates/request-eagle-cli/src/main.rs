@@ -6,12 +6,33 @@ mod flows;
 mod settings;
 
 use clap::{Parser, Subcommand, error::ErrorKind};
+use collection::{CollectionRegistry, LINKS_FILE_NAME, LinkedFolder};
 use commands::{Command, FORMAT_VERSION, MAX_INPUT_BYTES};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
+
+pub(crate) struct Storage {
+    pub collections: PathBuf,
+    pub flows: PathBuf,
+    pub links: PathBuf,
+    pub cookies: PathBuf,
+    pub preferences: preferences::PreferencesFile,
+}
+
+impl Storage {
+    fn new(data: &Path, collections: PathBuf) -> Self {
+        Self {
+            collections,
+            flows: data.join("flows"),
+            links: data.join(LINKS_FILE_NAME),
+            cookies: data.join("cookies.json"),
+            preferences: preferences::PreferencesFile::new(data),
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -60,64 +81,8 @@ fn main() {
     let (code, output) = match parse() {
         Ok(Action::Display(output)) => (0, output),
         Ok(Action::Schema) => (0, success(commands::schema()).to_string()),
-        Ok(Action::Call {
-            data,
-            collections,
-            command,
-        }) => {
-            let preferences = preferences::PreferencesFile::new(&data);
-            match smol::block_on(async {
-                match *command {
-                    Command::RequestsRun {
-                        path,
-                        trust_scripts,
-                        variables,
-                        timeout_ms,
-                    } => {
-                        execution::run(
-                            &collections,
-                            &data.join("flows"),
-                            &preferences,
-                            &data.join("cookies.json"),
-                            &path,
-                            trust_scripts,
-                            variables,
-                            timeout_ms,
-                        )
-                        .await
-                    }
-                    command @ (Command::FlowsList { .. }
-                    | Command::FlowsGet { .. }
-                    | Command::FlowsCreate { .. }
-                    | Command::FlowsUpdate { .. }
-                    | Command::FlowsRename { .. }
-                    | Command::FlowsDelete { .. }
-                    | Command::FlowsBlocks {}
-                    | Command::FlowsRun { .. }
-                    | Command::FqlEvaluate { .. }) => {
-                        flows::dispatch(
-                            &data.join("flows"),
-                            &collections,
-                            &preferences,
-                            &data.join("cookies.json"),
-                            command,
-                        )
-                        .await
-                    }
-                    command @ (Command::CookiesList { .. } | Command::CookiesDelete { .. }) => {
-                        cookies::dispatch(&data.join("cookies.json"), command)
-                    }
-                    command @ (Command::SettingsGet {}
-                    | Command::SettingsRequest { .. }
-                    | Command::SettingsAppearance { .. }
-                    | Command::SettingsProxy { .. }
-                    | Command::SettingsClientCertificatesAdd { .. }
-                    | Command::SettingsClientCertificatesRemove { .. }) => {
-                        settings::dispatch(&preferences, command).await
-                    }
-                    command => collections::dispatch(&collections, &data.join("flows"), command),
-                }
-            }) {
+        Ok(Action::Call { storage, command }) => {
+            match smol::block_on(dispatch(&storage, *command)) {
                 Ok(value) => (0, success(value).to_string()),
                 Err(error) => (
                     1,
@@ -133,12 +98,98 @@ fn main() {
     std::process::exit(if result.is_err() { 1 } else { code });
 }
 
+async fn dispatch(storage: &Storage, command: Command) -> anyhow::Result<Value> {
+    match command {
+        Command::CollectionsList {} => collections::list(storage),
+        Command::CollectionsGet { path } => collections::get(storage, &path),
+        Command::CollectionsCreate {} => {
+            collections::edit_path(storage, CollectionRegistry::create_collection)
+        }
+        Command::CollectionsLink { path } => {
+            collections::edit_path(storage, |r| r.link(LinkedFolder::read(&path)?))
+        }
+        Command::CollectionsUnlink { path } => collections::unlink(storage, &path),
+        Command::FoldersCreate { parent } => {
+            collections::edit_path(storage, |r| r.create_folder(&parent))
+        }
+        Command::RequestsList { collection, query } => {
+            collections::list_requests(storage, collection.as_deref(), &query)
+        }
+        Command::RequestsGet { path } => collections::get_request(storage, &path),
+        Command::RequestsCreate {
+            parent,
+            name,
+            request,
+        } => collections::create_request(storage, &parent, &name, request),
+        Command::RequestsUpdate {
+            path,
+            expected_id,
+            request,
+        } => collections::update_request(storage, &path, &expected_id, request),
+        Command::EntriesRename { path, name } => {
+            collections::edit_path(storage, |r| r.rename(&path, &name))
+        }
+        Command::EntriesMove {
+            path,
+            target,
+            placement,
+        } => collections::edit_path(storage, |r| r.move_entry(&path, &target, placement.into())),
+        Command::EntriesDelete { path, confirm } => collections::delete(storage, &path, confirm),
+        Command::RequestsRun {
+            path,
+            trust_scripts,
+            variables,
+            timeout_ms,
+        } => execution::run(storage, &path, trust_scripts, variables, timeout_ms).await,
+        Command::FlowsList { query } => flows::list(storage, &query),
+        Command::FlowsGet { path } => flows::get(storage, &path),
+        Command::FlowsCreate { name, flow } => flows::create(storage, &name, flow),
+        Command::FlowsUpdate {
+            path,
+            expected_id,
+            flow,
+        } => flows::update(storage, &path, &expected_id, flow),
+        Command::FlowsRename {
+            path,
+            expected_id,
+            name,
+        } => flows::rename(storage, &path, &expected_id, &name),
+        Command::FlowsDelete { path, confirm } => flows::delete(storage, &path, confirm),
+        Command::FlowsBlocks {} => Ok(flows::blocks()),
+        Command::FlowsRun {
+            path,
+            input,
+            trust_scripts,
+            variables,
+            timeout_ms,
+        } => flows::run(storage, &path, input, trust_scripts, variables, timeout_ms).await,
+        Command::FqlEvaluate {
+            expression,
+            input,
+            bindings,
+        } => flows::evaluate(&expression, input, bindings),
+        Command::CookiesList { domain } => cookies::list(&storage.cookies, domain.as_deref()),
+        Command::CookiesDelete { domain, name } => {
+            cookies::delete(&storage.cookies, &domain, name.as_deref())
+        }
+        Command::SettingsGet {} => settings::get(&storage.preferences),
+        Command::SettingsRequest(patch) => settings::request(&storage.preferences, patch),
+        Command::SettingsAppearance(patch) => settings::appearance(&storage.preferences, patch),
+        Command::SettingsProxy(patch) => settings::proxy(&storage.preferences, patch).await,
+        Command::SettingsClientCertificatesAdd(input) => {
+            settings::add_client_certificate(&storage.preferences, input).await
+        }
+        Command::SettingsClientCertificatesRemove { id } => {
+            settings::remove_client_certificate(&storage.preferences, &id).await
+        }
+    }
+}
+
 enum Action {
     Display(String),
     Schema,
     Call {
-        data: PathBuf,
-        collections: PathBuf,
+        storage: Storage,
         command: Box<Command>,
     },
 }
@@ -191,8 +242,7 @@ fn parse() -> Result<Action, String> {
     }
 
     Ok(Action::Call {
-        data,
-        collections,
+        storage: Storage::new(&data, collections),
         command,
     })
 }

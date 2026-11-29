@@ -11,7 +11,6 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
 };
-use url::form_urlencoded::byte_serialize;
 
 use crate::ExecutionError;
 
@@ -32,6 +31,11 @@ pub enum Body {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(rename = "Language")
+)]
 #[serde(rename_all = "lowercase")]
 pub enum RawLanguage {
     #[default]
@@ -46,12 +50,8 @@ pub struct FormPart {
     pub name: String,
     /// The field's text, or the path of the file it sends.
     pub value: String,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !value
 }
 
 impl RawLanguage {
@@ -120,6 +120,38 @@ impl Body {
         body
     }
 
+    /// Transform each text field that may hold `{{variables}}` (file paths stay
+    /// as written). When `include_plain_raw` is false, raw text without `{{`
+    /// is skipped.
+    pub(crate) fn map_texts<E>(
+        &mut self,
+        include_plain_raw: bool,
+        mut map: impl FnMut(&str) -> Result<String, E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Raw { text, .. } if include_plain_raw || text.contains("{{") => {
+                *text = map(text)?;
+            }
+            Self::UrlEncoded { fields } => {
+                for (name, value) in fields {
+                    *name = map(name)?;
+                    *value = map(value)?;
+                }
+            }
+            Self::Multipart { parts } => {
+                for part in parts {
+                    part.name = map(&part.name)?;
+                    if !part.file {
+                        part.value = map(&part.value)?;
+                    }
+                }
+            }
+            Self::Raw { .. } | Self::Binary { .. } => {}
+        }
+
+        Ok(())
+    }
+
     /// The bytes sent, and the `Content-Type` they need. Files are read now.
     /// A raw body's text moves into the bytes.
     pub(crate) fn encode(&mut self) -> Result<(Vec<u8>, String), ExecutionError> {
@@ -150,13 +182,9 @@ impl Body {
 
 /// The form's fields, each name and value encoded as browsers encode forms.
 pub(crate) fn url_encoded(fields: &[(String, String)]) -> String {
-    let encode = |text: &str| byte_serialize(text.as_bytes()).collect::<String>();
-
-    fields
-        .iter()
-        .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields)
+        .finish()
 }
 
 fn multipart(parts: &[FormPart], boundary: &str) -> Result<Vec<u8>, ExecutionError> {
@@ -227,9 +255,8 @@ fn boundary() -> String {
     let mut bytes = [0; 12];
     // Random bytes only make a collision less likely; zeros still work.
     let _ = SystemRandom::new().fill(&mut bytes);
-    let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
 
-    format!("RequestEagleBoundary{suffix}")
+    format!("RequestEagleBoundary{}", crate::auth::hex(&bytes))
 }
 
 /// Reads a stored body. Before body types, a body was its raw bytes, sent

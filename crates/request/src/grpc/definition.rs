@@ -32,7 +32,7 @@ impl MethodKind {
         matches!(self, Self::ServerStreaming | Self::BidiStreaming)
     }
 
-    fn of(method: &MethodDescriptor) -> Self {
+    pub(super) fn of(method: &MethodDescriptor) -> Self {
         match (method.is_client_streaming(), method.is_server_streaming()) {
             (false, false) => Self::Unary,
             (true, false) => Self::ClientStreaming,
@@ -73,11 +73,11 @@ impl ServiceDefinition {
         }
 
         // The first import path that contains the file names it, as imports do.
-        let includes = import_paths
+        let import_paths = import_paths
             .iter()
             .filter_map(|path| std::path::absolute(path).ok())
-            .chain(path.parent().map(Path::to_path_buf))
-            .collect::<Vec<_>>();
+            .collect();
+        let includes = proto_include_paths(&path, import_paths);
 
         let files = protox::Compiler::new(&includes)
             .and_then(|mut compiler| {
@@ -154,6 +154,19 @@ impl ServiceDefinition {
 
         Some(super::example::message(&input))
     }
+}
+
+/// Import search paths in resolution order: configured import paths, then
+/// the `.proto` file's own directory when not already listed.
+pub(crate) fn proto_include_paths(path: &Path, mut import_paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    if let Some(directory) = path.parent()
+        && !directory.as_os_str().is_empty()
+        && !import_paths.iter().any(|include| include == directory)
+    {
+        import_paths.push(directory.to_path_buf());
+    }
+
+    import_paths
 }
 
 /// Parse a JSON message; an empty text is an empty message.

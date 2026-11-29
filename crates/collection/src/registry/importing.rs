@@ -5,11 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use environment::Environment;
-use uuid::Uuid;
-
-use super::catalog::ENVIRONMENT_FILE_NAME;
-use crate::collection::{is_reserved, render};
+use super::creation::create_unique;
+use crate::collection::render;
 use crate::{Collection, CollectionEditError, CollectionRegistry, FileEntry, SharedSettings};
 use request::{Auth, Request, RequestScripts};
 
@@ -77,18 +74,7 @@ fn write_collection(
     path: &Path,
     imported: ImportedCollection,
 ) -> Result<Collection, CollectionEditError> {
-    let mut collection = Collection {
-        path: path.to_path_buf(),
-        entries: Vec::new(),
-        local_env: Environment {
-            path: path.join(ENVIRONMENT_FILE_NAME),
-            entries: HashMap::new(),
-            secrets: Default::default(),
-        },
-        scripts: RequestScripts::default(),
-        auth: Auth::Inherit,
-        outside_changes: 0,
-    };
+    let mut collection = Collection::empty(path);
     collection.save_settings(
         imported.variables,
         SharedSettings {
@@ -135,28 +121,22 @@ fn write_items(
 
         let (path, number) = match item {
             ImportedItem::Folder { items, .. } => {
-                let created = create_unique(parent, &stem, "", *next_number, reserved, |path| {
-                    fs::create_dir(path)
-                })?;
-                write_items(&created.0, items, reserved)?;
-
-                created
+                let (path, number, ()) =
+                    create_unique(parent, &stem, "", *next_number, reserved, |path| {
+                        fs::create_dir(path)
+                    })?;
+                write_items(&path, items, reserved)?;
+                (path, number)
             }
             ImportedItem::Request { name, request } => {
-                let entry = FileEntry {
-                    raw_content: String::new(),
-                    outside_changes: 0,
-                    path: parent.join(name),
-                    id: Uuid::new_v4().to_string(),
-                    name: name.clone(),
-                    schema_version: 1,
-                    request: request.clone(),
-                };
+                let entry = FileEntry::new(parent.join(name), name.clone(), request.clone());
                 let content = render(&entry)?.to_string();
-
-                create_unique(parent, &stem, ".toml", *next_number, reserved, |path| {
-                    fs::File::create_new(path)?.write_all(content.as_bytes())
-                })?
+                let (path, number, mut file) =
+                    create_unique(parent, &stem, ".toml", *next_number, reserved, |path| {
+                        fs::File::create_new(path)
+                    })?;
+                file.write_all(content.as_bytes())?;
+                (path, number)
             }
         };
 
@@ -168,38 +148,6 @@ fn write_items(
     crate::order::save(parent, &paths)?;
 
     Ok(())
-}
-
-/// Runs `create` for the first of `stem`, `stem 2`, … from `first_number`
-/// that is neither reserved nor already taken, and returns that path and its
-/// number.
-fn create_unique(
-    parent: &Path,
-    stem: &str,
-    extension: &str,
-    first_number: usize,
-    reserved: &[PathBuf],
-    mut create: impl FnMut(&Path) -> io::Result<()>,
-) -> io::Result<(PathBuf, usize)> {
-    for number in first_number.. {
-        let name = if number == 1 {
-            stem.to_owned()
-        } else {
-            format!("{stem} {number}")
-        };
-        let path = parent.join(format!("{name}{extension}"));
-        if is_reserved(reserved, &path) {
-            continue;
-        }
-
-        match create(&path) {
-            Ok(()) => return Ok((path, number)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-
-    unreachable!()
 }
 
 /// A file name for `name` without path separators, control characters or

@@ -129,16 +129,18 @@ impl ResponseView {
         }
     }
 
+    fn raw_body_mut(&mut self) -> Option<(&Entity<VirtualBody>, &mut Option<BodySearch>)> {
+        match &mut self.state {
+            ResponseState::Received {
+                body: Body::Raw { view, search },
+                ..
+            } => Some((view, search)),
+            _ => None,
+        }
+    }
+
     fn update_body_search(&mut self, cx: &mut Context<Self>) {
-        let ResponseState::Received {
-            body:
-                Body::Raw {
-                    view,
-                    search: Some(search),
-                },
-            ..
-        } = &mut self.state
-        else {
+        let Some((view, Some(search))) = self.raw_body_mut() else {
             return;
         };
 
@@ -149,14 +151,7 @@ impl ResponseView {
     }
 
     fn move_body_match(&mut self, previous: bool, cx: &mut Context<Self>) {
-        let ResponseState::Received {
-            body: Body::Raw {
-                view,
-                search: Some(_),
-            },
-            ..
-        } = &self.state
-        else {
+        let Some((view, Some(_))) = self.raw_body_mut() else {
             return;
         };
 
@@ -165,11 +160,7 @@ impl ResponseView {
     }
 
     fn close_body_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let ResponseState::Received {
-            body: Body::Raw { view, search },
-            ..
-        } = &mut self.state
-        {
+        if let Some((view, search)) = self.raw_body_mut() {
             *search = None;
             view.update(cx, |view, cx| {
                 view.clear_search(cx);
@@ -214,15 +205,7 @@ impl ResponseView {
                     .selected(search.case_sensitive)
                     .tooltip("Match case")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let ResponseState::Received {
-                            body:
-                                Body::Raw {
-                                    search: Some(search),
-                                    ..
-                                },
-                            ..
-                        } = &mut this.state
-                        {
+                        if let Some((_, Some(search))) = this.raw_body_mut() {
                             search.case_sensitive = !search.case_sensitive;
                         }
                         this.update_body_search(cx);

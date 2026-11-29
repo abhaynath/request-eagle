@@ -1,12 +1,15 @@
 //! OAuth 1.0 request signing (RFC 5849).
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    borrow::Cow,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::{hmac, signature};
 
 use super::credentials::{Credential, Outgoing};
-use super::crypto::{encode, hmac, random_token, rsa_sign};
+use super::crypto::{canonical_query, encode, hmac, random_token, rsa_sign};
 use super::{AuthLocation, OAuth1Auth, OAuth1Signature};
 
 pub(super) fn sign(
@@ -50,28 +53,20 @@ pub(super) fn sign_with(
     }
 
     // The query, form fields and protocol parameters, encoded and sorted.
-    let mut parameters: Vec<(String, String)> = request
-        .url
-        .query_pairs()
-        .map(|(name, value)| (encode(&name), encode(&value)))
-        .chain(
+    let parameters =
+        canonical_query(
             request
-                .form
-                .iter()
-                .map(|(name, value)| (encode(name), encode(value))),
-        )
-        .chain(
-            oauth
-                .iter()
-                .map(|(name, value)| (encode(name), encode(value))),
-        )
-        .collect();
-    parameters.sort();
-    let parameters = parameters
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("&");
+                .url
+                .query_pairs()
+                .chain(request.form.iter().map(|(name, value)| {
+                    (Cow::Borrowed(name.as_str()), Cow::Borrowed(value.as_str()))
+                }))
+                .chain(
+                    oauth
+                        .iter()
+                        .map(|(name, value)| (Cow::Borrowed(*name), Cow::Borrowed(value.as_str()))),
+                ),
+        );
 
     let url = request.url;
     let port = url

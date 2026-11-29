@@ -6,7 +6,7 @@ use std::{
 
 use environment::Environment;
 
-use super::links;
+use super::linking::read_links;
 use crate::{Collection, Entry, FileEntry};
 
 pub(crate) const ENVIRONMENT_FILE_NAME: &str = "environment.toml";
@@ -78,18 +78,17 @@ impl CollectionRegistry {
 
         for collection_path in collection_paths {
             match fs::metadata(&collection_path) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => continue,
-                Err(error) => {
-                    registry
-                        .skipped
-                        .push(SkippedPath::new(&collection_path, &error));
-                    continue;
+                Ok(metadata) if metadata.is_dir() => {
+                    if let Some(collection) =
+                        load_collection(&collection_path, &mut registry.skipped)
+                    {
+                        registry.collections.push(collection);
+                    }
                 }
-            }
-
-            if let Some(collection) = load_collection(&collection_path, &mut registry.skipped) {
-                registry.collections.push(collection);
+                Ok(_) => {}
+                Err(error) => registry
+                    .skipped
+                    .push(SkippedPath::new(&collection_path, &error)),
             }
         }
 
@@ -103,7 +102,7 @@ impl CollectionRegistry {
         let mut registry = Self::from_path(directory);
         let links_file = links_file.as_ref();
 
-        match links::read(links_file) {
+        match read_links(links_file) {
             Ok(linked) => {
                 registry.linked = linked;
                 registry.links_file = Some(links_file.to_path_buf());
@@ -112,12 +111,10 @@ impl CollectionRegistry {
             Err(error) => registry.skipped.push(SkippedPath::new(links_file, &error)),
         }
 
-        for path in registry.linked.clone() {
-            if !path.exists() {
-                continue;
-            }
-
-            if let Some(collection) = load_collection(&path, &mut registry.skipped) {
+        for path in &registry.linked {
+            if path.exists()
+                && let Some(collection) = load_collection(path, &mut registry.skipped)
+            {
                 registry.collections.push(collection);
             }
         }
@@ -142,13 +139,9 @@ impl CollectionRegistry {
     /// Whether a linked folder that was gone when the collections were
     /// loaded is back.
     pub fn linked_folder_returned(&self) -> bool {
-        self.linked.iter().any(|path| {
-            path.exists()
-                && !self
-                    .collections
-                    .iter()
-                    .any(|collection| collection.path == *path)
-        })
+        self.linked
+            .iter()
+            .any(|path| path.exists() && !self.collections.iter().any(|c| c.path == *path))
     }
 
     /// Whether the collection at `path` is a folder linked from outside the
@@ -211,9 +204,8 @@ pub(crate) fn is_hidden(path: &Path) -> bool {
 
 fn find<'a>(entries: &'a [Entry], path: &Path) -> Option<&'a Entry> {
     entries.iter().find_map(|entry| match entry {
-        Entry::Directory(folder) if folder.path == path => Some(entry),
-        Entry::Directory(folder) if path.starts_with(&folder.path) => find(&folder.entries, path),
         entry if entry.path() == path => Some(entry),
+        Entry::Directory(folder) if path.starts_with(&folder.path) => find(&folder.entries, path),
         _ => None,
     })
 }

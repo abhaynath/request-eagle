@@ -32,22 +32,25 @@ impl History {
 
     /// Restore the flow before the last edit. Returns whether there was one.
     pub fn undo(&mut self, flow: &mut Flow) -> bool {
-        let Some(previous) = self.undo.pop() else {
-            return false;
-        };
-
-        self.last = None;
-        self.redo.push(std::mem::replace(flow, previous));
-        true
+        self.step(true, flow)
     }
 
     pub fn redo(&mut self, flow: &mut Flow) -> bool {
-        let Some(next) = self.redo.pop() else {
+        self.step(false, flow)
+    }
+
+    fn step(&mut self, undo: bool, flow: &mut Flow) -> bool {
+        let (from, to) = if undo {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        let Some(target) = from.pop() else {
             return false;
         };
 
+        to.push(std::mem::replace(flow, target));
         self.last = None;
-        self.undo.push(std::mem::replace(flow, next));
         true
     }
 

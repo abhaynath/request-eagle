@@ -93,12 +93,7 @@ fn merge_key_value_rows(target: &mut Array, update: &Array) {
     // Associate same-line comments with their preceding row before moving rows.
     for index in 1..rows.len() {
         let (value, _) = rows[index].as_mut().unwrap();
-        let prefix = value
-            .decor()
-            .prefix()
-            .and_then(|prefix| prefix.as_str())
-            .unwrap_or_default()
-            .to_owned();
+        let prefix = decor_prefix(value).to_owned();
         let (comment, prefix) = split_row_comment(&prefix);
         value.decor_mut().set_prefix(prefix);
         rows[index - 1].as_mut().unwrap().1 = comment.to_owned();
@@ -117,12 +112,12 @@ fn merge_key_value_rows(target: &mut Array, update: &Array) {
     let mut matched: Vec<_> = update
         .iter()
         .map(|value| {
-            let index = rows.iter().position(|row| {
-                row.as_ref()
-                    .is_some_and(|(current, _)| key_value(current) == key_value(value))
-            })?;
-
-            rows[index].take()
+            rows.iter_mut()
+                .find(|row| {
+                    row.as_ref()
+                        .is_some_and(|(current, _)| key_value(current) == key_value(value))
+                })
+                .and_then(Option::take)
         })
         .collect();
 
@@ -130,19 +125,19 @@ fn merge_key_value_rows(target: &mut Array, update: &Array) {
     let mut preceding_comment = String::new();
 
     for (value, matched) in update.iter().zip(&mut matched) {
-        if matched.is_none() {
-            let key = key_value(value).unwrap().0;
-            if let Some(index) = rows.iter().position(|row| {
-                row.as_ref()
-                    .is_some_and(|(current, _)| key_value(current).unwrap().0 == key)
-            }) {
-                *matched = rows[index].take();
-            }
-        }
-
         let (mut current, following_comment) = matched
             .take()
+            .or_else(|| {
+                let key = key_value(value).unwrap().0;
+                rows.iter_mut()
+                    .find(|row| {
+                        row.as_ref()
+                            .is_some_and(|(current, _)| key_value(current).unwrap().0 == key)
+                    })
+                    .and_then(Option::take)
+            })
             .unwrap_or_else(|| (value.clone(), String::new()));
+
         // Serialization omits a row's flag and description when they are
         // unset, so drop the ones the row had before.
         if let (Some(current), Some(value)) =
@@ -155,18 +150,21 @@ fn merge_key_value_rows(target: &mut Array, update: &Array) {
             }
         }
         merge_value(&mut current, value);
-        let prefix = current
-            .decor()
-            .prefix()
-            .and_then(|prefix| prefix.as_str())
-            .unwrap_or_default();
-        let prefix = join_row_comment(&preceding_comment, prefix);
+        let prefix = join_row_comment(&preceding_comment, decor_prefix(&current));
         current.decor_mut().set_prefix(prefix);
         target.push_formatted(current);
         preceding_comment = following_comment;
     }
 
     target.set_trailing(join_row_comment(&preceding_comment, trailing));
+}
+
+fn decor_prefix(value: &Value) -> &str {
+    value
+        .decor()
+        .prefix()
+        .and_then(|prefix| prefix.as_str())
+        .unwrap_or_default()
 }
 
 fn split_row_comment(text: &str) -> (&str, &str) {

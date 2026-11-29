@@ -8,7 +8,7 @@ use std::{
 
 use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
 
-use super::{PreparedUpdate, download_update, remove_previous_version, verify_sha256};
+use crate::install::{PreparedUpdate, download_update, remove_previous_version, verify_sha256};
 
 /// What the installer left after replacing an app marked "old" with one
 /// marked "new".

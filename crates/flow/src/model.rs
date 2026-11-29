@@ -240,267 +240,128 @@ fn default_delay() -> u64 {
     1000
 }
 
-/// The kinds of block, in the order the block picker lists them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockType {
-    Start,
-    HttpRequest,
-    Evaluate,
-    If,
-    Condition,
-    Validate,
-    Delay,
-    Or,
-    Repeat,
-    For,
-    Collect,
-    Display,
-    Log,
-    String,
-    Number,
-    Boolean,
-    Null,
-    Now,
-    Date,
-    Select,
-    Record,
-    List,
-    Template,
-    SetVariable,
-    GetVariable,
-    Output,
-    Note,
+macro_rules! block_types {
+    ($(
+        $variant:ident => $name:literal, $description:literal $({ $($field:ident: $value:expr),* $(,)? })?;
+    )*) => {
+        /// The kinds of block, in the order the block picker lists them.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum BlockType {
+            $($variant,)*
+        }
+
+        impl BlockType {
+            pub const ALL: [Self; 27] = [$(Self::$variant,)*];
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+
+            pub fn description(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $description,)*
+                }
+            }
+
+            /// A new block of this type with its default settings.
+            pub fn block_kind(self) -> BlockKind {
+                match self {
+                    $(Self::$variant => BlockKind::$variant $({ $($field: $value),* })?,)*
+                }
+            }
+        }
+
+        impl BlockKind {
+            pub fn block_type(&self) -> BlockType {
+                match self {
+                    $(Self::$variant { .. } => BlockType::$variant,)*
+                }
+            }
+        }
+    };
 }
 
-impl BlockType {
-    pub const ALL: [Self; 27] = [
-        Self::Start,
-        Self::HttpRequest,
-        Self::Evaluate,
-        Self::If,
-        Self::Condition,
-        Self::Validate,
-        Self::Delay,
-        Self::Or,
-        Self::Repeat,
-        Self::For,
-        Self::Collect,
-        Self::Display,
-        Self::Log,
-        Self::String,
-        Self::Number,
-        Self::Boolean,
-        Self::Null,
-        Self::Now,
-        Self::Date,
-        Self::Select,
-        Self::Record,
-        Self::List,
-        Self::Template,
-        Self::SetVariable,
-        Self::GetVariable,
-        Self::Output,
-        Self::Note,
-    ];
+block_types! {
+    Start => "Start", "Starts the run with its input" { input: String::new() };
+    HttpRequest => "HTTP Request", "Sends a saved request; its variables are inputs" {
+        request: String::new(),
+    };
+    Evaluate => "Evaluate", "Computes a value with FQL" {
+        variables: default_variables(),
+        expression: "value1".to_owned(),
+    };
+    If => "If", "Routes data by a condition" {
+        variables: default_variables(),
+        condition: String::new(),
+    };
+    Condition => "Condition", "Routes by the first condition that holds" {
+        variables: default_variables(),
+        conditions: vec![String::new()],
+    };
+    Validate => "Validate", "Checks data against a JSON Schema" {
+        schema: "{\n  \"type\": \"object\"\n}".to_owned(),
+    };
+    Delay => "Delay", "Waits before sending data on" { milliseconds: default_delay() };
+    Or => "OR", "Sends whichever input arrives";
+    Repeat => "Repeat", "Loops a number of times";
+    For => "For", "Loops over each item of a list";
+    Collect => "Collect", "Gathers a loop's results into a list";
+    Display => "Display", "Shows data on the canvas" { format: DisplayFormat::Auto };
+    Log => "Log", "Writes data to the run log";
+    String => "String", "A text value" { value: String::new() };
+    Number => "Number", "A number value" { value: 0. };
+    Boolean => "Bool", "True or false" { value: true };
+    Null => "Null", "The null value";
+    Now => "Now", "The current time";
+    Date => "Date", "A date and time" {
+        value: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    };
+    Select => "Select", "Picks a value by its path" { path: String::new() };
+    Record => "Record", "Builds an object" {
+        fields: vec![Field {
+            key: "key1".to_owned(),
+            value: String::new(),
+        }],
+    };
+    List => "List", "Builds a list" { items: vec![String::new()] };
+    Template => "Template", "Fills variables into text or JSON" {
+        variables: default_variables(),
+        template: "{{value1}}".to_owned(),
+        format: TemplateFormat::Text,
+    };
+    SetVariable => "Create Variable", "Stores a value under a name" {
+        name: "variable".to_owned(),
+    };
+    GetVariable => "Get Variable", "Sends a stored value" { name: "variable".to_owned() };
+    Output => "Output", "Returns values from the run" { names: default_outputs() };
+    Note => "Note", "Text on the canvas" { text: String::new(), width: None, height: None };
+}
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Start => "Start",
-            Self::HttpRequest => "HTTP Request",
-            Self::Evaluate => "Evaluate",
-            Self::If => "If",
-            Self::Condition => "Condition",
-            Self::Validate => "Validate",
-            Self::Delay => "Delay",
-            Self::Or => "OR",
-            Self::Repeat => "Repeat",
-            Self::For => "For",
-            Self::Collect => "Collect",
-            Self::Display => "Display",
-            Self::Log => "Log",
-            Self::String => "String",
-            Self::Number => "Number",
-            Self::Boolean => "Bool",
-            Self::Null => "Null",
-            Self::Now => "Now",
-            Self::Date => "Date",
-            Self::Select => "Select",
-            Self::Record => "Record",
-            Self::List => "List",
-            Self::Template => "Template",
-            Self::SetVariable => "Create Variable",
-            Self::GetVariable => "Get Variable",
-            Self::Output => "Output",
-            Self::Note => "Note",
-        }
-    }
+fn fixed<'a>(names: &[&'static str]) -> Vec<Cow<'a, str>> {
+    names.iter().copied().map(Cow::Borrowed).collect()
+}
 
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Start => "Starts the run with its input",
-            Self::HttpRequest => "Sends a saved request; its variables are inputs",
-            Self::Evaluate => "Computes a value with FQL",
-            Self::If => "Routes data by a condition",
-            Self::Condition => "Routes by the first condition that holds",
-            Self::Validate => "Checks data against a JSON Schema",
-            Self::Delay => "Waits before sending data on",
-            Self::Or => "Sends whichever input arrives",
-            Self::Repeat => "Loops a number of times",
-            Self::For => "Loops over each item of a list",
-            Self::Collect => "Gathers a loop's results into a list",
-            Self::Display => "Shows data on the canvas",
-            Self::Log => "Writes data to the run log",
-            Self::String => "A text value",
-            Self::Number => "A number value",
-            Self::Boolean => "True or false",
-            Self::Null => "The null value",
-            Self::Now => "The current time",
-            Self::Date => "A date and time",
-            Self::Select => "Picks a value by its path",
-            Self::Record => "Builds an object",
-            Self::List => "Builds a list",
-            Self::Template => "Fills variables into text or JSON",
-            Self::SetVariable => "Stores a value under a name",
-            Self::GetVariable => "Sends a stored value",
-            Self::Output => "Returns values from the run",
-            Self::Note => "Text on the canvas",
-        }
-    }
-
-    /// A new block of this type with its default settings.
-    pub fn block_kind(self) -> BlockKind {
-        match self {
-            Self::Start => BlockKind::Start {
-                input: String::new(),
-            },
-            Self::HttpRequest => BlockKind::HttpRequest {
-                request: String::new(),
-            },
-            Self::Evaluate => BlockKind::Evaluate {
-                variables: default_variables(),
-                expression: "value1".to_owned(),
-            },
-            Self::If => BlockKind::If {
-                variables: default_variables(),
-                condition: String::new(),
-            },
-            Self::Condition => BlockKind::Condition {
-                variables: default_variables(),
-                conditions: vec![String::new()],
-            },
-            Self::Validate => BlockKind::Validate {
-                schema: "{\n  \"type\": \"object\"\n}".to_owned(),
-            },
-            Self::Delay => BlockKind::Delay {
-                milliseconds: default_delay(),
-            },
-            Self::Or => BlockKind::Or,
-            Self::Repeat => BlockKind::Repeat,
-            Self::For => BlockKind::For,
-            Self::Collect => BlockKind::Collect,
-            Self::Display => BlockKind::Display {
-                format: DisplayFormat::Auto,
-            },
-            Self::Log => BlockKind::Log,
-            Self::String => BlockKind::String {
-                value: String::new(),
-            },
-            Self::Number => BlockKind::Number { value: 0. },
-            Self::Boolean => BlockKind::Boolean { value: true },
-            Self::Null => BlockKind::Null,
-            Self::Now => BlockKind::Now,
-            Self::Date => BlockKind::Date {
-                value: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            },
-            Self::Select => BlockKind::Select {
-                path: String::new(),
-            },
-            Self::Record => BlockKind::Record {
-                fields: vec![Field {
-                    key: "key1".to_owned(),
-                    value: String::new(),
-                }],
-            },
-            Self::List => BlockKind::List {
-                items: vec![String::new()],
-            },
-            Self::Template => BlockKind::Template {
-                variables: default_variables(),
-                template: "{{value1}}".to_owned(),
-                format: TemplateFormat::Text,
-            },
-            Self::SetVariable => BlockKind::SetVariable {
-                name: "variable".to_owned(),
-            },
-            Self::GetVariable => BlockKind::GetVariable {
-                name: "variable".to_owned(),
-            },
-            Self::Output => BlockKind::Output {
-                names: default_outputs(),
-            },
-            Self::Note => BlockKind::Note {
-                text: String::new(),
-                width: None,
-                height: None,
-            },
-        }
-    }
+fn named(names: &[String]) -> Vec<Cow<'_, str>> {
+    names.iter().map(|name| Cow::from(name.as_str())).collect()
 }
 
 impl BlockKind {
-    pub fn block_type(&self) -> BlockType {
-        match self {
-            Self::Start { .. } => BlockType::Start,
-            Self::HttpRequest { .. } => BlockType::HttpRequest,
-            Self::Evaluate { .. } => BlockType::Evaluate,
-            Self::If { .. } => BlockType::If,
-            Self::Condition { .. } => BlockType::Condition,
-            Self::Validate { .. } => BlockType::Validate,
-            Self::Delay { .. } => BlockType::Delay,
-            Self::Or => BlockType::Or,
-            Self::Repeat => BlockType::Repeat,
-            Self::For => BlockType::For,
-            Self::Collect => BlockType::Collect,
-            Self::Display { .. } => BlockType::Display,
-            Self::Log => BlockType::Log,
-            Self::String { .. } => BlockType::String,
-            Self::Number { .. } => BlockType::Number,
-            Self::Boolean { .. } => BlockType::Boolean,
-            Self::Null => BlockType::Null,
-            Self::Now => BlockType::Now,
-            Self::Date { .. } => BlockType::Date,
-            Self::Select { .. } => BlockType::Select,
-            Self::Record { .. } => BlockType::Record,
-            Self::List { .. } => BlockType::List,
-            Self::Template { .. } => BlockType::Template,
-            Self::SetVariable { .. } => BlockType::SetVariable,
-            Self::GetVariable { .. } => BlockType::GetVariable,
-            Self::Output { .. } => BlockType::Output,
-            Self::Note { .. } => BlockType::Note,
-        }
-    }
-
     /// The block's inputs, in the order they are drawn. An HTTP Request also
     /// has an input for each variable of its request; see
     /// `request_variables`.
     pub fn inputs(&self) -> Vec<Cow<'_, str>> {
-        fn fixed<'a>(names: &[&'static str]) -> Vec<Cow<'a, str>> {
-            names.iter().copied().map(Cow::Borrowed).collect()
-        }
-        fn named(names: &[String]) -> Vec<Cow<'_, str>> {
-            names.iter().map(|name| Cow::from(name.as_str())).collect()
-        }
-
         match self {
             Self::HttpRequest { .. } => fixed(&["send"]),
             Self::Evaluate { variables, .. }
             | Self::Condition { variables, .. }
             | Self::Template { variables, .. } => named(variables),
-            Self::If { variables, .. } => {
-                let mut inputs = named(variables);
-                inputs.push(Cow::Borrowed("data"));
-                inputs
-            }
+            Self::If { variables, .. } => variables
+                .iter()
+                .map(|name| Cow::from(name.as_str()))
+                .chain([Cow::Borrowed("data")])
+                .collect(),
             Self::Validate { .. }
             | Self::Delay { .. }
             | Self::Display { .. }
@@ -533,12 +394,10 @@ impl BlockKind {
 
     /// The block's outputs, in the order they are drawn.
     pub fn outputs(&self) -> Vec<Cow<'_, str>> {
-        fn fixed<'a>(names: &[&'static str]) -> Vec<Cow<'a, str>> {
-            names.iter().copied().map(Cow::Borrowed).collect()
-        }
-
         match self {
-            Self::Start { .. } => fixed(&["data"]),
+            Self::Start { .. } | Self::Delay { .. } | Self::Or | Self::Display { .. } => {
+                fixed(&["data"])
+            }
             Self::HttpRequest { .. } => fixed(&["success", "fail"]),
             Self::Evaluate { .. } | Self::Template { .. } => fixed(&["result"]),
             Self::If { .. } => fixed(&["then", "else"]),
@@ -547,7 +406,6 @@ impl BlockKind {
                 .chain([Cow::Borrowed("default")])
                 .collect(),
             Self::Validate { .. } => fixed(&["pass", "fail"]),
-            Self::Delay { .. } | Self::Or | Self::Display { .. } => fixed(&["data"]),
             Self::Repeat => fixed(&["index"]),
             Self::For => fixed(&["item"]),
             Self::Collect => fixed(&["list", "finish"]),
@@ -758,8 +616,7 @@ impl Flow {
             if !from
                 .kind
                 .outputs()
-                .iter()
-                .any(|output| *output == connection.output)
+                .contains(&Cow::Borrowed(&connection.output))
             {
                 return Err(format!(
                     "Block \"{}\" has no output \"{}\"",
@@ -770,13 +627,7 @@ impl Flow {
             // which can change after the connection is made.
             let request_variable = matches!(to.kind, BlockKind::HttpRequest { .. })
                 && !connection.input.trim().is_empty();
-            if !request_variable
-                && !to
-                    .kind
-                    .inputs()
-                    .iter()
-                    .any(|input| *input == connection.input)
-            {
+            if !request_variable && !to.kind.inputs().contains(&Cow::Borrowed(&connection.input)) {
                 return Err(format!(
                     "Block \"{}\" has no input \"{}\"",
                     to.id, connection.input

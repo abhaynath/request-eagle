@@ -7,12 +7,11 @@ use std::{
 use flow::{BlockKind, BlockRun, DisplayFormat, RunEvent, RunOptions, RunSummary, SavedRequest};
 use futures::StreamExt as _;
 use gpui_kit::*;
-use preferences::Preferences;
 use request::RequestExecutor;
 use serde_json::Value;
 
 use super::{FlowEditor, editor::FlowRequest, preview};
-use crate::{cookies::Cookies, variables::VariableScope};
+use crate::{cookies::Cookies, request_settings};
 
 /// The most entries the run log keeps. A long loop logs much more; the
 /// latest entries are the ones worth reading.
@@ -68,25 +67,29 @@ impl BlockStatus {
             || self
                 .last
                 .as_ref()
-                .is_some_and(|run| run.outputs.iter().any(|(name, _)| name == "fail"))
+                .is_some_and(|run| sent_fail(&run.outputs))
     }
 
     /// The HTTP status of the response an HTTP Request block's last run
     /// received.
     pub fn http_status(&self) -> Option<u64> {
-        self.last
-            .as_ref()?
-            .outputs
-            .first()?
-            .1
-            .pointer("/http/status")?
-            .as_u64()
+        http_status(&self.last.as_ref()?.outputs)
     }
 
     /// Whether this output sent data in the run.
     pub fn sent(&self, output: &str) -> bool {
         self.outputs.contains_key(output)
     }
+}
+
+/// The HTTP status of a block run's response output, if any.
+pub(super) fn http_status(outputs: &[(String, Arc<Value>)]) -> Option<u64> {
+    outputs.first()?.1.pointer("/http/status")?.as_u64()
+}
+
+/// Whether a block run sent data from its `fail` output.
+pub(super) fn sent_fail(outputs: &[(String, Arc<Value>)]) -> bool {
+    outputs.iter().any(|(name, _)| name == "fail")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,6 +129,10 @@ impl RunState {
     pub fn running(&self) -> bool {
         self.task.is_some()
     }
+
+    pub fn failed(&self, summary: &RunSummary) -> bool {
+        summary.stopped.is_some() || summary.failures > 0 || self.failed_requests > 0
+    }
 }
 
 impl FlowEditor {
@@ -135,13 +142,7 @@ impl FlowEditor {
             return;
         }
 
-        if let Err(error) = self.check() {
-            self.run.error = Some(error.into());
-            self.log_open = true;
-            cx.notify();
-            return;
-        }
-        let options = match self.run_options(cx) {
+        let options = match self.check().and_then(|()| self.run_options(cx)) {
             Ok(options) => options,
             Err(error) => {
                 self.run.error = Some(error.into());
@@ -238,11 +239,8 @@ impl FlowEditor {
     }
 
     fn run_options(&self, cx: &App) -> Result<RunOptions, String> {
-        let preferences = cx
-            .try_global::<Preferences>()
-            .map(|preferences| preferences.request.clone())
-            .unwrap_or_default();
-        let mut executor = RequestExecutor::new(&preferences).map_err(|error| error.to_string())?;
+        let mut executor = RequestExecutor::new(&request_settings::preferences(cx))
+            .map_err(|error| error.to_string())?;
         if let Some(jar) = crate::request_draft::active_jar(cx) {
             executor = executor.with_cookie_jar(jar);
         }
@@ -261,13 +259,7 @@ impl FlowEditor {
 
             // Requests resolve their variables as their own tabs do: from
             // their collection, the active environment and the session.
-            let environment = saved.collection.join("environment.toml");
-            let scope = VariableScope {
-                path: Some(environment.clone()),
-                session: self.sessions.for_path(Some(&environment)),
-                environments: self.environments.clone(),
-                names: None,
-            };
+            let scope = self.collection_scope(&saved.collection);
             let (collection, environment, variables_error) = scope.file_values(cx);
             let settings = scope.collection_settings();
             let mut request = saved.request.clone();
@@ -332,20 +324,17 @@ impl FlowEditor {
                     let logged = matches!(block_kind, Some(BlockKind::Log))
                         && run.error.is_none()
                         && run.notice.is_none();
-                    if request && run.outputs.iter().any(|(name, _)| name == "fail") {
+                    if request && sent_fail(&run.outputs) {
                         self.run.failed_requests += 1;
                     }
 
-                    let display = self
-                        .flow
-                        .block(&run.block)
-                        .and_then(|block| match &block.kind {
-                            BlockKind::Display { format } => run
-                                .inputs
-                                .first()
-                                .map(|(_, value)| (*format, preview::Display::new(value, *format))),
-                            _ => None,
-                        });
+                    let display = match block_kind {
+                        Some(BlockKind::Display { format }) => run
+                            .inputs
+                            .first()
+                            .map(|(_, value)| (*format, preview::Display::new(value, *format))),
+                        _ => None,
+                    };
                     let status = self.run.blocks.entry(run.block.clone()).or_default();
                     status.running = false;
                     status.runs += 1;
@@ -401,12 +390,11 @@ impl FlowEditor {
                 failures(summary.failures, self.run.failed_requests),
             ),
         };
-        let kind =
-            if summary.stopped.is_some() || summary.failures > 0 || self.run.failed_requests > 0 {
-                LogKind::Failed
-            } else {
-                LogKind::Notice
-            };
+        let kind = if self.run.failed(&summary) {
+            LogKind::Failed
+        } else {
+            LogKind::Notice
+        };
         self.log(summary.elapsed, String::new(), kind, text.into());
         self.run.summary = Some(summary);
 
@@ -495,15 +483,14 @@ fn run_size(run: &BlockRun) -> usize {
 /// follow its summary.
 pub(super) fn failures(blocks: usize, requests: usize) -> String {
     let mut text = String::new();
-    match blocks {
-        0 => {}
-        1 => text.push_str(", 1 failed"),
-        blocks => text.push_str(&format!(", {blocks} failed")),
+    if blocks > 0 {
+        text.push_str(&format!(", {blocks} failed"));
     }
-    match requests {
-        0 => {}
-        1 => text.push_str(", 1 request failed"),
-        requests => text.push_str(&format!(", {requests} requests failed")),
+    if requests > 0 {
+        text.push_str(&format!(
+            ", {requests} request{} failed",
+            if requests == 1 { "" } else { "s" }
+        ));
     }
     text
 }
@@ -520,9 +507,7 @@ pub(super) fn describe_response(outputs: &[(String, Arc<Value>)]) -> (LogKind, S
     } else {
         LogKind::Ran
     };
-    let status = value
-        .pointer("/http/status")
-        .and_then(Value::as_u64)
+    let status = http_status(outputs)
         .map(|status| format!("{status} · "))
         .unwrap_or_default();
     let body = value.get("body").unwrap_or(value);

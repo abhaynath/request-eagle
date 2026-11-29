@@ -160,15 +160,7 @@ impl ClientCertificate {
         let identity = match &self.files {
             CertificateFiles::Pem { certificate, key } => {
                 let pem = read(certificate)?;
-                let chain = CertificateDer::pem_slice_iter(&pem)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| {
-                        format!("{} is not a valid PEM file: {error}", certificate.display())
-                    })?;
-
-                if chain.is_empty() {
-                    return Err(format!("{} has no PEM certificate", certificate.display()));
-                }
+                let chain = parse_pem_certificates(&pem, certificate, "PEM certificate")?;
 
                 let key = match key {
                     Some(path) => self.private_key(&read(path)?, path)?,
@@ -298,12 +290,20 @@ pub(crate) fn client_certificate<'a>(
 
 /// The certificates in a PEM file of certificate authorities.
 pub(crate) fn ca_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let certificates = CertificateDer::pem_slice_iter(&read(path)?)
+    parse_pem_certificates(&read(path)?, path, "PEM certificates")
+}
+
+fn parse_pem_certificates(
+    pem: &[u8],
+    path: &Path,
+    empty_label: &str,
+) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certificates = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("{} is not a valid PEM file: {error}", path.display()))?;
 
     if certificates.is_empty() {
-        return Err(format!("{} has no PEM certificates", path.display()));
+        return Err(format!("{} has no {empty_label}", path.display()));
     }
 
     Ok(certificates)

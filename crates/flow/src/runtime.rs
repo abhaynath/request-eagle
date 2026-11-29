@@ -96,7 +96,6 @@ pub async fn run(
         stack: Vec::new(),
         deferred: VecDeque::new(),
         pending: VecDeque::new(),
-        variables: HashMap::new(),
         buffers: HashMap::new(),
         expressions: HashMap::new(),
         validators: HashMap::new(),
@@ -110,13 +109,12 @@ pub async fn run(
         .filter(|&block| run.graph.runs_on_start(&flow, block))
         .collect();
     sources.sort_by_key(|&block| !matches!(flow.blocks[block].kind, BlockKind::Start { .. }));
-    for &block in sources.iter().rev() {
-        run.stack.push(Work::Fire {
+    run.stack
+        .extend(sources.into_iter().rev().map(|block| Work::Fire {
             block,
             value: None,
             frames: Frames::default(),
-        });
-    }
+        }));
 
     loop {
         // Once the work of their iteration is done, loops start one at a
@@ -131,8 +129,7 @@ pub async fn run(
         if let Some(Work::Deliver { packet, .. }) = run.deferred.front()
             && run.iteration_done(&packet.frames)
         {
-            let deferred: Vec<Work> = run.deferred.drain(..).collect();
-            run.stack.extend(deferred.into_iter().rev());
+            run.stack.extend(run.deferred.drain(..).rev());
         }
         let Some(work) = run.stack.pop() else {
             break;
@@ -231,7 +228,6 @@ struct Run<'a, E: FnMut(RunEvent)> {
     pending: VecDeque<PendingLoop>,
     /// The latest value of each connected input of each block.
     inputs: Vec<HashMap<String, Packet>>,
-    variables: HashMap<String, Packet>,
     /// What each Collect block gathered in each loop run.
     buffers: HashMap<(usize, u64), Gathered>,
     /// Parsed once a run, by block and expression.
@@ -242,7 +238,11 @@ struct Run<'a, E: FnMut(RunEvent)> {
 }
 
 /// What a block sent, or why it failed.
-type Sent = Result<Vec<(String, Value)>, String>;
+type Sent = Result<Option<(String, Value)>, String>;
+
+fn one(port: impl Into<String>, value: Value) -> Sent {
+    Ok(Some((port.into(), value)))
+}
 
 impl<E: FnMut(RunEvent)> Run<'_, E> {
     /// Whether the work of the loop iterations in `frames` is done: the next
@@ -347,66 +347,67 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
             inputs
                 .iter()
                 .find(|(input, _)| input == name)
-                .map(|(_, value)| value.clone())
+                .map(|(_, value)| value)
+        };
+        let data = || input("data").map(Arc::as_ref).unwrap_or(&Value::Null);
+        let inline_or = |name: &str, fallback: &str| {
+            input(name)
+                .map(|value| (**value).clone())
+                .unwrap_or_else(|| parse_start_input(fallback).0)
         };
         let mut notice = None;
 
         let sent: Sent = match kind {
-            BlockKind::Start { input } => match &self.options.input {
-                Some(value) => Ok(vec![("data".into(), value.clone())]),
-                None => {
-                    let (value, kind) = parse_start_input(input);
-                    notice = kind.run_notice();
-                    Ok(vec![("data".into(), value)])
-                }
-            },
+            BlockKind::Start { input } => {
+                let value = match &self.options.input {
+                    Some(value) => value.clone(),
+                    None => {
+                        let (value, kind) = parse_start_input(input);
+                        notice = kind.run_notice();
+                        value
+                    }
+                };
+                one("data", value)
+            }
             BlockKind::HttpRequest { request } => {
                 self.send_request(block, request, &inputs, &mut notice)
                     .await
             }
-            BlockKind::Evaluate { expression, .. } => {
-                match self.evaluate(block, 0, expression, &inputs) {
-                    Ok(Some(value)) => Ok(vec![("result".into(), value)]),
-                    Ok(None) => {
+            BlockKind::Evaluate { expression, .. } => self
+                .evaluate(block, 0, expression, &inputs)
+                .and_then(|value| match value {
+                    Some(value) => one("result", value),
+                    None => {
                         notice = Some("Result is undefined".to_owned());
-                        Ok(Vec::new())
+                        Ok(None)
                     }
-                    Err(error) => Err(error),
-                }
-            }
-            BlockKind::If { condition, .. } => {
-                self.evaluate(block, 0, condition, &inputs).map(|result| {
-                    let data = input("data")
-                        .map(|data| (*data).clone())
+                }),
+            BlockKind::If { condition, .. } => self
+                .evaluate(block, 0, condition, &inputs)
+                .and_then(|result| {
+                    let payload = input("data")
+                        .map(|data| (**data).clone())
                         .unwrap_or_else(|| variables_object(&inputs));
                     let output = if result.as_ref().is_some_and(truthy) {
                         "then"
                     } else {
                         "else"
                     };
-                    vec![(output.into(), data)]
-                })
-            }
+                    one(output, payload)
+                }),
             BlockKind::Condition { conditions, .. } => self.route(block, conditions, &inputs),
-            BlockKind::Validate { schema } => {
-                let data = input("data").unwrap_or_default();
-                self.validate(block, schema, &data)
-            }
+            BlockKind::Validate { schema } => self.validate(block, schema, data()),
             BlockKind::Delay { milliseconds } => {
                 (self.events)(RunEvent::Started {
                     block: flow.blocks[block].id.clone(),
                 });
                 smol::Timer::after(Duration::from_millis(*milliseconds)).await;
-                Ok(vec![(
-                    "data".into(),
-                    (*input("data").unwrap_or_default()).clone(),
-                )])
+                one("data", data().clone())
             }
             BlockKind::Or => Ok(inputs
                 .first()
-                .map(|(_, value)| vec![("data".into(), (**value).clone())])
-                .unwrap_or_default()),
-            BlockKind::Repeat => match input("count").as_deref().and_then(Value::as_f64) {
+                .map(|(_, value)| ("data".into(), (**value).clone()))),
+            BlockKind::Repeat => match input("count").and_then(|value| value.as_f64()) {
                 Some(count) if count >= 0. && count.fract() == 0. => {
                     let count = count as u64;
                     let items = (0..count.min(MAX_BLOCK_RUNS as u64))
@@ -414,11 +415,11 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
                         .collect();
                     notice = Some(format!("Sent {count} indexes"));
                     self.start_loop(block, "index", items, &frames);
-                    Ok(Vec::new())
+                    Ok(None)
                 }
                 _ => Err("Count must be a whole number of at least 0".to_owned()),
             },
-            BlockKind::For => match input("list").as_deref() {
+            BlockKind::For => match input("list").map(Arc::as_ref) {
                 Some(Value::Array(items)) => {
                     notice = Some(format!(
                         "Sent {} item{}",
@@ -426,87 +427,73 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
                         if items.len() == 1 { "" } else { "s" }
                     ));
                     self.start_loop(block, "item", items.clone(), &frames);
-                    Ok(Vec::new())
+                    Ok(None)
                 }
                 _ => Err("List must be a list".to_owned()),
             },
             // Collect blocks send when their loop ends; see `end_loop`.
-            BlockKind::Collect | BlockKind::Note { .. } | BlockKind::Output { .. } => {
-                Ok(Vec::new())
-            }
-            BlockKind::Display { .. } => Ok(vec![(
-                "data".into(),
-                (*input("data").unwrap_or_default()).clone(),
-            )]),
+            BlockKind::Collect | BlockKind::Note { .. } | BlockKind::Output { .. } => Ok(None),
+            BlockKind::Display { .. } => one("data", data().clone()),
             BlockKind::Log => {
                 (self.events)(RunEvent::Log {
                     block: flow.blocks[block].id.clone(),
-                    value: input("data").unwrap_or_default(),
+                    value: input("data").cloned().unwrap_or_default(),
                     at: self.started.elapsed(),
                 });
-                Ok(Vec::new())
+                Ok(None)
             }
-            BlockKind::String { value } => Ok(vec![("value".into(), Value::String(value.clone()))]),
-            BlockKind::Number { value } => Ok(vec![("value".into(), number(*value))]),
-            BlockKind::Boolean { value } => Ok(vec![("value".into(), Value::Bool(*value))]),
-            BlockKind::Null => Ok(vec![("value".into(), Value::Null)]),
-            BlockKind::Now => Ok(vec![(
-                "value".into(),
-                json!(chrono::Utc::now().timestamp_millis()),
-            )]),
-            BlockKind::Date { value } => {
-                date_millis(value).map(|ms| vec![("value".into(), json!(ms))])
-            }
-            BlockKind::Select { path } => {
-                let data = input("data").unwrap_or_default();
-                match select(&data, path) {
-                    Some(value) => Ok(vec![("value".into(), value.clone())]),
-                    None => {
-                        notice = Some(format!("Nothing is at {}", path.trim()));
-                        Ok(Vec::new())
-                    }
+            BlockKind::String { value } => one("value", Value::String(value.clone())),
+            BlockKind::Number { value } => one("value", number(*value)),
+            BlockKind::Boolean { value } => one("value", Value::Bool(*value)),
+            BlockKind::Null => one("value", Value::Null),
+            BlockKind::Now => one("value", json!(chrono::Utc::now().timestamp_millis())),
+            BlockKind::Date { value } => date_millis(value).and_then(|ms| one("value", json!(ms))),
+            BlockKind::Select { path } => match select(data(), path) {
+                Some(value) => one("value", value.clone()),
+                None => {
+                    notice = Some(format!("Nothing is at {}", path.trim()));
+                    Ok(None)
                 }
-            }
-            BlockKind::Record { fields } => fields
-                .iter()
-                .map(|field| {
-                    let value = match input(&field.key) {
-                        Some(value) => (*value).clone(),
-                        None => inline_value(&field.value)?,
-                    };
-                    Ok((field.key.clone(), value))
-                })
-                .collect::<Result<Map<_, _>, String>>()
-                .map(|record| vec![("record".into(), Value::Object(record))]),
-            BlockKind::List { items } => items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| match input(&format!("item{}", index + 1)) {
-                    Some(value) => Ok((*value).clone()),
-                    None => inline_value(item),
-                })
-                .collect::<Result<Vec<_>, String>>()
-                .map(|list| vec![("list".into(), Value::Array(list))]),
+            },
+            BlockKind::Record { fields } => one(
+                "record",
+                Value::Object(
+                    fields
+                        .iter()
+                        .map(|field| (field.key.clone(), inline_or(&field.key, &field.value)))
+                        .collect(),
+                ),
+            ),
+            BlockKind::List { items } => one(
+                "list",
+                Value::Array(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| inline_or(&format!("item{}", index + 1), item))
+                        .collect(),
+                ),
+            ),
             BlockKind::Template {
                 template, format, ..
             } => {
                 template::render(template, &variables_object(&inputs)).and_then(|text| match format
                 {
-                    TemplateFormat::Text => Ok(vec![("result".into(), Value::String(text))]),
+                    TemplateFormat::Text => one("result", Value::String(text)),
                     TemplateFormat::Json => serde_json::from_str(&text)
-                        .map(|value| vec![("result".into(), value)])
-                        .map_err(|error| format!("The filled template is not JSON: {error}")),
+                        .map_err(|error| format!("The filled template is not JSON: {error}"))
+                        .and_then(|value| one("result", value)),
                 })
             }
-            BlockKind::SetVariable { name } => {
-                let value = input("value").unwrap_or_default();
-                self.store_variable(name, value, &frames)
-                    .map(|()| Vec::new())
-            }
-            BlockKind::GetVariable { .. } => Ok(vec![(
-                "value".into(),
-                (*input("value").unwrap_or_default()).clone(),
-            )]),
+            BlockKind::SetVariable { name } => self
+                .store_variable(name, input("value").cloned().unwrap_or_default(), &frames)
+                .map(|()| None),
+            BlockKind::GetVariable { .. } => one(
+                "value",
+                input("value")
+                    .map(|value| (**value).clone())
+                    .unwrap_or(Value::Null),
+            ),
         };
 
         match sent {
@@ -596,16 +583,15 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
     /// Handle deliveries in order, after what they cause. A cycle's next pass
     /// waits until the work of its current pass is done.
     fn queue(&mut self, deliveries: Vec<(Work, bool)>) {
-        let mut now = Vec::with_capacity(deliveries.len());
+        let start = self.stack.len();
         for (work, back) in deliveries {
             if back {
                 self.deferred.push_back(work);
             } else {
-                now.push(work);
+                self.stack.push(work);
             }
         }
-
-        self.stack.extend(now.into_iter().rev());
+        self.stack[start..].reverse();
     }
 
     /// The frames of what a block sends. A block in a cycle marks the pass
@@ -667,15 +653,12 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
                     *notice = Some(format!("Script error: {error}"));
                 }
 
-                Ok(vec![(
-                    if success { "success" } else { "fail" }.into(),
-                    value,
-                )])
+                one(if success { "success" } else { "fail" }, value)
             }
             Err(error) => {
                 let message = error.to_string();
                 *notice = Some(message.clone());
-                Ok(vec![("fail".into(), json!({ "error": message }))])
+                one("fail", json!({ "error": message }))
             }
         }
     }
@@ -717,14 +700,11 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
                 .map_err(|error| format!("Condition {}: {error}", index + 1))?;
 
             if result.as_ref().is_some_and(truthy) {
-                return Ok(vec![(
-                    format!("condition{}", index + 1),
-                    variables_object(inputs),
-                )]);
+                return one(format!("condition{}", index + 1), variables_object(inputs));
             }
         }
 
-        Ok(vec![("default".into(), variables_object(inputs))])
+        one("default", variables_object(inputs))
     }
 
     fn validate(&mut self, block: usize, schema: &str, data: &Value) -> Sent {
@@ -751,12 +731,9 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
             .collect();
 
         if errors.is_empty() {
-            Ok(vec![("pass".into(), data.clone())])
+            one("pass", data.clone())
         } else {
-            Ok(vec![(
-                "fail".into(),
-                json!({"data": data, "errors": errors}),
-            )])
+            one("fail", json!({"data": data, "errors": errors}))
         }
     }
 
@@ -788,22 +765,21 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
             frames,
         }: PendingLoop,
     ) {
-        let frames = &frames;
         let loop_run = self.next_loop;
         self.next_loop += 1;
+        let send_frames = self.frames_from(block, &frames);
         self.stack.push(Work::LoopEnd {
             loop_run,
             collects: self.graph.collects[block].clone(),
-            frames: frames.clone(),
+            frames,
         });
 
-        let frames = self.frames_from(block, frames);
         let Some(targets) = self.graph.targets[block].get(output) else {
             return;
         };
         let mut deliveries = Vec::with_capacity(items.len() * targets.len());
         for (index, item) in items.into_iter().enumerate() {
-            let mut item_frames = frames.to_vec();
+            let mut item_frames = send_frames.to_vec();
             item_frames.push((loop_run, index as u32));
             let item_frames: Frames = item_frames.into();
             let value = Arc::new(item);
@@ -859,19 +835,13 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
             return Err("Name the variable".to_owned());
         }
 
-        let packet = Packet {
-            value,
-            frames: frames.clone(),
-        };
-        self.variables.insert(name.to_owned(), packet.clone());
-
-        for (block, readers) in self.flow.blocks.iter().enumerate().rev() {
-            if matches!(&readers.kind, BlockKind::GetVariable { name: read } if read.trim() == name)
+        for (block, reader) in self.flow.blocks.iter().enumerate().rev() {
+            if matches!(&reader.kind, BlockKind::GetVariable { name: read } if read.trim() == name)
             {
                 self.stack.push(Work::Fire {
                     block,
-                    value: Some(packet.value.clone()),
-                    frames: packet.frames.clone(),
+                    value: Some(value.clone()),
+                    frames: frames.clone(),
                 });
             }
         }
@@ -884,13 +854,7 @@ impl<E: FnMut(RunEvent)> Run<'_, E> {
 fn next_pass(frames: &Frames, cycle: u64) -> Frames {
     frames
         .iter()
-        .map(|&(frame, pass)| {
-            if frame == cycle {
-                (frame, pass + 1)
-            } else {
-                (frame, pass)
-            }
-        })
+        .map(|&(frame, pass)| (frame, pass + u32::from(frame == cycle)))
         .collect()
 }
 
@@ -914,7 +878,7 @@ fn variables_object(inputs: &[(String, Arc<Value>)]) -> Value {
 }
 
 /// Whether FQL counts a value as true, as `$boolean` does.
-pub(crate) fn truthy(value: &Value) -> bool {
+fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,
@@ -923,15 +887,6 @@ pub(crate) fn truthy(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(truthy),
         Value::Object(object) => !object.is_empty(),
     }
-}
-
-/// A value written into a block: JSON, or text when it is not JSON.
-pub(crate) fn inline_value(text: &str) -> Result<Value, String> {
-    if text.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-
-    Ok(serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned())))
 }
 
 /// The value at a dotted path such as `body.items.0.id`. `items[0]` also

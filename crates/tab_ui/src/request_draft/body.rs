@@ -1,20 +1,21 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
+use gpui_kit::base::input::DiagnosticSeverity;
 use gpui_kit::component::{
     button::*,
-    input::{Editor, EditorState, Input, InputEvent, InputState, Position},
+    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use request::{Body, Field, Method, RawLanguage};
 
+use super::controls::VariableEditor;
 use super::draft::RequestDraft;
 use super::fields::{ChooseFile, FieldsChanged, RequestFields};
 use super::json_body::{JsonBody, JsonError};
-use crate::variable_input::{VariableInput, VariableTarget, with_variables};
+use crate::ui;
 
 /// How long typing pauses before the body is checked, so its JSON error does
 /// not change with every keystroke.
@@ -87,18 +88,10 @@ impl RequestDraft {
     pub(super) fn body_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match BodyType::of(self.request.body.as_ref()) {
             BodyType::None => {}
-            BodyType::Raw(_) => {
-                self.raw_body_state(window, cx);
-            }
-            BodyType::UrlEncoded => {
-                self.form_state(window, cx);
-            }
-            BodyType::Multipart => {
-                self.parts_state(window, cx);
-            }
-            BodyType::Binary => {
-                self.body_file_state(window, cx);
-            }
+            BodyType::Raw(_) => drop(self.raw_body_state(window, cx)),
+            BodyType::UrlEncoded => drop(self.form_state(window, cx)),
+            BodyType::Multipart => drop(self.parts_state(window, cx)),
+            BodyType::Binary => drop(self.body_file_state(window, cx)),
         }
     }
 
@@ -144,17 +137,15 @@ impl RequestDraft {
             return;
         }
 
-        let text = |editor: &Option<Entity<EditorState>>, cx: &App| {
-            editor
-                .as_ref()
-                .map(|editor| editor.read(cx).value().to_string())
-                .unwrap_or_default()
-        };
         self.request.body = match body_type {
             BodyType::None => None,
             BodyType::Raw(language) => Some(Body::Raw {
                 language,
-                text: text(&self.body, cx),
+                text: self
+                    .body
+                    .as_ref()
+                    .map(|body| body.editor.read(cx).value().to_string())
+                    .unwrap_or_default(),
             }),
             BodyType::UrlEncoded => Some(Body::UrlEncoded {
                 fields: self
@@ -179,13 +170,13 @@ impl RequestDraft {
             }),
         };
 
-        if let (BodyType::Raw(language), Some(editor)) = (body_type, &self.body) {
+        if let (BodyType::Raw(language), Some(body)) = (body_type, &self.body) {
             let (name, placeholder) = editor_language(language);
-            editor.update(cx, |editor, cx| {
+            body.editor.update(cx, |editor, cx| {
                 editor.set_highlighter(name, cx);
                 editor.set_placeholder(placeholder, window, cx);
             });
-            let value = editor.read(cx).value();
+            let value = body.editor.read(cx).value();
             self.validate_body(value, cx);
         }
 
@@ -194,11 +185,7 @@ impl RequestDraft {
         cx.notify();
     }
 
-    fn raw_body_state(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<EditorState> {
+    fn raw_body_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> VariableEditor {
         if let Some(body) = &self.body {
             return body.clone();
         }
@@ -208,34 +195,19 @@ impl RequestDraft {
             _ => (RawLanguage::Json, String::new()),
         };
         let (name, placeholder) = editor_language(language);
-        let body = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language(name)
-                .line_number(true)
-                .soft_wrap(true)
-                .placeholder(placeholder)
-                .default_value(value)
-        });
-        let scope = self.variables.clone();
-        self.body_vim = Some(cx.new(|cx| crate::vim::Vim::new(body.clone(), cx)));
-        self.body_completion =
-            Some(cx.new(|cx| {
-                VariableInput::new(VariableTarget::Editor(body.clone()), scope, window, cx)
-            }));
+        let body =
+            VariableEditor::new(name, placeholder, value, self.variables.clone(), window, cx);
         self._subscriptions
-            .push(cx.subscribe(&body, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value();
-                    if let Some(Body::Raw { text, .. }) = &mut this.request.body {
-                        *text = value.to_string();
-                    }
-                    this.validate_body(value, cx);
-                    this.refresh_generated_headers(cx);
-                    cx.notify();
+            .push(body.on_change(cx, |this, value, cx| {
+                if let Some(Body::Raw { text, .. }) = &mut this.request.body {
+                    *text = value.to_string();
                 }
+                this.validate_body(value, cx);
+                this.refresh_generated_headers(cx);
+                cx.notify();
             }));
         self.body = Some(body.clone());
-        self.validate_body(body.read(cx).value(), cx);
+        self.validate_body(body.editor.read(cx).value(), cx);
 
         body
     }
@@ -342,37 +314,22 @@ impl RequestDraft {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose".into()),
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-
-            let _ = this.update_in(cx, |this, window, cx| {
-                let path = this.stored_path(path);
+        ui::pick_path(
+            false,
+            "Choose",
+            window,
+            cx,
+            move |this, path, window, cx| {
+                let root = this
+                    .storage
+                    .location()
+                    .map(|location| location.collection.as_path());
+                let path = ui::stored_path(path, root);
                 input.update(cx, |input, cx| {
                     input.replace_all(path.to_string_lossy().into_owned(), window, cx)
                 });
-            });
-        })
-        .detach();
-    }
-
-    fn stored_path(&self, path: PathBuf) -> PathBuf {
-        self.storage
-            .location()
-            .and_then(|location| path.strip_prefix(&location.collection).ok())
-            .map(Path::to_path_buf)
-            .unwrap_or(path)
+            },
+        );
     }
 
     fn validate_body(&mut self, text: SharedString, cx: &mut Context<Self>) {
@@ -412,27 +369,18 @@ impl RequestDraft {
             })
         );
 
-        body.update(cx, |body, cx| {
-            // The editor keeps the popover of an underline it no longer has.
-            body.clear_diagnostic_popover(cx);
-            let Some(diagnostics) = body.diagnostics_mut() else {
-                return;
-            };
-            diagnostics.clear();
-
-            if let Some(error) = error.filter(|_| json) {
-                let line = error.line as u32 - 1;
-                let column = error.column as u32;
-                diagnostics.push(
-                    Diagnostic::new(
-                        Position::new(line, column - 1)..Position::new(line, column),
-                        error.to_string(),
-                    )
-                    .with_severity(DiagnosticSeverity::Error),
-                );
-            }
-            cx.notify();
-        });
+        ui::underline_diagnostic(
+            &body.editor,
+            error.filter(|_| json).map(|error| {
+                (
+                    error.line,
+                    error.column,
+                    DiagnosticSeverity::Error,
+                    error.to_string(),
+                )
+            }),
+            cx,
+        );
     }
 
     pub(super) fn format_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -440,27 +388,12 @@ impl RequestDraft {
             return;
         }
 
-        let Some(body) = &self.body else { return };
-        let text = body.read(cx).value();
-        let source = text.clone();
-        let task = cx.background_executor().spawn(async move {
-            serde_json::from_str::<serde_json::Value>(&text)
-                .and_then(|value| serde_json::to_string_pretty(&value))
-        });
-        self.body_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.body_task = None;
-
-                if let Ok(text) = result
-                    && let Some(body) = &this.body
-                    && body.read(cx).value() == source
-                {
-                    body.update(cx, |body, cx| body.replace_all(text, window, cx));
-                }
-
-                cx.notify();
-            });
+        let Some(body) = self.body.as_ref().map(|body| body.editor.clone()) else {
+            return;
+        };
+        self.body_task = Some(ui::format_json_editor(body, window, cx, |this, cx| {
+            this.body_task = None;
+            cx.notify();
         }));
         cx.notify();
     }
@@ -504,12 +437,8 @@ impl RequestDraft {
                     .h_7()
                     .gap_2()
                     .child(
-                        Button::new("request-body-type")
+                        ui::dropdown_button("request-body-type", body_type.label())
                             .debug_selector(|| "request-body-type".into())
-                            .ghost()
-                            .small()
-                            .label(body_type.label())
-                            .icon(IconName::ChevronDown)
                             .accessibility_label(format!("Body type: {}", body_type.label()))
                             .dropdown_menu(move |menu, _, _| {
                                 BodyType::GROUPS.iter().enumerate().fold(
@@ -545,7 +474,7 @@ impl RequestDraft {
                             }),
                     )
                     .when(matches!(body_type, BodyType::Raw(_)), |row| {
-                        row.children(self.body_vim.clone())
+                        row.children(self.body.as_ref().map(|body| body.vim.clone()))
                     })
                     .when(body_type == BodyType::Raw(RawLanguage::Json), |row| {
                         row.child(
@@ -577,44 +506,13 @@ impl RequestDraft {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let body = self.raw_body_state(window, cx);
-        let vim = self.body_vim.clone().unwrap();
-        let mouse_vim = vim.clone();
         let label = match language {
             RawLanguage::Json => "JSON request body",
             RawLanguage::Xml => "XML request body",
             RawLanguage::Text => "Request body",
         };
 
-        div()
-            .debug_selector(|| "request-body".into())
-            .track_focus(&vim.focus_handle(cx))
-            .capture_any_mouse_down(move |_, _, cx| {
-                mouse_vim.update(cx, |vim, _| vim.mouse_down());
-            })
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(
-                with_variables(
-                    self.body_completion.as_ref().unwrap(),
-                    Editor::new(&body)
-                        .context_menu(crate::cite::editable_field_menu)
-                        .h_full()
-                        .appearance(false)
-                        .bordered(false)
-                        .bg(cx
-                            .theme()
-                            .highlight_theme
-                            .style
-                            .editor_background
-                            .unwrap_or_else(|| cx.theme().input_background()))
-                        .text_sm()
-                        .aria_label(label),
-                )
-                .h_full(),
-            )
-            .child(crate::vim::cursor(&vim))
-            .into_any_element()
+        body.render("request-body", label, cx).into_any_element()
     }
 
     fn binary_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

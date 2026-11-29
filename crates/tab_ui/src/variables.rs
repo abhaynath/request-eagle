@@ -4,12 +4,15 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use collection::{Collection, SharedSettings};
-
-use environment::{Environment, EnvironmentSession};
-use gpui_kit::{App, Context, Entity};
+use environment::{Environment, EnvironmentSession, EnvironmentSessions};
+use gpui_kit::{App, Context, Entity, Subscription};
 use request::Auth;
 
 use crate::Environments;
+
+/// The session revision and environment file modification times that cached
+/// variable lookups compare against.
+pub(crate) type VariablesVersion = (u64, Vec<Option<SystemTime>>);
 
 pub(crate) struct VariableScope {
     pub path: Option<PathBuf>,
@@ -21,6 +24,45 @@ pub(crate) struct VariableScope {
 }
 
 impl VariableScope {
+    pub(crate) fn for_path(
+        path: Option<PathBuf>,
+        sessions: &EnvironmentSessions,
+        environments: Option<Entity<Environments>>,
+    ) -> Self {
+        Self {
+            session: sessions.for_path(path.as_deref()),
+            path,
+            environments,
+            names: None,
+        }
+    }
+
+    pub(crate) fn set_path(
+        &mut self,
+        path: Option<PathBuf>,
+        sessions: &EnvironmentSessions,
+        cx: &mut Context<Self>,
+    ) {
+        self.session = sessions.for_path(path.as_deref());
+        self.path = path;
+        self.changed(cx);
+    }
+
+    /// Notify `scope` whenever the active global environment changes.
+    pub(crate) fn observe_environments<T: 'static>(
+        scope: &Entity<Self>,
+        environments: Option<&Entity<Environments>>,
+        cx: &mut Context<T>,
+    ) -> Option<Subscription> {
+        let scope = scope.clone();
+
+        environments.map(|environments| {
+            cx.observe(environments, move |_, _, cx| {
+                scope.update(cx, |scope, cx| scope.changed(cx));
+            })
+        })
+    }
+
     /// The files, session or active environment may have changed.
     pub fn changed(&mut self, cx: &mut Context<Self>) {
         self.names = None;
@@ -38,10 +80,7 @@ impl VariableScope {
         }
 
         // Sending still resolves session values when a file can't be read.
-        let values = self
-            .values(cx)
-            .unwrap_or_else(|_| self.session.values(HashMap::new(), HashMap::new()));
-        let names = Rc::new(values.into_keys().collect::<HashSet<_>>());
+        let names = Rc::new(self.resolved_values(cx).into_keys().collect::<HashSet<_>>());
         self.names = Some((revision, names.clone()));
 
         names
@@ -87,12 +126,24 @@ impl VariableScope {
             .collect()
     }
 
+    /// The session revision and the environment files' modification times.
+    pub(crate) fn version(&self, cx: &App) -> VariablesVersion {
+        (self.session.revision(), self.file_versions(cx))
+    }
+
     /// The values `{{name}}` resolves to. The active global environment
     /// overrides the collection's variables.
     pub fn values(&self, cx: &App) -> Result<HashMap<String, String>, String> {
         Ok(self
             .session
             .values(self.collection_values()?, self.environment_values(cx)?))
+    }
+
+    /// Resolved values, falling back to session values if an environment file
+    /// cannot be read.
+    pub(crate) fn resolved_values(&self, cx: &App) -> HashMap<String, String> {
+        self.values(cx)
+            .unwrap_or_else(|_| self.session.values(HashMap::new(), HashMap::new()))
     }
 
     /// The collection's and the active environment's values as their files
@@ -115,14 +166,7 @@ impl VariableScope {
     }
 
     pub fn request_variables(&self, cx: &App) -> request::RequestVariables {
-        let files = self
-            .collection_values()
-            .and_then(|collection| Ok((collection, self.environment_values(cx)?)));
-        let ((collection, environment), error) = match files {
-            Ok(files) => (files, None),
-            Err(error) => (Default::default(), Some(error)),
-        };
-
+        let (collection, environment, error) = self.file_values(cx);
         let settings = self.collection_settings();
 
         request::RequestVariables::with_environment_session(
@@ -159,9 +203,7 @@ impl VariableScope {
     }
 }
 
-pub(crate) fn read_entries(
-    path: &Path,
-) -> Result<std::collections::HashMap<String, String>, String> {
+pub(crate) fn read_entries(path: &Path) -> Result<HashMap<String, String>, String> {
     Environment::from_file(path)
         .map(|environment| environment.entries)
         .map_err(|error| error.to_string())

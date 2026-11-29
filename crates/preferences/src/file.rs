@@ -1,16 +1,133 @@
-use crate::credentials::Secret;
-use crate::{
-    AgentPreferences, AppearancePreferences, ClientCertificate, ProxyPreferences,
-    RequestPreferences, UpdateTrack,
-};
-use anyhow::{Context as _, Result, bail};
-use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write as _,
     path::{Path, PathBuf},
 };
+
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::credentials::{
+    self, Secret, decode_proxy_credentials, encode_proxy_credentials, read_passphrase,
+};
+use crate::{ClientCertificate, ProxyMode, ProxyPreferences, RequestPreferences};
+
+/// Which releases the app updates to.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateTrack {
+    /// Nightly builds that were promoted by hand after use.
+    #[default]
+    Stable,
+    /// A new build of the main branch most days.
+    Nightly,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AppearanceMode {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct AppearancePreferences {
+    pub mode: AppearanceMode,
+    pub light_theme: String,
+    pub dark_theme: String,
+    pub editor_font: String,
+    pub interface_font_size: f32,
+}
+
+impl Default for AppearancePreferences {
+    fn default() -> Self {
+        Self {
+            mode: AppearanceMode::Dark,
+            light_theme: "Ayu Light".into(),
+            dark_theme: "Ayu Dark".into(),
+            editor_font: String::new(),
+            interface_font_size: 16.,
+        }
+    }
+}
+
+/// The coding agents the agent panel runs, and how.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct AgentPreferences {
+    /// The agent the panel runs, such as `claude`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+    /// Each agent's settings, by its ID. An agent without any has the
+    /// defaults.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, ProviderPreferences>,
+}
+
+impl AgentPreferences {
+    pub fn provider(&self, id: &str) -> ProviderPreferences {
+        self.providers.get(id).cloned().unwrap_or_default()
+    }
+}
+
+/// How the agent panel runs one agent.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct ProviderPreferences {
+    /// Whether the panel offers the agent.
+    pub enabled: bool,
+    /// The command that starts the agent's ACP server, such as an adapter
+    /// installed globally. Empty starts the default one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// The folder the agent keeps its settings and sign-in in. Empty uses
+    /// the agent's own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub config_directory: String,
+    /// The names of the environment variables the agent runs with. Their
+    /// values are in the OS credential store.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<String>,
+    /// Whether the agent asks before it runs commands and changes files.
+    /// Otherwise it starts in its mode that does not ask, and the panel
+    /// allows what it asks about anyway.
+    pub ask_before_tools: bool,
+    /// The models the agent offers, in the order its model menu lists them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelPreference>,
+}
+
+impl Default for ProviderPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: String::new(),
+            config_directory: String::new(),
+            environment: Vec::new(),
+            ask_before_tools: false,
+            models: Vec::new(),
+        }
+    }
+}
+
+/// A model an agent offers, as its model menu lists it.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ModelPreference {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Left out of the model menu.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
@@ -72,15 +189,10 @@ impl PreferencesFile {
     ) -> Result<Preferences> {
         let _lock = self.lock()?;
         let mut preferences = read_document(&self.path)?;
+        check_no_legacy_credentials(&preferences)?;
         let previous_proxy = preferences.request.proxy.clone();
-
-        if !previous_proxy.username.is_empty() || !previous_proxy.password.is_empty() {
-            bail!(
-                "Migrate legacy proxy credentials through Settings > Proxy before editing other preferences."
-            );
-        }
-
         let previous_certificates = preferences.request.client_certificates.clone();
+
         change(&mut preferences)?;
         if preferences.request.proxy != previous_proxy {
             bail!("Use update_proxy to change proxy settings.");
@@ -100,17 +212,14 @@ impl PreferencesFile {
         let mut preferences = read_document(&self.path)?;
         let proxy = &mut preferences.request.proxy;
 
-        if proxy.mode == crate::ProxyMode::Custom
+        if proxy.mode == ProxyMode::Custom
             && proxy.authentication
             && let Some(id) = &preferences.proxy_credentials_id
         {
-            let secret = crate::credentials::read(Secret::ProxyCredentials, id)
-                .await?
-                .context("Saved proxy credentials are missing from the keyring")?;
-            let credentials: crate::credentials::ProxyCredentials = serde_json::from_slice(&secret)
-                .map_err(|_| anyhow::anyhow!("Saved proxy credentials could not be decoded"))?;
-            proxy.username = credentials.username;
-            proxy.password = credentials.password;
+            let secret = credentials::read(Secret::ProxyCredentials, id).await?;
+            let loaded = decode_proxy_credentials(secret, "")?;
+            proxy.username = loaded.username;
+            proxy.password = loaded.password;
         }
 
         proxy.validate().map_err(anyhow::Error::msg)?;
@@ -118,17 +227,7 @@ impl PreferencesFile {
         // A certificate whose passphrase is unavailable explains it when used.
         for certificate in &mut preferences.request.client_certificates {
             if certificate.has_passphrase {
-                let passphrase =
-                    crate::credentials::read(Secret::CertificatePassphrase, &certificate.id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|passphrase| String::from_utf8(passphrase).ok());
-
-                match passphrase {
-                    Some(passphrase) => certificate.passphrase = passphrase,
-                    None => certificate.passphrase_unavailable = true,
-                }
+                apply_passphrase(certificate, read_passphrase(&certificate.id).await);
             }
         }
 
@@ -139,22 +238,17 @@ impl PreferencesFile {
     /// its passphrase in the OS credential store.
     pub async fn add_client_certificate(
         &self,
-        mut certificate: ClientCertificate,
+        certificate: ClientCertificate,
     ) -> Result<Preferences> {
         let _lock = self.lock()?;
         let mut preferences = read_document(&self.path)?;
         check_no_legacy_credentials(&preferences)?;
-        certificate.validate().map_err(anyhow::Error::msg)?;
-        certificate.files = certificate.files.absolute()?;
+
+        let certificate = prepare_certificate(certificate)?;
         certificate.check().map_err(anyhow::Error::msg)?;
 
-        certificate.id = Uuid::new_v4().to_string();
-        certificate.host = certificate.host.trim().to_owned();
-        certificate.has_passphrase = !certificate.passphrase.is_empty();
-        certificate.passphrase_unavailable = false;
-
         if certificate.has_passphrase {
-            crate::credentials::write(
+            credentials::write(
                 Secret::CertificatePassphrase,
                 &certificate.id,
                 certificate.passphrase.as_bytes(),
@@ -168,7 +262,7 @@ impl PreferencesFile {
 
         if let Err(error) = persist(&self.path, &preferences) {
             if has_passphrase {
-                let _ = crate::credentials::delete(Secret::CertificatePassphrase, &id).await;
+                let _ = credentials::delete(Secret::CertificatePassphrase, &id).await;
             }
             return Err(error);
         }
@@ -192,7 +286,7 @@ impl PreferencesFile {
         persist(&self.path, &preferences)?;
 
         if removed.has_passphrase {
-            let _ = crate::credentials::delete(Secret::CertificatePassphrase, id).await;
+            let _ = credentials::delete(Secret::CertificatePassphrase, id).await;
         }
 
         Ok(preferences)
@@ -220,7 +314,7 @@ impl PreferencesFile {
             != proxy.host.trim().to_lowercase()
             || old_proxy.port != proxy.port
             || old_proxy.protocol != proxy.protocol;
-        let legacy = !old_proxy.username.is_empty() || !old_proxy.password.is_empty();
+        let legacy = has_proxy_credentials(&old_proxy);
         let credentials = credentials.or_else(|| {
             (legacy && !endpoint_changed)
                 .then(|| (old_proxy.username.clone(), old_proxy.password.clone()))
@@ -240,20 +334,16 @@ impl PreferencesFile {
             proxy.username = username;
             proxy.password = password;
             preferences.proxy_credentials_id = None;
-            if !proxy.username.is_empty() || !proxy.password.is_empty() {
+            if has_proxy_credentials(proxy) {
                 let id = Uuid::new_v4().to_string();
-                let secret = serde_json::to_vec(&crate::credentials::ProxyCredentials {
-                    username: proxy.username.clone(),
-                    password: proxy.password.clone(),
-                })?;
-                staged = Some((id.clone(), secret));
+                staged = Some((id.clone(), encode_proxy_credentials(proxy)?));
                 preferences.proxy_credentials_id = Some(id);
             }
         }
 
         proxy.validate().map_err(anyhow::Error::msg)?;
         if let Some((id, secret)) = &staged {
-            crate::credentials::write(Secret::ProxyCredentials, id, secret).await?;
+            credentials::write(Secret::ProxyCredentials, id, secret).await?;
         }
 
         proxy.username.clear();
@@ -261,7 +351,7 @@ impl PreferencesFile {
 
         if let Err(error) = persist(&self.path, &preferences) {
             if let Some((id, _)) = &staged {
-                let _ = crate::credentials::delete(Secret::ProxyCredentials, id).await;
+                let _ = credentials::delete(Secret::ProxyCredentials, id).await;
             }
             return Err(error);
         }
@@ -269,7 +359,7 @@ impl PreferencesFile {
         if old_id != preferences.proxy_credentials_id
             && let Some(id) = old_id
         {
-            let _ = crate::credentials::delete(Secret::ProxyCredentials, &id).await;
+            let _ = credentials::delete(Secret::ProxyCredentials, &id).await;
         }
 
         Ok(preferences)
@@ -293,10 +383,31 @@ impl PreferencesFile {
     }
 }
 
-fn check_no_legacy_credentials(preferences: &Preferences) -> Result<()> {
-    let proxy = &preferences.request.proxy;
+pub(crate) fn has_proxy_credentials(proxy: &ProxyPreferences) -> bool {
+    !proxy.username.is_empty() || !proxy.password.is_empty()
+}
 
-    if !proxy.username.is_empty() || !proxy.password.is_empty() {
+/// Validate a certificate, resolve its file paths, and assign a fresh ID.
+/// Callers run `certificate.check()` afterward (off the UI thread in the app).
+pub(crate) fn prepare_certificate(mut certificate: ClientCertificate) -> Result<ClientCertificate> {
+    certificate.validate().map_err(anyhow::Error::msg)?;
+    certificate.files = certificate.files.absolute()?;
+    certificate.id = Uuid::new_v4().to_string();
+    certificate.host = certificate.host.trim().to_owned();
+    certificate.has_passphrase = !certificate.passphrase.is_empty();
+    certificate.passphrase_unavailable = false;
+    Ok(certificate)
+}
+
+pub(crate) fn apply_passphrase(certificate: &mut ClientCertificate, passphrase: Option<String>) {
+    match passphrase {
+        Some(passphrase) => certificate.passphrase = passphrase,
+        None => certificate.passphrase_unavailable = true,
+    }
+}
+
+fn check_no_legacy_credentials(preferences: &Preferences) -> Result<()> {
+    if has_proxy_credentials(&preferences.request.proxy) {
         bail!(
             "Migrate legacy proxy credentials through Settings > Proxy before editing other preferences."
         );

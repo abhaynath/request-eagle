@@ -1,100 +1,28 @@
-use super::registry::{Args, Builtin};
-use super::strings::builtin;
+use super::registry::{Args, builtins};
 use crate::error::Result;
 use crate::value::{Value, equal};
 
-pub(super) static FUNCTIONS: &[Builtin] = &[
-    builtin(
-        "append",
-        "$append(array1, array2)",
-        "Joins two arrays; single values count as arrays of one",
-        2,
-        2,
-        false,
-        append,
-    ),
-    builtin(
-        "sort",
-        "$sort(array[, function])",
-        "Sorts numbers or strings, or by a function that returns true to swap two items",
-        1,
-        2,
-        false,
-        sort,
-    ),
-    builtin(
-        "reverse",
-        "$reverse(array)",
-        "The array in reverse order",
-        1,
-        1,
-        false,
-        reverse,
-    ),
-    builtin(
-        "shuffle",
-        "$shuffle(array)",
-        "The array in random order",
-        1,
-        1,
-        false,
-        shuffle,
-    ),
-    builtin(
-        "distinct",
-        "$distinct(array)",
-        "The array without duplicates",
-        1,
-        1,
-        false,
-        distinct,
-    ),
-    builtin(
-        "zip",
-        "$zip(array1, …)",
-        "Arrays of the items at each position of the arrays",
-        1,
-        usize::MAX,
-        false,
-        zip,
-    ),
-    builtin(
-        "map",
-        "$map(array, function)",
-        "The results of a function for each item, called with the item, index and array",
-        2,
-        2,
-        false,
-        map,
-    ),
-    builtin(
-        "filter",
-        "$filter(array, function)",
-        "The items for which a function is true",
-        2,
-        2,
-        false,
-        filter,
-    ),
-    builtin(
-        "single",
-        "$single(array[, function])",
-        "The only item for which a function is true; fails unless there is exactly one",
-        1,
-        2,
-        false,
-        single,
-    ),
-    builtin(
-        "reduce",
-        "$reduce(array, function[, init])",
-        "Folds an array: the function gets the result so far and each item",
-        2,
-        3,
-        false,
-        reduce,
-    ),
-];
+builtins! {
+    "append" "(array1, array2)" [2] => append,
+        "Joins two arrays; single values count as arrays of one";
+    "sort" "(array[, function])" [1..=2] => sort,
+        "Sorts numbers or strings, or by a function that returns true to swap two items";
+    "reverse" "(array)" [1] => |args| Ok(args.array(0).map_or(Value::Undefined, |mut items| {
+        items.reverse();
+        Value::array(items)
+    })), "The array in reverse order";
+    "shuffle" "(array)" [1] => shuffle, "The array in random order";
+    "distinct" "(array)" [1] => distinct, "The array without duplicates";
+    "zip" "(array1, …)" [1..=usize::MAX] => zip,
+        "Arrays of the items at each position of the arrays";
+    "map" "(array, function)" [2] => map,
+        "The results of a function for each item, called with the item, index and array";
+    "filter" "(array, function)" [2] => filter, "The items for which a function is true";
+    "single" "(array[, function])" [1..=2] => single,
+        "The only item for which a function is true; fails unless there is exactly one";
+    "reduce" "(array, function[, init])" [2..=3] => reduce,
+        "Folds an array: the function gets the result so far and each item";
+}
 
 fn append<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     match (args.get(0), args.get(1)) {
@@ -117,13 +45,11 @@ fn sort<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
         return Ok(value);
     }
 
-    let comparator = args.function(1)?;
-    let sorted = match comparator {
+    let sorted = match args.function(1)? {
         Some(comparator) => merge_sort(items, &mut |a, b| {
             Ok(args
                 .apply(&comparator, vec![a.clone(), b.clone()])?
-                .truthy()
-                == Some(true))
+                .is_truthy())
         })?,
         None => {
             let numbers = items.iter().all(|item| matches!(item, Value::Number(_)));
@@ -171,16 +97,6 @@ fn merge_sort<'a>(
     merged.extend(right);
 
     Ok(merged)
-}
-
-fn reverse<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(match args.array(0) {
-        Some(mut items) => {
-            items.reverse();
-            Value::array(items)
-        }
-        None => Value::Undefined,
-    })
 }
 
 fn shuffle<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -267,7 +183,7 @@ fn filter<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
             &function,
             vec![item.clone(), Value::Number(index as f64), array.clone()],
         )?;
-        if keep.truthy() == Some(true) {
+        if keep.is_truthy() {
             results.push(item);
         }
     }
@@ -285,14 +201,12 @@ fn single<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     let mut found = None;
     for (index, item) in items.into_iter().enumerate() {
         let matches = match &function {
-            Some(function) => {
-                args.apply_some(
+            Some(function) => args
+                .apply_some(
                     function,
                     vec![item.clone(), Value::Number(index as f64), array.clone()],
                 )?
-                .truthy()
-                    == Some(true)
-            }
+                .is_truthy(),
             None => true,
         };
         if matches {

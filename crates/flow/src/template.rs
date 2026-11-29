@@ -4,13 +4,13 @@
 
 use serde_json::Value;
 
-enum Node {
-    Text(String),
-    Value(String),
+enum Node<'a> {
+    Text(&'a str),
+    Value(&'a str),
     Section {
-        name: String,
+        name: &'a str,
         inverted: bool,
-        children: Vec<Node>,
+        children: Vec<Node<'a>>,
     },
 }
 
@@ -27,49 +27,52 @@ pub(crate) fn render(template: &str, data: &Value) -> Result<String, String> {
 
 /// Parse until the end of the template, or the closing tag of `section`.
 /// Returns the nodes and what follows the closing tag.
-fn parse<'a>(mut source: &'a str, section: Option<&str>) -> Result<(Vec<Node>, &'a str), String> {
+fn parse<'a>(
+    mut source: &'a str,
+    section: Option<&str>,
+) -> Result<(Vec<Node<'a>>, &'a str), String> {
     let mut nodes = Vec::new();
 
     while let Some(start) = source.find("{{") {
         if start > 0 {
-            nodes.push(Node::Text(source[..start].to_owned()));
+            nodes.push(Node::Text(&source[..start]));
         }
 
-        let (tag, rest) = if let Some(tag) = source[start..].strip_prefix("{{{") {
-            let end = tag.find("}}}").ok_or("A {{{ tag is not closed with }}}")?;
-            (format!("&{}", &tag[..end]), &tag[end + 3..])
-        } else {
-            let tag = &source[start + 2..];
-            let end = tag.find("}}").ok_or("A {{ tag is not closed with }}")?;
-            (tag[..end].to_owned(), &tag[end + 2..])
-        };
-        source = rest;
+        if let Some(rest) = source[start..].strip_prefix("{{{") {
+            let (tag, after) = rest
+                .split_once("}}}")
+                .ok_or("A {{{ tag is not closed with }}}")?;
+            source = after;
+            nodes.push(Node::Value(tag.trim()));
+            continue;
+        }
+
+        let (tag, after) = source[start + 2..]
+            .split_once("}}")
+            .ok_or("A {{ tag is not closed with }}")?;
+        source = after;
 
         let tag = tag.trim();
-        match tag.chars().next() {
-            Some('!') => {}
-            Some(sigil @ ('#' | '^')) => {
-                let name = tag[1..].trim().to_owned();
-                let (children, rest) = parse(source, Some(&name))?;
-                source = rest;
-                nodes.push(Node::Section {
-                    name,
-                    inverted: sigil == '^',
-                    children,
-                });
-            }
-            Some('/') => {
-                let name = tag[1..].trim();
-                return match section {
-                    Some(open) if open == name => Ok((nodes, source)),
-                    Some(open) => Err(format!(
-                        "Section {{{{#{open}}}}} is closed by {{{{/{name}}}}}"
-                    )),
-                    None => Err(format!("{{{{/{name}}}}} closes no section")),
-                };
-            }
-            Some('&') => nodes.push(Node::Value(tag[1..].trim().to_owned())),
-            _ => nodes.push(Node::Value(tag.to_owned())),
+        if let Some(name) = tag.strip_prefix('/') {
+            let name = name.trim();
+            return match section {
+                Some(open) if open == name => Ok((nodes, source)),
+                Some(open) => Err(format!(
+                    "Section {{{{#{open}}}}} is closed by {{{{/{name}}}}}"
+                )),
+                None => Err(format!("{{{{/{name}}}}} closes no section")),
+            };
+        } else if let Some(rest) = tag.strip_prefix(['#', '^']) {
+            let name = rest.trim();
+            let (children, after) = parse(source, Some(name))?;
+            source = after;
+            nodes.push(Node::Section {
+                name,
+                inverted: tag.starts_with('^'),
+                children,
+            });
+        } else if !tag.starts_with('!') {
+            nodes.push(Node::Value(tag.strip_prefix('&').unwrap_or(tag).trim()));
         }
     }
 
@@ -77,13 +80,13 @@ fn parse<'a>(mut source: &'a str, section: Option<&str>) -> Result<(Vec<Node>, &
         return Err(format!("Section {{{{#{open}}}}} is not closed"));
     }
     if !source.is_empty() {
-        nodes.push(Node::Text(source.to_owned()));
+        nodes.push(Node::Text(source));
     }
 
     Ok((nodes, ""))
 }
 
-fn render_nodes<'a>(nodes: &'a [Node], stack: &mut Vec<&'a Value>, output: &mut String) {
+fn render_nodes(nodes: &[Node<'_>], stack: &mut Vec<&Value>, output: &mut String) {
     for node in nodes {
         match node {
             Node::Text(text) => output.push_str(text),
@@ -112,20 +115,15 @@ fn render_nodes<'a>(nodes: &'a [Node], stack: &mut Vec<&'a Value>, output: &mut 
                     continue;
                 }
 
-                match value {
-                    Some(Value::Array(items)) => {
-                        for item in items {
-                            stack.push(item);
-                            render_nodes(children, stack, output);
-                            stack.pop();
-                        }
-                    }
-                    Some(value) if truthy => {
-                        stack.push(value);
-                        render_nodes(children, stack, output);
-                        stack.pop();
-                    }
-                    _ => {}
+                let items = match value {
+                    Some(Value::Array(items)) => items.as_slice(),
+                    Some(value) if truthy => std::slice::from_ref(value),
+                    _ => &[],
+                };
+                for item in items {
+                    stack.push(item);
+                    render_nodes(children, stack, output);
+                    stack.pop();
                 }
             }
         }
@@ -140,15 +138,12 @@ fn lookup<'a>(stack: &[&'a Value], name: &str) -> Option<&'a Value> {
 
     let mut parts = name.split('.');
     let first = parts.next()?;
-    let mut value = stack
+    let value = stack
         .iter()
         .rev()
         .find_map(|context| child(context, first))?;
-    for part in parts {
-        value = child(value, part)?;
-    }
 
-    Some(value)
+    parts.try_fold(value, child)
 }
 
 fn child<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {

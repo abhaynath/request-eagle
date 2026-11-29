@@ -9,7 +9,10 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::*, *};
 use preferences::{CertificateFiles, ClientCertificate, Preferences};
 
-use crate::layout::{self, row, section};
+use crate::layout::{
+    KEYRING_NAME, bordered_block, error_text, page_header, page_shell, row, save_preferences,
+    section, stacked_field,
+};
 
 /// Certificate authorities to trust, and client certificates for mutual TLS.
 pub(crate) struct CertificateSettings {
@@ -30,15 +33,6 @@ struct CertificateForm {
     /// Its files are being checked and it is being saved.
     adding: bool,
     error: Option<String>,
-}
-
-/// An input that a file chooser can fill.
-#[derive(Clone, Copy)]
-enum FileInput {
-    CaCertificates,
-    Certificate,
-    Key,
-    Pkcs12,
 }
 
 impl CertificateSettings {
@@ -70,27 +64,21 @@ impl CertificateSettings {
     fn save_ca_certificates(&mut self, cx: &mut Context<Self>) {
         let path = self.ca_certificates.read(cx).value().trim().to_owned();
 
-        self.error = preferences::update(cx, |preferences| {
-            preferences.request.ca_certificates = (!path.is_empty()).then(|| PathBuf::from(path));
-        })
-        .err()
-        .map(|error| format!("Could not save CA certificates: {error}"));
-
+        self.error = save_preferences(
+            "CA certificates",
+            |p| p.request.ca_certificates = (!path.is_empty()).then(|| PathBuf::from(path)),
+            cx,
+        );
         cx.notify();
     }
 
-    fn input(&self, input: FileInput) -> Option<&Entity<InputState>> {
-        let form = self.form.as_ref();
-
-        match input {
-            FileInput::CaCertificates => Some(&self.ca_certificates),
-            FileInput::Certificate => form.map(|form| &form.certificate),
-            FileInput::Key => form.map(|form| &form.key),
-            FileInput::Pkcs12 => form.map(|form| &form.pkcs12_file),
-        }
-    }
-
-    fn choose_file(&mut self, input: FileInput, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_file(
+        &mut self,
+        field: WeakEntity<InputState>,
+        save_ca: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -107,12 +95,10 @@ impl CertificateSettings {
             };
 
             let _ = this.update_in(cx, |this, window, cx| {
-                if let Some(field) = this.input(input) {
-                    field.update(cx, |field, cx| field.set_value(display(&path), window, cx));
-                }
+                let _ = field.update(cx, |field, cx| field.set_value(display(&path), window, cx));
 
                 // Setting a value does not report a change.
-                if matches!(input, FileInput::CaCertificates) {
+                if save_ca {
                     this.save_ca_certificates(cx);
                 }
                 cx.notify();
@@ -208,74 +194,76 @@ impl CertificateSettings {
         cx.notify();
     }
 
-    /// A file path input with a button that chooses the file.
-    fn file_field(
+    /// A file path input beside its Choose button.
+    fn file_picker(
         &self,
-        label: &'static str,
-        hint: Option<&'static str>,
-        input: FileInput,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let field = self.input(input).unwrap();
+        button_id: impl Into<ElementId>,
+        aria_label: &'static str,
+        field: &Entity<InputState>,
+        save_ca: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let weak = field.downgrade();
 
-        v_flex()
+        h_flex()
             .gap_2()
-            .child(label)
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(field).aria_label(label).w_full()),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("choose-{label}")))
-                            .outline()
-                            .label("Choose…")
-                            .accessibility_label(format!("Choose {label}"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.choose_file(input, window, cx)
-                            })),
-                    ),
+                div().flex_1().min_w_0().child(
+                    Input::new(field)
+                        .aria_label(aria_label)
+                        .cleanable(save_ca)
+                        .w_full(),
+                ),
             )
-            .when_some(hint, |this, hint| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(hint),
-                )
-            })
+            .child(
+                Button::new(button_id)
+                    .outline()
+                    .label("Choose…")
+                    .accessibility_label(format!("Choose {aria_label}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_file(weak.clone(), save_ca, window, cx)
+                    })),
+            )
     }
 
     fn certificate_form(
         &self,
         form: &CertificateForm,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let pkcs12 = form.pkcs12;
-
-        v_flex()
-            .debug_selector(|| "client-certificate-form".into())
-            .w_full()
-            .py_4()
-            .gap_4()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(div().font_weight(FontWeight::MEDIUM).child("Add a client certificate"))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child("Host")
-                    .child(Input::new(&form.host).aria_label("Host").w_full())
-                    .child(
-                        div().text_sm().text_color(cx.theme().muted_foreground).child(
-                            "Without a port, the certificate is sent on any port. *.example.com matches its subdomains.",
-                        ),
-                    ),
+        let file = |label: &'static str, hint: Option<&'static str>, field: &Entity<InputState>| {
+            form_field(
+                label,
+                self.file_picker(
+                    SharedString::from(format!("choose-{label}")),
+                    label,
+                    field,
+                    false,
+                    cx,
+                ),
+                hint.map(Into::into),
+                cx,
             )
+        };
+
+        bordered_block(cx)
+            .debug_selector(|| "client-certificate-form".into())
+            .gap_4()
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Add a client certificate"),
+            )
+            .child(form_field(
+                "Host",
+                Input::new(&form.host).aria_label("Host").w_full(),
+                Some(
+                    "Without a port, the certificate is sent on any port. *.example.com matches its subdomains."
+                        .into(),
+                ),
+                cx,
+            ))
             .child(
                 RadioGroup::horizontal("client-certificate-format")
                     .children(["PEM files", "PKCS #12 file"])
@@ -289,49 +277,42 @@ impl CertificateSettings {
             )
             .map(|this| {
                 if pkcs12 {
-                    this.child(self.file_field("PKCS #12 file", None, FileInput::Pkcs12, cx))
+                    this.child(file("PKCS #12 file", None, &form.pkcs12_file))
                 } else {
-                    this.child(self.file_field("Certificate", None, FileInput::Certificate, cx))
-                        .child(self.file_field(
+                    this.child(file("Certificate", None, &form.certificate))
+                        .child(file(
                             "Private key",
                             Some("Leave empty when the certificate file includes the key."),
-                            FileInput::Key,
-                            cx,
+                            &form.key,
                         ))
                 }
             })
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child("Passphrase")
-                    .child(
-                        Input::new(&form.passphrase)
-                            .aria_label("Passphrase")
-                            .mask_toggle()
-                            .w_full(),
+            .child(form_field(
+                "Passphrase",
+                Input::new(&form.passphrase)
+                    .aria_label("Passphrase")
+                    .mask_toggle()
+                    .w_full(),
+                Some(
+                    format!(
+                        "Only for an encrypted key or PKCS #12 file. It is saved in {KEYRING_NAME}."
                     )
-                    .child(
-                        div().text_sm().text_color(cx.theme().muted_foreground).child(
-                            if cfg!(target_os = "linux") {
-                                "Only for an encrypted key or PKCS #12 file. It is saved in your desktop keyring."
-                            } else if cfg!(windows) {
-                                "Only for an encrypted key or PKCS #12 file. It is saved in Windows Credential Manager."
-                            } else {
-                                "Only for an encrypted key or PKCS #12 file. It is saved in macOS Keychain."
-                            },
-                        ),
-                    ),
-            )
-            .when_some(form.error.clone(), |this, error| {
-                this.child(div().text_color(cx.theme().danger).child(error))
-            })
+                    .into(),
+                ),
+                cx,
+            ))
+            .children(error_text(form.error.as_deref(), cx))
             .child(
                 h_flex()
                     .gap_2()
                     .child(
                         Button::new("save-client-certificate")
                             .primary()
-                            .label(if form.adding { "Checking…" } else { "Add certificate" })
+                            .label(if form.adding {
+                                "Checking…"
+                            } else {
+                                "Add certificate"
+                            })
                             .disabled(form.adding)
                             .on_click(cx.listener(|this, _, _, cx| this.add(cx))),
                     )
@@ -348,6 +329,26 @@ impl CertificateSettings {
     }
 }
 
+fn form_field(
+    label: &'static str,
+    control: impl IntoElement,
+    hint: Option<SharedString>,
+    cx: &App,
+) -> Div {
+    v_flex()
+        .gap_2()
+        .child(label)
+        .child(control)
+        .when_some(hint, |this, hint| {
+            this.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            )
+        })
+}
+
 fn display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -360,59 +361,28 @@ impl Render for CertificateSettings {
             .client_certificates
             .clone();
 
-        v_flex()
-            .w_full()
-            .max_w(layout::PAGE_WIDTH)
-            .gap_6()
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Certificates"),
-                    )
-                    .child(div().text_color(cx.theme().muted_foreground).child(
-                        "Trust private certificate authorities and identify yourself to servers that require a client certificate. Changes apply to new requests.",
-                    )),
-            )
-            .child(
-                section("Certificate authorities").child(
-                    v_flex()
-                        .w_full()
-                        .py_4()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(div().font_weight(FontWeight::MEDIUM).child("Custom CA certificates"))
-                        .child(div().text_color(cx.theme().muted_foreground).child(
-                            "Trust servers whose certificates are signed by the authorities in this PEM file, in addition to the ones your system trusts.",
-                        ))
-                        .child(
-                            h_flex()
-                                .debug_selector(|| "ca-certificates".into())
-                                .gap_2()
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&self.ca_certificates)
-                                            .aria_label("CA certificates file")
-                                            .cleanable(true)
-                                            .w_full(),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("choose-ca-certificates")
-                                        .outline()
-                                        .label("Choose…")
-                                        .accessibility_label("Choose CA certificates file")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.choose_file(FileInput::CaCertificates, window, cx)
-                                        })),
-                                ),
-                        ),
+        page_shell()
+            .child(page_header(
+                "Certificates",
+                Some(
+                    "Trust private certificate authorities and identify yourself to servers that require a client certificate. Changes apply to new requests.",
                 ),
-            )
+                None,
+                cx,
+            ))
+            .child(section("Certificate authorities").child(stacked_field(
+                "Custom CA certificates",
+                "Trust servers whose certificates are signed by the authorities in this PEM file, in addition to the ones your system trusts.",
+                self.file_picker(
+                    "choose-ca-certificates",
+                    "CA certificates file",
+                    &self.ca_certificates,
+                    true,
+                    cx,
+                )
+                .debug_selector(|| "ca-certificates".into()),
+                cx,
+            )))
             .child(
                 section("Client certificates")
                     .child(
@@ -467,8 +437,6 @@ impl Render for CertificateSettings {
                         ),
                     }),
             )
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_color(cx.theme().danger).child(error))
-            })
+            .children(error_text(self.error.as_deref(), cx))
     }
 }

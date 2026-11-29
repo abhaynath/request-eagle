@@ -1,9 +1,8 @@
-use gpui_kit::base::TextSelection;
 use gpui_kit::*;
 
 use super::body::{Body, BodyMode};
 use super::view::{ResponseState, ResponseView, Section};
-use crate::cite::{CiteSource, Quote, http_message};
+use crate::cite::{CiteSource, Quote, http_message, quote_selection};
 
 impl ResponseView {
     /// What the response quotes to the agent: the selection in the section
@@ -43,14 +42,7 @@ impl ResponseView {
 
         // Headers, cookies, the status and timing are selectable text, which
         // the window selects across.
-        if TextSelection::has_selection(window, cx)
-            && let Some(quote) = Quote::of(
-                source,
-                &TextSelection::selected_text(window, cx),
-                0..0,
-                None,
-            )
-        {
+        if let Some(quote) = quote_selection(source, window, cx) {
             return Some(quote);
         }
 

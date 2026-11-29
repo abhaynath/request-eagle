@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use typed_arena::Arena;
 
 use crate::error::Error;
@@ -35,10 +36,7 @@ impl Expression {
         }
 
         // `$$` is the input.
-        let input = match input {
-            None => value::Value::Undefined,
-            Some(json) => value::Value::from_json(json),
-        };
+        let input = input.map_or(value::Value::Undefined, value::Value::from_json);
         environment.bind("$", input.clone());
 
         let result = evaluation
@@ -54,27 +52,16 @@ impl Expression {
 /// Variables bound before evaluation, visible as `$name`.
 #[derive(Clone, Debug, Default)]
 pub struct Bindings {
-    values: Vec<(String, serde_json::Value)>,
+    values: IndexMap<String, serde_json::Value>,
 }
 
 impl Bindings {
     pub fn insert(&mut self, name: impl Into<String>, value: serde_json::Value) {
-        let name = name.into();
-        match self
-            .values
-            .iter_mut()
-            .find(|(existing, _)| *existing == name)
-        {
-            Some((_, existing)) => *existing = value,
-            None => self.values.push((name, value)),
-        }
+        self.values.insert(name.into(), value);
     }
 
     pub fn get(&self, name: &str) -> Option<&serde_json::Value> {
-        self.values
-            .iter()
-            .find(|(existing, _)| existing == name)
-            .map(|(_, value)| value)
+        self.values.get(name)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &serde_json::Value)> {
@@ -86,11 +73,9 @@ impl Bindings {
 
 impl FromIterator<(String, serde_json::Value)> for Bindings {
     fn from_iter<T: IntoIterator<Item = (String, serde_json::Value)>>(iter: T) -> Self {
-        let mut bindings = Self::default();
-        for (name, value) in iter {
-            bindings.insert(name, value);
+        Self {
+            values: iter.into_iter().collect(),
         }
-        bindings
     }
 }
 

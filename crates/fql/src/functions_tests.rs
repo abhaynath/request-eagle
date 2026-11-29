@@ -410,3 +410,12 @@ fn lists_every_function_with_documentation() {
         assert!(!function.description.is_empty());
     }
 }
+
+#[test]
+fn format_number_handles_overflow_and_exponent_separator_collision() {
+    check(r#"$formatNumber(1e308, "0.00")"#, json!("inf"));
+    assert_eq!(
+        code(r#"$formatNumber(1, "0", {"exponent-separator": "0"})"#),
+        "D3085"
+    );
+}

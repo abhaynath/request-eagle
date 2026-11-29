@@ -68,30 +68,9 @@ impl Thread {
     /// added, if any.
     pub(crate) fn apply(&mut self, update: SessionUpdate) -> Option<usize> {
         match update {
-            SessionUpdate::AgentMessageChunk(chunk) => {
-                let text = block_text(&chunk.content)?;
-                match self.entries.last_mut() {
-                    Some(Entry::Agent(answer)) => {
-                        answer.push_str(&text);
-                        Some(self.entries.len() - 1)
-                    }
-                    _ => Some(self.push(Entry::Agent(text))),
-                }
-            }
-            SessionUpdate::AgentThoughtChunk(chunk) => {
-                let text = block_text(&chunk.content)?;
-                match self.entries.last_mut() {
-                    Some(Entry::Thought(thought)) => {
-                        thought.push_str(&text);
-                        Some(self.entries.len() - 1)
-                    }
-                    _ => Some(self.push(Entry::Thought(text))),
-                }
-            }
-            SessionUpdate::ToolCall(call) => {
-                let update = ToolCallUpdate::from(call);
-                Some(self.update_tool(&update))
-            }
+            SessionUpdate::AgentMessageChunk(chunk) => self.append_text(&chunk.content, false),
+            SessionUpdate::AgentThoughtChunk(chunk) => self.append_text(&chunk.content, true),
+            SessionUpdate::ToolCall(call) => Some(self.update_tool(&ToolCallUpdate::from(call))),
             SessionUpdate::ToolCallUpdate(update) => Some(self.update_tool(&update)),
             SessionUpdate::Plan(plan) => {
                 let steps = plan
@@ -105,18 +84,17 @@ impl Thread {
 
                 // A turn has one plan, which the agent sends again as it
                 // changes.
-                let turn_start = self
+                let existing = self
                     .entries
                     .iter()
-                    .rposition(|entry| matches!(entry, Entry::User(_)))
-                    .map_or(0, |index| index + 1);
-                match self.entries[turn_start..]
-                    .iter()
-                    .rposition(|entry| matches!(entry, Entry::Plan(_)))
-                {
-                    Some(offset) => {
-                        self.entries[turn_start + offset] = Entry::Plan(steps);
-                        Some(turn_start + offset)
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, entry)| !matches!(entry, Entry::User(_)))
+                    .find_map(|(index, entry)| matches!(entry, Entry::Plan(_)).then_some(index));
+                match existing {
+                    Some(index) => {
+                        self.entries[index] = Entry::Plan(steps);
+                        Some(index)
                     }
                     None => Some(self.push(Entry::Plan(steps))),
                 }
@@ -127,12 +105,28 @@ impl Thread {
         }
     }
 
+    fn append_text(&mut self, block: &ContentBlock, thought: bool) -> Option<usize> {
+        let text = block_text(block)?;
+        match (self.entries.last_mut(), thought) {
+            (Some(Entry::Thought(existing)), true) | (Some(Entry::Agent(existing)), false) => {
+                existing.push_str(&text);
+                Some(self.entries.len() - 1)
+            }
+            (_, true) => Some(self.push(Entry::Thought(text))),
+            (_, false) => Some(self.push(Entry::Agent(text))),
+        }
+    }
+
+    pub(crate) fn tool_index(&self, id: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| matches!(entry, Entry::Tool(tool) if tool.id.0.as_ref() == id))
+    }
+
     /// Add a tool call or take its changes. Returns its entry.
     pub(crate) fn update_tool(&mut self, update: &ToolCallUpdate) -> usize {
         let index = self
-            .entries
-            .iter()
-            .position(|entry| matches!(entry, Entry::Tool(tool) if tool.id == update.tool_call_id))
+            .tool_index(update.tool_call_id.0.as_ref())
             .unwrap_or_else(|| {
                 self.push(Entry::Tool(ToolCall {
                     id: update.tool_call_id.clone(),
@@ -148,7 +142,7 @@ impl Thread {
         };
         let fields = &update.fields;
         if let Some(title) = &fields.title {
-            tool.title = title.clone();
+            tool.title.clone_from(title);
         }
         if let Some(kind) = fields.kind {
             tool.kind = kind;
@@ -159,7 +153,13 @@ impl Thread {
         if let Some(content) = &fields.content {
             tool.output = content
                 .iter()
-                .filter_map(tool_content_text)
+                .filter_map(|item| match item {
+                    ToolCallContent::Content(content) => {
+                        block_text(&content.content).map(|text| unfenced(&text).to_owned())
+                    }
+                    ToolCallContent::Diff(diff) => Some(format!("Edited {}", diff.path.display())),
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
         }
@@ -195,15 +195,10 @@ impl Thread {
 /// Output that an agent sends as a Markdown code block, as Claude Code does
 /// with what commands print, without its fences.
 pub(crate) fn unfenced(text: &str) -> &str {
-    let trimmed = text.trim();
-    let Some(rest) = trimmed.strip_prefix("```") else {
-        return text;
-    };
-    let Some((_, body)) = rest.split_once('\n') else {
-        return text;
-    };
-
-    body.strip_suffix("```")
+    text.trim()
+        .strip_prefix("```")
+        .and_then(|rest| rest.split_once('\n'))
+        .and_then(|(_, body)| body.strip_suffix("```"))
         .map_or(text, |body| body.trim_end_matches('\n'))
 }
 
@@ -211,16 +206,6 @@ fn block_text(block: &ContentBlock) -> Option<String> {
     match block {
         ContentBlock::Text(text) => Some(text.text.clone()),
         ContentBlock::ResourceLink(link) => Some(format!("[{}]({})", link.name, link.uri)),
-        _ => None,
-    }
-}
-
-fn tool_content_text(content: &ToolCallContent) -> Option<String> {
-    match content {
-        ToolCallContent::Content(content) => {
-            block_text(&content.content).map(|text| unfenced(&text).to_owned())
-        }
-        ToolCallContent::Diff(diff) => Some(format!("Edited {}", diff.path.display())),
         _ => None,
     }
 }

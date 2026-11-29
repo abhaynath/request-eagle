@@ -16,7 +16,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 
-use crate::ClientCertificate;
+use crate::{ClientCertificate, ExecutionError, RequestPreferences};
 
 /// How a connection checks the server's certificate and identifies itself.
 pub(crate) struct Tls<'a> {
@@ -29,7 +29,46 @@ pub(crate) struct Tls<'a> {
     pub(crate) client_certificate: Option<&'a ClientCertificate>,
 }
 
-impl Tls<'_> {
+impl<'a> Tls<'a> {
+    /// TLS settings for an HTTP(S) connection (or WebSocket upgrade) to `url`.
+    /// Plain HTTP checks no certificates unless its proxy is reached over TLS.
+    pub(crate) fn for_http_url(
+        preferences: &'a RequestPreferences,
+        url: &url::Url,
+        verify: bool,
+    ) -> Result<Self, ExecutionError> {
+        let secure = url.scheme() == "https";
+        let tls_proxy = preferences.proxy.uses_tls(url);
+        let client_certificate = secure
+            .then(|| {
+                crate::certificates::client_certificate(
+                    &preferences.client_certificates,
+                    url.host_str()?,
+                    url.port_or_known_default()?,
+                )
+            })
+            .flatten();
+
+        if let Some(certificate) = client_certificate
+            && tls_proxy
+        {
+            return Err(ExecutionError::Certificate(format!(
+                "the client certificate for {} is not sent through a proxy reached over HTTPS, which would also be offered it. Use an HTTP proxy, or bypass the proxy for this host",
+                certificate.host
+            )));
+        }
+
+        Ok(Self {
+            verify,
+            server_name: None,
+            ca_certificates: preferences
+                .ca_certificates
+                .as_deref()
+                .filter(|_| verify && (secure || tls_proxy)),
+            client_certificate,
+        })
+    }
+
     /// Read the certificate files into a configuration that offers the `alpn`
     /// protocols.
     pub(crate) fn config(&self, alpn: &[&[u8]]) -> Result<ClientConfig, String> {
@@ -39,25 +78,20 @@ impl Tls<'_> {
             .map_err(|error| error.to_string())?;
 
         let builder = if self.verify {
-            let roots = match self.ca_certificates {
-                Some(path) => {
-                    let mut roots = native_roots().clone();
-                    let certificates = crate::certificates::ca_certificates(path)
-                        .map_err(|error| format!("CA certificates: {error}"))?;
+            let mut roots = native_roots().clone();
+            if let Some(path) = self.ca_certificates {
+                let certificates = crate::certificates::ca_certificates(path)
+                    .map_err(|error| format!("CA certificates: {error}"))?;
 
-                    for certificate in certificates {
-                        roots.add(certificate).map_err(|error| {
-                            format!(
-                                "could not trust a certificate in {}: {error}",
-                                path.display()
-                            )
-                        })?;
-                    }
-
-                    roots
+                for certificate in certificates {
+                    roots.add(certificate).map_err(|error| {
+                        format!(
+                            "could not trust a certificate in {}: {error}",
+                            path.display()
+                        )
+                    })?;
                 }
-                None => native_roots().clone(),
-            };
+            }
 
             match self.server_name {
                 None => builder.with_root_certificates(roots),

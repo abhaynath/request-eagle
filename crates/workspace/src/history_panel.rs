@@ -6,9 +6,8 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui_kit::component::{
-    button::*,
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenuItem},
+    menu::ContextMenuExt,
     scroll::Scrollbar,
     tooltip::Tooltip,
     *,
@@ -18,6 +17,10 @@ use request::{GrpcStatus, StatusCode, WebSocketClose};
 use request_eagle_theme::method_label;
 use request_history::{Change, Entry, History, Outcome, Record};
 use tab_ui::{RequestEnded, RequestSent, status_color};
+
+use crate::sidebar_ui::{
+    confirm_row, empty_state, error_banner, list_nav_index, menu_item, row_box, sidebar_row,
+};
 
 /// Work on history's files, run off the UI thread.
 type Job = Box<dyn FnOnce() + Send>;
@@ -50,8 +53,7 @@ pub(crate) struct HistoryPanel {
     _worker: Task<()>,
     /// Today and Yesterday move on at midnight.
     _midnight: Task<()>,
-    _quit: Subscription,
-    _search_subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<HistoryPanelEvent> for HistoryPanel {}
@@ -107,8 +109,7 @@ impl HistoryPanel {
             jobs,
             _worker: worker,
             _midnight: midnight,
-            _quit: quit,
-            _search_subscription: search_subscription,
+            _subscriptions: [quit, search_subscription],
         };
         panel.refresh(cx);
 
@@ -330,8 +331,9 @@ impl HistoryPanel {
             return;
         }
 
+        let key = event.keystroke.key.as_str();
         if self.pending_clear {
-            match event.keystroke.key.as_str() {
+            match key {
                 "enter" => self.clear(window, cx),
                 "escape" => self.cancel_clear(window, cx),
                 _ => return,
@@ -352,14 +354,13 @@ impl HistoryPanel {
             .and_then(|id| rows.iter().position(|&index| &self.entry(index).id == id));
         let current = position.unwrap_or(0);
 
-        match event.keystroke.key.as_str() {
-            "down" => self.select(
-                rows[position.map_or(0, |row| (row + 1).min(rows.len() - 1))],
-                cx,
-            ),
-            "up" => self.select(rows[current.saturating_sub(1)], cx),
-            "home" => self.select(rows[0], cx),
-            "end" => self.select(rows[rows.len() - 1], cx),
+        if let Some(next) = list_nav_index(key, position, rows.len()) {
+            self.select(rows[next], cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        match key {
             "enter" => {
                 let id = self.entry(rows[current]).id.clone();
                 self.open(&id, cx);
@@ -406,43 +407,6 @@ impl HistoryPanel {
         }
     }
 
-    fn clear_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div().flex_none().h_8().w_full().px_2().child(
-            h_flex()
-                .debug_selector(|| "history-clear-prompt".into())
-                .size_full()
-                .rounded(cx.theme().radius_tokens().md)
-                .px_2()
-                .gap_1()
-                .bg(cx.theme().sidebar_accent)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .child("Clear all history?"),
-                )
-                .child(
-                    Button::new("confirm-history-clear")
-                        .debug_selector(|| "confirm-history-clear".into())
-                        .label("Clear")
-                        .tooltip("Delete every request in history (Enter)")
-                        .xsmall()
-                        .danger()
-                        .on_click(cx.listener(|this, _, window, cx| this.clear(window, cx))),
-                )
-                .child(
-                    Button::new("cancel-history-clear")
-                        .debug_selector(|| "cancel-history-clear".into())
-                        .label("Cancel")
-                        .tooltip("Keep history (Escape)")
-                        .xsmall()
-                        .ghost()
-                        .on_click(cx.listener(|this, _, window, cx| this.cancel_clear(window, cx))),
-                ),
-        )
-    }
-
     fn row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
         let index = match &self.rows[row] {
             Row::Day(label) => {
@@ -463,7 +427,6 @@ impl HistoryPanel {
             Row::Entry(index) => *index,
         };
 
-        let theme = cx.theme();
         let entry = self.entry(index);
         let id = entry.id.clone();
         let selected = self.selected.as_ref() == Some(&id);
@@ -478,75 +441,52 @@ impl HistoryPanel {
         let view = cx.entity().downgrade();
         let focus = self.focus.clone();
 
-        div()
-            .id(ElementId::Name(id.clone().into()))
-            .debug_selector(move || format!("history-row-{row}"))
-            .h_8()
-            .w_full()
-            .px_2()
-            .child(
-                h_flex()
-                    .size_full()
-                    .rounded(theme.radius_tokens().md)
-                    .pl_2()
-                    .pr_2()
-                    .gap_2()
-                    .text_sm()
-                    .when(selected, |this| {
-                        this.bg(theme.tokens.sidebar_accent.background)
-                            .text_color(theme.sidebar_accent_foreground)
-                    })
-                    .when(!selected, |this| {
-                        this.hover(|style| style.bg(theme.sidebar_accent.opacity(0.55)))
-                    })
-                    .child(div().flex_none().child(method_label(label, cx)))
-                    .child(div().flex_1().min_w_0().text_ellipsis().child(address))
-                    .when_some(entry.outcome.as_ref(), |this, outcome| {
-                        this.child(outcome_badge(outcome, cx))
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(time),
-                    ),
-            )
-            .on_click(cx.listener({
-                let id = id.clone();
-                move |this, _, window, cx| {
-                    window.focus(&this.focus, cx);
-                    this.open(&id, cx);
-                }
-            }))
-            .capture_any_mouse_down(cx.listener({
-                let id = id.clone();
-                move |this, event: &MouseDownEvent, window, cx| {
-                    if event.button == MouseButton::Right {
-                        window.focus(&this.focus, cx);
-                        this.selected = Some(id.clone());
-                        cx.notify();
-                    }
-                }
-            }))
-            .context_menu(move |menu, _, _| {
-                let open_view = view.clone();
-                let delete_view = view.clone();
-                let open_id = id.clone();
-                let delete_id = id.clone();
-
-                menu.action_context(focus.clone())
-                    .item(PopupMenuItem::new("Open").on_click(move |_, _, cx| {
-                        let _ = open_view.update(cx, |this, cx| this.open(&open_id, cx));
-                    }))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Delete from History").on_click(move |_, _, cx| {
-                            let _ = delete_view.update(cx, |this, cx| this.delete(&delete_id, cx));
-                        }),
-                    )
+        let content = row_box(selected, cx)
+            .pr_2()
+            .child(div().flex_none().child(method_label(label, cx)))
+            .child(div().flex_1().min_w_0().text_ellipsis().child(address))
+            .when_some(entry.outcome.as_ref(), |this, outcome| {
+                this.child(outcome_badge(outcome, cx))
             })
-            .into_any_element()
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(time),
+            );
+
+        sidebar_row(
+            ElementId::Name(id.clone().into()),
+            move || format!("history-row-{row}"),
+            content,
+            &self.focus,
+            cx.listener({
+                let id = id.clone();
+                move |this, _, _, cx| this.open(&id, cx)
+            }),
+            cx.listener({
+                let id = id.clone();
+                move |this, _, _, cx| {
+                    this.selected = Some(id.clone());
+                    cx.notify();
+                }
+            }),
+        )
+        .context_menu(move |menu, _, _| {
+            menu.action_context(focus.clone())
+                .item(menu_item("Open", &view, &id, |this, id, _, cx| {
+                    this.open(&id, cx)
+                }))
+                .separator()
+                .item(menu_item(
+                    "Delete from History",
+                    &view,
+                    &id,
+                    |this, id, _, cx| this.delete(&id, cx),
+                ))
+        })
+        .into_any_element()
     }
 }
 
@@ -706,16 +646,25 @@ impl Render for HistoryPanel {
                     ),
             )
             .when_some(self.error.clone(), |this, error| {
+                this.child(error_banner(error, cx))
+            })
+            .when(self.pending_clear, |this| {
                 this.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .child(error),
+                    confirm_row(
+                        "history-clear",
+                        "Clear all history?",
+                        "Clear",
+                        (
+                            "Delete every request in history (Enter)",
+                            "Keep history (Escape)",
+                        ),
+                        cx.listener(|this, _, window, cx| this.clear(window, cx)),
+                        cx.listener(|this, _, window, cx| this.cancel_clear(window, cx)),
+                        cx,
+                    )
+                    .flex_none(),
                 )
             })
-            .when(self.pending_clear, |this| this.child(self.clear_prompt(cx)))
             .child(
                 div()
                     .id("history-list")
@@ -726,22 +675,16 @@ impl Render for HistoryPanel {
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::on_key_down))
                     .child(if empty {
-                        v_flex()
-                            .p_4()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if self.count() == 0 {
-                                "No requests yet"
-                            } else {
-                                "No matching requests"
-                            })
-                            .child(if self.count() == 0 {
-                                "Requests you send appear here, with their responses."
-                            } else {
-                                "Try a method or URL."
-                            })
-                            .into_any_element()
+                        let (title, body) = if self.count() == 0 {
+                            (
+                                "No requests yet",
+                                "Requests you send appear here, with their responses.",
+                            )
+                        } else {
+                            ("No matching requests", "Try a method or URL.")
+                        };
+
+                        empty_state(title, body, cx).into_any_element()
                     } else {
                         uniform_list(
                             "history-scroll",

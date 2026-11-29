@@ -99,45 +99,32 @@ impl KeybindingsPage {
         cx.notify();
     }
 
-    fn save_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(recording) = &mut self.recording else {
+    fn apply_recording(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(recording) = &self.recording else {
             return;
         };
-
-        if recording.error.is_some() {
-            return;
-        }
-
-        let Some(stroke) = &recording.keystroke else {
-            return;
+        let id = recording.command.id;
+        let keys = if save {
+            if recording.error.is_some() {
+                return;
+            }
+            let Some(stroke) = &recording.keystroke else {
+                return;
+            };
+            Some(stroke.unparse(cx.platform_info().os))
+        } else {
+            None
         };
 
-        let os = cx.platform_info().os;
-        match keybindings::set_override(recording.command.id, Some(&stroke.unparse(os)), cx) {
+        match keybindings::set_override(id, keys.as_deref(), cx) {
             Ok(()) => {
                 self.error = None;
                 self.cancel_recording(window, cx);
             }
             Err(error) => {
-                recording.error = Some(error.to_string());
-
-                cx.notify();
-            }
-        }
-    }
-
-    fn remove_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(recording) = &mut self.recording else {
-            return;
-        };
-
-        match keybindings::set_override(recording.command.id, None, cx) {
-            Ok(()) => {
-                self.error = None;
-                self.cancel_recording(window, cx);
-            }
-            Err(error) => {
-                recording.error = Some(error.to_string());
+                if let Some(recording) = &mut self.recording {
+                    recording.error = Some(error.to_string());
+                }
 
                 cx.notify();
             }
@@ -147,48 +134,58 @@ impl KeybindingsPage {
     pub(super) fn recorder_buttons(
         &self,
         recording: &Recording,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let has_binding = recording.command.binding.is_some();
+        let button = |id: &'static str,
+                      icon: IconName,
+                      tooltip: &'static str,
+                      disabled: bool,
+                      action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .small()
+                .icon(icon)
+                .tooltip(tooltip)
+                .disabled(disabled)
+                .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+        };
+
         h_flex()
             .gap_1()
+            .child(button(
+                "save-recording",
+                IconName::Check,
+                "Save shortcut",
+                recording.keystroke.is_none() || recording.error.is_some(),
+                |this, w, cx| this.apply_recording(true, w, cx),
+            ))
             .child(
-                Button::new("save-recording")
-                    .debug_selector(|| "save-recording".into())
-                    .ghost()
-                    .small()
-                    .icon(IconName::Check)
-                    .tooltip("Save shortcut")
-                    .disabled(recording.keystroke.is_none() || recording.error.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.save_recording(window, cx))),
+                button(
+                    "remove-recording",
+                    IconName::Delete,
+                    "Remove shortcut",
+                    !has_binding,
+                    |this, w, cx| this.apply_recording(false, w, cx),
+                )
+                .when(has_binding, |this| {
+                    this.text_color(cx.theme().muted_foreground)
+                }),
             )
-            .child(
-                Button::new("remove-recording")
-                    .debug_selector(|| "remove-recording".into())
-                    .ghost()
-                    .small()
-                    .icon(IconName::Delete)
-                    .when(recording.command.binding.is_some(), |this| {
-                        this.text_color(cx.theme().muted_foreground)
-                    })
-                    .tooltip("Remove shortcut")
-                    .disabled(recording.command.binding.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.remove_recording(window, cx))),
-            )
-            .child(
-                Button::new("cancel-recording")
-                    .debug_selector(|| "cancel-recording".into())
-                    .ghost()
-                    .small()
-                    .icon(IconName::Close)
-                    .tooltip("Cancel recording")
-                    .on_click(cx.listener(|this, _, window, cx| this.cancel_recording(window, cx))),
-            )
+            .child(button(
+                "cancel-recording",
+                IconName::Close,
+                "Cancel recording",
+                false,
+                Self::cancel_recording,
+            ))
     }
 
     pub(super) fn render_recorder(
         &self,
         recording: &Recording,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let accent = if recording.error.is_some() {
             cx.theme().danger

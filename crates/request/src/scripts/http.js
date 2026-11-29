@@ -140,9 +140,11 @@
         .flatMap(([, header]) => (input.response ? header : pm.variables.replaceIn(header)).split(";").map(split))
         .filter(([name, value]) => name && value !== null)
         .map(([name, value]) => ({name, value}));
-    const setCookies = (input.response?.headers ?? [])
+    const setCookieHeaders = (input.response?.headers ?? [])
         .filter(([key]) => key.toLowerCase() === "set-cookie")
-        .map(([, header]) => {
+        .map(([, header]) => header);
+    const setCookies = setCookieHeaders
+        .map(header => {
             const [pair, ...attributes] = header.split(";");
             const [name, value] = split(pair);
             if (!name || value === null) return null;
@@ -181,13 +183,10 @@
         // The response's cookies the jar still holds, after their later
         // replacements, deletions and expiry, including those for other
         // paths or hosts that a request to this URL does not send.
-        const headers = (input.response?.headers ?? [])
-            .filter(([key]) => key.toLowerCase() === "set-cookie")
-            .map(([, header]) => header);
         // A redirect's response came from its final URL, which decides the
         // default path and host of its cookies.
         const from = input.response?.url ?? target;
-        if (headers.length) setInJar = JSON.parse(jar("stored", from, JSON.stringify(headers))).map(fromJar);
+        if (setCookieHeaders.length) setInJar = JSON.parse(jar("stored", from, JSON.stringify(setCookieHeaders))).map(fromJar);
     } catch {}
     const expired = cookie => cookie.maxAge !== undefined ? cookie.maxAge <= 0 : cookie.expires !== undefined && cookie.expires <= Date.now();
     let cookies;

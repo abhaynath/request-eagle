@@ -2,16 +2,16 @@ use gpui_kit::component::{
     button::Button,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
-    select::{SearchableVec, Select, SelectEvent, SelectState},
-    switch::Switch,
+    select::{Select, SelectState},
     *,
 };
 use gpui_kit::{prelude::*, *};
 use preferences::{Preferences, ProxyMode, ProxyPreferences, ProxyProtocol};
 
-use crate::layout::{self, row};
-
-type Options = SearchableVec<SharedString>;
+use crate::layout::{
+    KEYRING_NAME, SelectOptions, bordered_block, enum_select, error_text, page_header, page_shell,
+    row, stacked_field, switch_row,
+};
 
 const MODES: [(ProxyMode, &str); 3] = [
     (ProxyMode::System, "Use system proxy"),
@@ -19,16 +19,21 @@ const MODES: [(ProxyMode, &str); 3] = [
     (ProxyMode::Disabled, "No proxy"),
 ];
 
+const PROTOCOLS: [(ProxyProtocol, &str); 2] = [
+    (ProxyProtocol::Http, "http"),
+    (ProxyProtocol::Https, "https"),
+];
+
 pub(crate) struct ProxySettings {
-    pub(super) draft: ProxyPreferences,
-    pub(super) mode: Entity<SelectState<Options>>,
-    pub(super) protocol: Entity<SelectState<Options>>,
-    pub(super) host: Entity<InputState>,
-    pub(super) port: Entity<InputState>,
-    pub(super) username: Entity<InputState>,
-    pub(super) password: Entity<InputState>,
+    draft: ProxyPreferences,
+    mode: Entity<SelectState<SelectOptions>>,
+    protocol: Entity<SelectState<SelectOptions>>,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
     bypass: Entity<InputState>,
-    pub(super) error: Option<String>,
+    error: Option<String>,
     save_generation: u64,
     window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
@@ -37,32 +42,21 @@ pub(crate) struct ProxySettings {
 impl ProxySettings {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = cx.global::<Preferences>().request.proxy.clone();
-        let mode = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(
-                    MODES
-                        .iter()
-                        .map(|(_, label)| (*label).into())
-                        .collect::<Vec<_>>(),
-                ),
-                MODES
-                    .iter()
-                    .position(|(mode, _)| *mode == draft.mode)
-                    .map(IndexPath::new),
-                window,
-                cx,
-            )
-        });
-        let protocol = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(vec!["http".into(), "https".into()]),
-                Some(IndexPath::new(usize::from(
-                    draft.protocol == ProxyProtocol::Https,
-                ))),
-                window,
-                cx,
-            )
-        });
+        let (mode, mode_subscription) =
+            enum_select(&MODES, draft.mode, window, cx, |this, mode, cx| {
+                this.draft.mode = mode;
+                this.save(cx);
+            });
+        let (protocol, protocol_subscription) = enum_select(
+            &PROTOCOLS,
+            draft.protocol,
+            window,
+            cx,
+            |this, protocol, cx| {
+                this.draft.protocol = protocol;
+                this.save(cx);
+            },
+        );
         let host = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Hostname or full proxy URL")
@@ -85,28 +79,8 @@ impl ProxySettings {
                 .placeholder("127.0.0.1, localhost, *.example.com")
                 .default_value(draft.bypass.clone())
         });
-        let mut subscriptions = vec![
-            cx.subscribe(&mode, |this, _, event: &SelectEvent<Options>, cx| {
-                if let SelectEvent::Confirm(Some(label)) = event
-                    && let Some((mode, _)) =
-                        MODES.iter().find(|(_, value)| *value == label.as_ref())
-                {
-                    this.draft.mode = *mode;
-                    this.save(cx);
-                }
-            }),
-            cx.subscribe(&protocol, |this, _, event: &SelectEvent<Options>, cx| {
-                if let SelectEvent::Confirm(Some(label)) = event {
-                    this.draft.protocol = if label == "https" {
-                        ProxyProtocol::Https
-                    } else {
-                        ProxyProtocol::Http
-                    };
-                    this.save(cx);
-                }
-            }),
-        ];
 
+        let mut subscriptions = vec![mode_subscription, protocol_subscription];
         for input in [&host, &port, &username, &password, &bypass] {
             subscriptions.push(cx.subscribe(input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -162,13 +136,13 @@ impl ProxySettings {
                 cx,
             );
         });
-        self.host
-            .update(cx, |input, cx| input.set_value(proxy.host, window, cx));
-        self.port.update(cx, |input, cx| {
-            input.set_value(proxy.port.to_string(), window, cx)
-        });
-        self.username
-            .update(cx, |input, cx| input.set_value(proxy.username, window, cx));
+        for (input, value) in [
+            (&self.host, proxy.host),
+            (&self.port, proxy.port.to_string()),
+            (&self.username, proxy.username),
+        ] {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
         self.password.update(cx, |input, cx| {
             input.set_masked(true, window, cx);
             input.set_value(proxy.password, window, cx);
@@ -222,15 +196,15 @@ impl ProxySettings {
                         if this.save_generation == generation {
                             if result.is_ok() {
                                 let saved = cx.global::<Preferences>().request.proxy.clone();
-                                if this.username.read(cx).value().as_ref() != saved.username {
-                                    this.username.update(cx, |input, cx| {
-                                        input.set_value(saved.username.clone(), window, cx)
-                                    });
-                                }
-                                if this.password.read(cx).value().as_ref() != saved.password {
-                                    this.password.update(cx, |input, cx| {
-                                        input.set_value(saved.password.clone(), window, cx)
-                                    });
+                                for (input, value) in [
+                                    (&this.username, &saved.username),
+                                    (&this.password, &saved.password),
+                                ] {
+                                    if input.read(cx).value().as_ref() != *value {
+                                        input.update(cx, |input, cx| {
+                                            input.set_value(value.clone(), window, cx)
+                                        });
+                                    }
                                 }
                                 this.draft = saved;
                             }
@@ -248,28 +222,34 @@ impl ProxySettings {
         cx.notify();
     }
 
-    fn custom_fields(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn custom_fields(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let page = cx.entity().downgrade();
+        let request_type = |id: &'static str,
+                            label: &'static str,
+                            checked: bool,
+                            set: fn(&mut ProxyPreferences, bool)| {
+            Checkbox::new(id)
+                .label(label)
+                .checked(checked)
+                .on_click(cx.listener(move |this, checked, _, cx| {
+                    set(&mut this.draft, *checked);
+                    this.save(cx);
+                }))
+        };
         let request_types = h_flex()
             .gap_4()
-            .child(
-                Checkbox::new("proxy-http")
-                    .label("HTTP")
-                    .checked(self.draft.http)
-                    .on_click(cx.listener(|this, checked, _, cx| {
-                        this.draft.http = *checked;
-                        this.save(cx);
-                    })),
-            )
-            .child(
-                Checkbox::new("proxy-https")
-                    .label("HTTPS")
-                    .checked(self.draft.https)
-                    .on_click(cx.listener(|this, checked, _, cx| {
-                        this.draft.https = *checked;
-                        this.save(cx);
-                    })),
-            );
+            .child(request_type(
+                "proxy-http",
+                "HTTP",
+                self.draft.http,
+                |d, v| d.http = v,
+            ))
+            .child(request_type(
+                "proxy-https",
+                "HTTPS",
+                self.draft.https,
+                |d, v| d.https = v,
+            ));
 
         let server = h_flex()
             .w_full()
@@ -299,6 +279,22 @@ impl ProxySettings {
                     .child(Input::new(&self.port).aria_label("Proxy port").w_full()),
             );
 
+        let credential_field = |label: &'static str, input: Input| {
+            v_flex()
+                .flex_1()
+                .min_w(rems(11.25))
+                .gap_2()
+                .child(label)
+                .child(input.w_full())
+        };
+        let credentials_note = if cfg!(target_os = "linux") {
+            format!(
+                "Credentials are saved in {KEYRING_NAME}. Use a password-protected keyring or KeePassXC database to encrypt them on disk."
+            )
+        } else {
+            format!("Credentials are saved in {KEYRING_NAME}.")
+        };
+
         v_flex()
             .id("proxy-custom-fields")
             .debug_selector(|| "proxy-custom-fields".into())
@@ -310,24 +306,20 @@ impl ProxySettings {
                 cx,
             ))
             .child(
-                v_flex()
-                    .py_4()
+                bordered_block(cx)
                     .gap_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
                     .child(div().font_weight(FontWeight::MEDIUM).child("Proxy server"))
                     .child(server),
             )
-            .child(row(
+            .child(switch_row(
+                "proxy-authentication",
                 "Proxy authentication",
                 "Use a username and password with Basic authentication.",
-                Switch::new("proxy-authentication")
-                    .accessibility_label("Proxy authentication")
-                    .checked(self.draft.authentication)
-                    .on_click(cx.listener(|this, checked, _, cx| {
-                        this.draft.authentication = *checked;
-                        this.save(cx);
-                    })),
+                self.draft.authentication,
+                cx.listener(|this, checked, _, cx| {
+                    this.draft.authentication = *checked;
+                    this.save(cx);
+                }),
                 cx,
             ))
             .when(self.draft.authentication, |this| {
@@ -337,54 +329,30 @@ impl ProxySettings {
                         .gap_3()
                         .pb_4()
                         .flex_wrap()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(rems(11.25))
-                                .gap_2()
-                                .child("Username")
-                                .child(Input::new(&self.username).aria_label("Proxy username").w_full()),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(rems(11.25))
-                                .gap_2()
-                                .child("Password")
-                                .child(
-                                    Input::new(&self.password)
-                                        .aria_label("Proxy password")
-                                        .mask_toggle()
-                                        .w_full(),
-                                ),
-                        ),
+                        .child(credential_field(
+                            "Username",
+                            Input::new(&self.username).aria_label("Proxy username"),
+                        ))
+                        .child(credential_field(
+                            "Password",
+                            Input::new(&self.password)
+                                .aria_label("Proxy password")
+                                .mask_toggle(),
+                        )),
                 )
                 .child(
-                    div().pb_4().text_color(cx.theme().muted_foreground).child(
-                        if cfg!(target_os = "linux") {
-                            "Credentials are saved in your desktop keyring. Use a password-protected keyring or KeePassXC database to encrypt them on disk."
-                        } else if cfg!(windows) {
-                            "Credentials are saved in Windows Credential Manager."
-                        } else {
-                            "Credentials are saved in macOS Keychain."
-                        },
-                    ),
+                    div()
+                        .pb_4()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(credentials_note),
                 )
             })
-            .child(
-                v_flex()
-                    .py_4()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Proxy bypass"))
-                    .child(
-                        div().text_color(cx.theme().muted_foreground).child(
-                            "Comma-separated hosts, domains, or IP ranges that connect directly. Domains include subdomains.",
-                        ),
-                    )
-                    .child(Input::new(&self.bypass).aria_label("Proxy bypass").w_full()),
-            )
+            .child(stacked_field(
+                "Proxy bypass",
+                "Comma-separated hosts, domains, or IP ranges that connect directly. Domains include subdomains.",
+                Input::new(&self.bypass).aria_label("Proxy bypass").w_full(),
+                cx,
+            ))
     }
 }
 
@@ -396,32 +364,24 @@ impl Render for ProxySettings {
                 .w_full(),
         );
 
-        v_flex()
-            .w_full()
-            .max_w(layout::PAGE_WIDTH)
-            .gap_6()
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Proxy"),
-                    )
-                    .child(
-                        div().text_color(cx.theme().muted_foreground).child(
-                            "Choose how API requests connect to the network. Changes save automatically and apply to new requests.",
-                        ),
-                    ),
-            )
+        page_shell()
+            .child(page_header(
+                "Proxy",
+                Some(
+                    "Choose how API requests connect to the network. Changes save automatically and apply to new requests.",
+                ),
+                None,
+                cx,
+            ))
             .child(
                 v_flex()
                     .w_full()
                     .child(row(
                         "Connection",
                         match self.draft.mode {
-                            ProxyMode::System => "Use proxy settings from your system or environment.",
+                            ProxyMode::System => {
+                                "Use proxy settings from your system or environment."
+                            }
                             ProxyMode::Custom => "Send requests through the proxy configured below.",
                             ProxyMode::Disabled => "Connect directly without a proxy.",
                         },
@@ -432,9 +392,13 @@ impl Render for ProxySettings {
                         this.child(self.custom_fields(cx))
                     }),
             )
-            .when_some(self.error.clone(), |this, error| {
-                this.child(div().text_color(cx.theme().danger).child(error))
-                    .child(Button::new("retry-proxy-save").label("Retry").on_click(cx.listener(|this, _, _, cx| this.save(cx))))
+            .children(error_text(self.error.as_deref(), cx))
+            .when(self.error.is_some(), |this| {
+                this.child(
+                    Button::new("retry-proxy-save")
+                        .label("Retry")
+                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                )
             })
     }
 }

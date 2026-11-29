@@ -1,124 +1,42 @@
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 
-use super::registry::{Args, Builtin};
-use super::strings::{builtin, owned};
+use super::registry::{Args, builtins};
 use crate::error::Result;
 use crate::evaluator::lookup;
-use crate::value::Value;
+use crate::value::{Object, Value};
 
-pub(super) static FUNCTIONS: &[Builtin] = &[
-    builtin(
-        "keys",
-        "$keys(object)",
-        "The keys of an object, or of every object in an array",
-        1,
-        1,
-        true,
-        keys,
-    ),
-    builtin(
-        "lookup",
-        "$lookup(object, key)",
-        "The value of a key, from an object or each object in an array",
-        2,
-        2,
-        true,
-        lookup_,
-    ),
-    builtin(
-        "spread",
-        "$spread(object)",
-        "An array of objects with one key each",
-        1,
-        1,
-        true,
-        spread,
-    ),
-    builtin(
-        "merge",
-        "$merge(array)",
-        "Merges an array of objects into one; later keys win",
-        1,
-        1,
-        false,
-        merge,
-    ),
-    builtin(
-        "sift",
-        "$sift(object, function)",
-        "The keys of an object for which a function of value and key is true",
-        1,
-        2,
-        true,
-        sift,
-    ),
-    builtin(
-        "each",
-        "$each(object, function)",
-        "The results of a function for each value and key of an object",
-        2,
-        2,
-        true,
-        each,
-    ),
-    builtin(
-        "error",
-        "$error([message])",
-        "Stops evaluation with an error",
-        0,
-        1,
-        false,
-        error,
-    ),
-    builtin(
-        "assert",
-        "$assert(condition[, message])",
-        "Stops evaluation with an error unless the condition is true",
-        1,
-        2,
-        false,
-        assert,
-    ),
-    builtin(
-        "type",
-        "$type(value)",
-        "The type of a value: null, number, string, boolean, array, object or function",
-        1,
-        1,
-        false,
-        type_,
-    ),
-    builtin(
-        "clone",
-        "$clone(value)",
-        "A deep copy of a value",
-        1,
-        1,
-        true,
-        clone,
-    ),
-];
+builtins! {
+    "keys" "(object)" [ctx] => keys,
+        "The keys of an object, or of every object in an array";
+    "lookup" "(object, key)" [ctx "x", "s"] => |args| {
+        Ok(lookup(&args.get(0), args.string(1)?.ok_or_else(|| args.mismatch(1))?))
+    }, "The value of a key, from an object or each object in an array";
+    "spread" "(object)" [ctx] => spread, "An array of objects with one key each";
+    "merge" "(array)" [1] => merge, "Merges an array of objects into one; later keys win";
+    "sift" "(object, function)" [ctx "o", "f?"] => sift,
+        "The keys of an object for which a function of value and key is true";
+    "each" "(object, function)" [ctx "o", "f"] => each,
+        "The results of a function for each value and key of an object";
+    "error" "([message])" [0..=1] => |args| {
+        Err(args.error("D3137", args.string(0)?.unwrap_or("$error() function evaluated")))
+    }, "Stops evaluation with an error";
+    "assert" "(condition[, message])" [1..=2] => assert,
+        "Stops evaluation with an error unless the condition is true";
+    "type" "(value)" [1] => |args| Ok(match args.get(0) {
+        Value::Undefined => Value::Undefined,
+        value => Value::string(value.type_name()),
+    }), "The type of a value: null, number, string, boolean, array, object or function";
+    "clone" "(value)" [ctx] => |args| {
+        Ok(args.get(0).to_json().map_or(Value::Undefined, |json| Value::from_json_owned(&json)))
+    }, "A deep copy of a value";
+}
 
 fn keys<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    let mut keys: Vec<String> = Vec::new();
-    let mut add = |object: &crate::value::Object| {
-        for key in object.keys() {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
+    let mut keys = IndexSet::new();
+    for item in args.get(0).items() {
+        if let Value::Object(object) = item {
+            keys.extend(object.keys());
         }
-    };
-
-    match args.get(0) {
-        Value::Object(object) => add(&object),
-        Value::Array(array) => {
-            for item in array.iter() {
-                if let Value::Object(object) = item {
-                    add(&object);
-                }
-            }
-        }
-        _ => {}
     }
 
     Ok(Value::sequence(
@@ -126,41 +44,25 @@ fn keys<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     ))
 }
 
-fn lookup_<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    let key = args.string(1)?.ok_or_else(|| args.mismatch(1))?;
-    Ok(lookup(&args.get(0), key))
-}
-
 fn spread<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    fn single<'a>(key: String, value: Value<'a>) -> Value<'a> {
-        let mut object = IndexMap::new();
-        object.insert(key, value);
-        Value::object(object)
-    }
+    let split = |object: &Object<'a>| {
+        object
+            .entries()
+            .into_iter()
+            .map(|(key, value)| Value::object(IndexMap::from([(key, value)])))
+    };
 
     Ok(match args.get(0) {
-        Value::Object(object) => Value::sequence(
-            object
-                .entries()
-                .into_iter()
-                .map(|(key, value)| single(key, value))
+        Value::Object(object) => Value::sequence(split(&object).collect()),
+        Value::Array(array) => Value::sequence(
+            array
+                .iter()
+                .flat_map(|item| match item {
+                    Value::Object(object) => split(&object).collect(),
+                    item => vec![item],
+                })
                 .collect(),
         ),
-        Value::Array(array) => {
-            let mut results = Vec::new();
-            for item in array.iter() {
-                match item {
-                    Value::Object(object) => results.extend(
-                        object
-                            .entries()
-                            .into_iter()
-                            .map(|(key, value)| single(key, value)),
-                    ),
-                    item => results.push(item),
-                }
-            }
-            Value::sequence(results)
-        }
         value => value,
     })
 }
@@ -186,77 +88,59 @@ fn merge<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     Ok(Value::object(merged))
 }
 
-fn sift<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
+fn for_each_entry<'a>(
+    args: &Args<'a, '_>,
+    mut visit: impl FnMut(String, Value<'a>, Value<'a>),
+) -> Result<bool> {
     let Some(object) = args.object(0)? else {
-        return Ok(Value::Undefined);
+        return Ok(false);
     };
     let function = args.function(1)?.ok_or_else(|| args.mismatch(1))?;
     let whole = Value::Object(object.clone());
 
-    let mut kept = IndexMap::new();
-    for (key, value) in object.entries() {
-        let keep = args.apply_some(
-            &function,
-            vec![value.clone(), Value::string(key.as_str()), whole.clone()],
-        )?;
-        if keep.truthy() == Some(true) {
-            kept.insert(key, value);
-        }
-    }
-
-    Ok(if kept.is_empty() {
-        Value::Undefined
-    } else {
-        Value::object(kept)
-    })
-}
-
-fn each<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    let Some(object) = args.object(0)? else {
-        return Ok(Value::Undefined);
-    };
-    let function = args.function(1)?.ok_or_else(|| args.mismatch(1))?;
-    let whole = Value::Object(object.clone());
-
-    let mut results = Vec::new();
     for (key, value) in object.entries() {
         let result = args.apply_some(
             &function,
-            vec![value, Value::string(key.as_str()), whole.clone()],
+            vec![value.clone(), Value::string(key.as_str()), whole.clone()],
         )?;
+        visit(key, value, result);
+    }
+
+    Ok(true)
+}
+
+fn sift<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
+    let mut kept = IndexMap::new();
+    if !for_each_entry(args, |key, value, keep| {
+        if keep.is_truthy() {
+            kept.insert(key, value);
+        }
+    })? || kept.is_empty()
+    {
+        return Ok(Value::Undefined);
+    }
+
+    Ok(Value::object(kept))
+}
+
+fn each<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
+    let mut results = Vec::new();
+    if !for_each_entry(args, |_, _, result| {
         if !result.is_undefined() {
             results.push(result);
         }
+    })? {
+        return Ok(Value::Undefined);
     }
 
     Ok(Value::sequence(results))
 }
 
-fn error<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    let message = args.string(0)?.unwrap_or("$error() function evaluated");
-    Err(args.error("D3137", message))
-}
-
 fn assert<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    let condition = args.boolean(0)?.ok_or_else(|| args.mismatch(0))?;
-    if condition {
+    if args.boolean(0)?.ok_or_else(|| args.mismatch(0))? {
         return Ok(Value::Undefined);
     }
 
     let message = args.string(1)?.unwrap_or("$assert() statement failed");
     Err(args.error("D3141", message))
-}
-
-fn type_<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(match args.get(0) {
-        Value::Undefined => Value::Undefined,
-        value => Value::string(value.type_name()),
-    })
-}
-
-fn clone<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(match args.get(0).to_json() {
-        Some(json) => owned(&json),
-        None => Value::Undefined,
-    })
 }

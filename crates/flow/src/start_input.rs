@@ -79,47 +79,36 @@ impl JsonError {
             .unwrap_or(&message)
             .to_owned();
 
-        // At the end of input that ends in line breaks, serde_json points at
-        // the start of the line after them, where the editor has nothing to
-        // underline. Point at the last non-whitespace character instead.
-        if error.is_eof() && error.column() == 0 {
+        let (line, column) = if error.is_eof() && error.column() == 0 {
+            // At the end of input that ends in line breaks, serde_json points at
+            // the start of the line after them, where the editor has nothing to
+            // underline. Point at the last non-whitespace character instead.
             let content = text.trim_end();
             let last_line = content.rsplit('\n').next().unwrap_or("");
-
-            return Self {
-                message,
-                line: content.matches('\n').count() + 1,
-                column: last_line.chars().count().max(1),
-            };
-        }
-
-        // A literal line break inside a string advances serde_json to column 0
-        // of the next line. Point at the end of the line that broke, where the
-        // editor has a visible character to underline (matching CRLF errors).
-        if error.column() == 0 && error.line() > 1 {
+            (content.matches('\n').count() + 1, last_line.chars().count())
+        } else if error.column() == 0 && error.line() > 1 {
+            // A literal line break inside a string advances serde_json to column 0
+            // of the next line. Point at the end of the line that broke, where the
+            // editor has a visible character to underline (matching CRLF errors).
             let previous_line = error.line() - 1;
             let line = text.lines().nth(previous_line - 1).unwrap_or("");
-
-            return Self {
-                message,
-                line: previous_line,
-                column: line.chars().count().max(1),
-            };
-        }
-
-        // serde_json counts the column in bytes.
-        let line = text
-            .lines()
-            .nth(error.line().saturating_sub(1))
-            .unwrap_or("");
-        let column = line
-            .char_indices()
-            .take_while(|(index, _)| *index < error.column())
-            .count();
+            (previous_line, line.chars().count())
+        } else {
+            // serde_json counts the column in bytes.
+            let line = text
+                .lines()
+                .nth(error.line().saturating_sub(1))
+                .unwrap_or("");
+            let column = line
+                .char_indices()
+                .take_while(|(index, _)| *index < error.column())
+                .count();
+            (error.line().max(1), column)
+        };
 
         Self {
             message,
-            line: error.line().max(1),
+            line,
             column: column.max(1),
         }
     }

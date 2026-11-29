@@ -106,6 +106,55 @@ pub(super) fn color(block_type: BlockType, cx: &App) -> Hsla {
 }
 
 impl FlowEditor {
+    /// Positioned outer frame shared by blocks, zoomed-out outlines and Notes.
+    fn block_frame(
+        &self,
+        block: &Block,
+        layout: &Layout,
+        note: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = cx.theme();
+        let selected = self.selection.contains(&block.id);
+        let origin = self.viewport.to_view(layout.bounds.origin, self.rem);
+        let id = block.id.clone();
+
+        div()
+            .id(SharedString::from(format!("flow-block-{id}")))
+            .debug_selector({
+                let id = id.clone();
+                move || format!("flow-block-{id}")
+            })
+            .absolute()
+            .left(origin.x)
+            .top(origin.y)
+            .w(units(layout.bounds.size.width))
+            .h(units(layout.bounds.size.height))
+            .rounded(theme.radius_tokens().lg)
+            .border_1()
+            .border_color(if selected {
+                theme.ring
+            } else if note {
+                theme.warning.opacity(0.35)
+            } else {
+                theme.border
+            })
+            .bg(if note {
+                theme.warning.opacity(0.07)
+            } else {
+                theme.popover
+            })
+            .when(!note, |this| {
+                this.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.press(event, Some(id.clone()), window, cx);
+                    }),
+                )
+            })
+    }
+
     pub(super) fn block_element(
         &self,
         index: usize,
@@ -121,10 +170,7 @@ impl FlowEditor {
         }
 
         let theme = cx.theme();
-        let selected = self.selection.contains(&block.id);
         let status = self.run.blocks.get(&block.id);
-        let origin = self.viewport.to_view(layout.bounds.origin, self.rem);
-        let id = block.id.clone();
         let auto_start = http_runs_on_start_at(&self.flow, index);
         let rows = layout
             .inputs
@@ -132,38 +178,22 @@ impl FlowEditor {
             .max(layout.outputs.len())
             .max(usize::from(auto_start));
         let connecting = self.connecting_port();
+        let connecting = connecting.as_ref();
 
-        div()
-            .id(SharedString::from(format!("flow-block-{}", block.id)))
-            .debug_selector({
-                let id = block.id.clone();
-                move || format!("flow-block-{id}")
-            })
-            .absolute()
-            .left(origin.x)
-            .top(origin.y)
-            .w(units(layout.bounds.size.width))
-            .h(units(layout.bounds.size.height))
+        self.block_frame(block, layout, false, cx)
             .flex()
             .flex_col()
-            .rounded(theme.radius_tokens().lg)
-            .border_1()
-            .border_color(if selected { theme.ring } else { theme.border })
-            .bg(theme.popover)
             .shadow_sm()
             .text_color(theme.popover_foreground)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.press(event, Some(id.clone()), window, cx);
-                }),
-            )
             .child(self.block_header(block, layout, status, cx))
             .children((0..rows).map(|row| {
                 // Show the auto-start badge beside the Send port so block height
                 // and body space (for URLs, notices, and errors) stay untouched.
                 let row_auto_start = auto_start && row == 0;
+                let input = layout
+                    .inputs
+                    .get(row)
+                    .map(|name| self.input_label(block, layout, name, cx));
 
                 h_flex()
                     .flex_none()
@@ -172,36 +202,26 @@ impl FlowEditor {
                     .gap(units(8.))
                     .text_xs()
                     // A row without an input leaves its output the whole width.
-                    .when(row_auto_start, |this| {
+                    .when(row_auto_start || input.is_some(), |this| {
                         this.child(
                             h_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .gap(units(4.))
-                                .items_center()
                                 .text_color(theme.muted_foreground)
-                                .when_some(layout.inputs.get(row), |this, name| {
+                                .when_some(input, |this, label| {
                                     this.child(
                                         div()
-                                            .flex_none()
-                                            .child(self.input_label(block, layout, name, cx)),
+                                            .when(row_auto_start, |this| this.flex_none())
+                                            .when(!row_auto_start, |this| this.flex_1().min_w_0())
+                                            .child(label),
                                     )
                                 })
-                                .child(auto_start_badge(index, &block.id, cx)),
+                                .when(row_auto_start, |this| {
+                                    this.child(auto_start_badge(index, &block.id, cx))
+                                }),
                         )
-                    })
-                    .when(!row_auto_start, |this| {
-                        this.when_some(layout.inputs.get(row), |this, name| {
-                            this.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.input_label(block, layout, name, cx)),
-                            )
-                        })
                     })
                     .child(
                         div()
@@ -211,9 +231,9 @@ impl FlowEditor {
                             .text_right()
                             .children(layout.outputs.get(row).map(|name| {
                                 let sent = status.is_some_and(|status| status.sent(name));
-                                let label = output_label(block, name);
+                                let (label, is_code) = output_label(block, name);
                                 div()
-                                    .when(label.1, |this| {
+                                    .when(is_code, |this| {
                                         this.font_family(theme.mono_font_family.clone())
                                     })
                                     .when(!sent, |this| this.text_color(theme.muted_foreground))
@@ -222,45 +242,39 @@ impl FlowEditor {
                                     .when(sent && name.as_ref() == "fail", |this| {
                                         this.text_color(theme.danger)
                                     })
-                                    .child(label.0)
+                                    .child(label)
                             })),
                     )
             }))
             .children(self.block_body(block, layout, status, cx))
-            .children(layout.inputs.iter().enumerate().map(|(index, name)| {
-                let connected = self.flow.connection_into(&block.id, name).is_some();
-                let target = connecting.as_ref().is_some_and(|port| {
-                    !port.output && port.block == block.id && port.port == name.as_ref()
-                });
-                port_dot(0., port_offset(index), connected, target, cx)
-            }))
-            .children(layout.outputs.iter().enumerate().map(|(index, name)| {
-                let connected = self.flow.connections.iter().any(|connection| {
-                    connection.from == block.id && connection.output == name.as_ref()
-                });
-                let target = connecting.as_ref().is_some_and(|port| {
-                    port.output && port.block == block.id && port.port == name.as_ref()
-                });
-                port_dot(
-                    layout.bounds.size.width,
-                    port_offset(index),
-                    connected,
-                    target,
-                    cx,
-                )
+            .children([false, true].into_iter().flat_map(move |output| {
+                let x = if output { layout.bounds.size.width } else { 0. };
+                layout
+                    .ports(output)
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, name)| {
+                        let connected = if output {
+                            self.flow.connections.iter().any(|connection| {
+                                connection.from == block.id && connection.output == name.as_ref()
+                            })
+                        } else {
+                            self.flow.connection_into(&block.id, name).is_some()
+                        };
+                        let target = connecting.is_some_and(|port| {
+                            port.output == output
+                                && port.block == block.id
+                                && port.port == name.as_ref()
+                        });
+                        port_dot(x, port_offset(index), connected, target, cx)
+                    })
             }))
             .into_any_element()
     }
 
     /// An input's name. Variables the request's collection or the active
     /// environment fill are dimmed while nothing is connected to them.
-    fn input_label(
-        &self,
-        block: &Block,
-        layout: &Layout,
-        name: &SharedString,
-        cx: &App,
-    ) -> AnyElement {
+    fn input_label(&self, block: &Block, layout: &Layout, name: &SharedString, cx: &App) -> Div {
         let theme = cx.theme();
         let filled = layout
             .filled
@@ -269,10 +283,7 @@ impl FlowEditor {
             && self.flow.connection_into(&block.id, name).is_none();
 
         if !filled {
-            return div()
-                .text_ellipsis()
-                .child(port_label(name))
-                .into_any_element();
+            return div().text_ellipsis().child(port_label(name));
         }
 
         h_flex()
@@ -295,7 +306,6 @@ impl FlowEditor {
                     .opacity(0.8)
                     .child("env"),
             )
-            .into_any_element()
     }
 
     /// A block without its text, for when the canvas is zoomed far out. It
@@ -303,11 +313,8 @@ impl FlowEditor {
     fn block_outline(&self, block: &Block, layout: &Layout, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let block_type = block.kind.block_type();
-        let selected = self.selection.contains(&block.id);
         let status = self.run.blocks.get(&block.id);
-        let origin = self.viewport.to_view(layout.bounds.origin, self.rem);
         let scale = self.viewport.scale(self.rem);
-        let id = block.id.clone();
         let state = status.map(|status| {
             if status.running {
                 theme.info
@@ -320,25 +327,8 @@ impl FlowEditor {
         let titled =
             layout.bounds.size.width * scale >= f32::from(self.screen(OUTLINE_TITLE_WIDTH));
 
-        div()
-            .id(SharedString::from(format!("flow-block-{}", block.id)))
-            .absolute()
-            .left(origin.x)
-            .top(origin.y)
-            .w(units(layout.bounds.size.width))
-            .h(units(layout.bounds.size.height))
+        self.block_frame(block, layout, false, cx)
             .overflow_hidden()
-            .rounded(theme.radius_tokens().lg)
-            .border_1()
-            .border_color(if selected { theme.ring } else { theme.border })
-            .bg(theme.popover)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.press(event, Some(id.clone()), window, cx);
-                }),
-            )
             .child(
                 h_flex()
                     .h(units(HEADER))
@@ -369,8 +359,6 @@ impl FlowEditor {
     /// resizes it.
     fn note_element(&self, block: &Block, layout: &Layout, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let selected = self.selection.contains(&block.id);
-        let origin = self.viewport.to_view(layout.bounds.origin, self.rem);
         let resized = block.id.clone();
         let text = match &block.kind {
             BlockKind::Note { text, .. } => text.as_str(),
@@ -380,28 +368,10 @@ impl FlowEditor {
         let heading = SharedString::from(heading.trim().to_owned());
         let detail = self.viewport.zoom >= DETAIL_ZOOM;
 
-        div()
-            .id(SharedString::from(format!("flow-block-{}", block.id)))
-            .debug_selector({
-                let id = block.id.clone();
-                move || format!("flow-block-{id}")
-            })
-            .absolute()
-            .left(origin.x)
-            .top(origin.y)
-            .w(units(layout.bounds.size.width))
-            .h(units(layout.bounds.size.height))
+        // Presses go to the canvas, which takes a Note by its heading or
+        // border and lets the inside of the frame work like the canvas.
+        self.block_frame(block, layout, true, cx)
             .when(detail, |this| this.overflow_hidden())
-            .rounded(theme.radius_tokens().lg)
-            .border_1()
-            .border_color(if selected {
-                theme.ring
-            } else {
-                theme.warning.opacity(0.35)
-            })
-            .bg(theme.warning.opacity(0.07))
-            // Presses go to the canvas, which takes a Note by its heading or
-            // border and lets the inside of the frame work like the canvas.
             .child(if detail {
                 v_flex()
                     .p(units(12.))
@@ -429,7 +399,6 @@ impl FlowEditor {
                                 .child(SharedString::from(rest.trim().to_owned())),
                         )
                     })
-                    .into_any_element()
             } else {
                 // Zoomed out, a Note names its section above it at a
                 // readable size, where the blocks it frames leave it be.
@@ -446,7 +415,6 @@ impl FlowEditor {
                     .text_color(theme.foreground)
                     .text_ellipsis()
                     .child(heading)
-                    .into_any_element()
             })
             .child(
                 div()
@@ -580,9 +548,11 @@ impl FlowEditor {
                 .line_clamp(lines)
                 .text_ellipsis()
                 .child(SharedString::from(text.to_owned()))
-                .into_any_element()
         };
-        let text = |text: String| div().text_ellipsis().child(text).into_any_element();
+        let text = |text: String| div().text_ellipsis().child(text);
+        let tone = |message: SharedString, color: Hsla| {
+            div().text_ellipsis().text_color(color).child(message)
+        };
 
         let content = match &block.kind {
             BlockKind::Start { input } => Some(if input.trim().is_empty() {
@@ -592,30 +562,22 @@ impl FlowEditor {
             }),
             BlockKind::HttpRequest { request } => Some(match &layout.request {
                 // The header names the request, unless the block has its own title.
-                Some(info) if block.title.as_deref().is_some_and(|t| !t.trim().is_empty()) => div()
-                    .text_ellipsis()
-                    .text_color(theme.foreground)
-                    .child(info.name.clone())
-                    .into_any_element(),
+                Some(info) if block.title.as_deref().is_some_and(|t| !t.trim().is_empty()) => {
+                    tone(info.name.clone(), theme.foreground)
+                }
                 Some(info) => code(&info.path),
-                None if request.is_empty() => div()
-                    .text_color(theme.warning)
-                    .child("Choose a request")
-                    .into_any_element(),
-                None => div()
-                    .text_color(theme.danger)
-                    .child("The request is no longer saved")
-                    .into_any_element(),
+                None if request.is_empty() => tone("Choose a request".into(), theme.warning),
+                None => tone("The request is no longer saved".into(), theme.danger),
             }),
-            BlockKind::Evaluate { expression, .. } => Some(code(expression)),
-            BlockKind::If { condition, .. } => Some(code(condition)),
+            BlockKind::Evaluate { expression: s, .. }
+            | BlockKind::If { condition: s, .. }
+            | BlockKind::Date { value: s }
+            | BlockKind::Template { template: s, .. }
+            | BlockKind::SetVariable { name: s }
+            | BlockKind::GetVariable { name: s } => Some(code(s)),
             BlockKind::Validate { schema } => Some(match schema_summary(schema) {
                 Ok(summary) => text(summary),
-                Err(error) => div()
-                    .text_ellipsis()
-                    .text_color(theme.danger)
-                    .child(error)
-                    .into_any_element(),
+                Err(error) => tone(error.into(), theme.danger),
             }),
             BlockKind::Delay { milliseconds } => Some(text(format!("Waits {milliseconds} ms"))),
             BlockKind::Display { .. } => {
@@ -625,8 +587,7 @@ impl FlowEditor {
                             Some((_, display)) => display_element(display, cx),
                             None => div()
                                 .text_color(theme.muted_foreground)
-                                .child("Run the flow to see its data")
-                                .into_any_element(),
+                                .child("Run the flow to see its data"),
                         })
                         .into_any_element(),
                 );
@@ -634,7 +595,6 @@ impl FlowEditor {
             BlockKind::String { value } => Some(code(&format!("\"{value}\""))),
             BlockKind::Number { value } => Some(code(&value.to_string())),
             BlockKind::Boolean { value } => Some(code(&value.to_string())),
-            BlockKind::Date { value } => Some(code(value)),
             BlockKind::Select { path } => Some(if path.trim().is_empty() {
                 text("All of the data".to_owned())
             } else {
@@ -653,8 +613,6 @@ impl FlowEditor {
                 items.len(),
                 if items.len() == 1 { "" } else { "s" }
             ))),
-            BlockKind::Template { template, .. } => Some(code(template)),
-            BlockKind::SetVariable { name } | BlockKind::GetVariable { name } => Some(code(name)),
             // Their ports say all there is to know.
             BlockKind::Or
             | BlockKind::Repeat
@@ -670,8 +628,8 @@ impl FlowEditor {
         let notice = match &block.kind {
             BlockKind::Start { .. } => start_caption.map(SharedString::from),
             _ => last
-                .and_then(|run| run.notice.as_ref())
-                .map(|notice| SharedString::from(notice.clone())),
+                .and_then(|run| run.notice.clone())
+                .map(SharedString::from),
         };
 
         if content.is_none() && notice.is_none() {
@@ -681,12 +639,7 @@ impl FlowEditor {
         Some(
             body.children(content)
                 .when_some(notice, |this, notice| {
-                    this.child(
-                        div()
-                            .text_color(theme.warning)
-                            .text_ellipsis()
-                            .child(notice),
-                    )
+                    this.child(tone(notice, theme.warning))
                 })
                 .into_any_element(),
         )
@@ -739,25 +692,20 @@ fn status_badge(block: &Block, status: &BlockStatus, cx: &App) -> Option<AnyElem
 
     let troubled = status.troubled();
     let mark = match (&block.kind, status.http_status()) {
-        (BlockKind::HttpRequest { .. }, http) => {
-            let color = if troubled {
+        (BlockKind::HttpRequest { .. }, http) => crate::ui::status_badge(
+            http.map_or_else(|| "Error".to_owned(), |code| code.to_string()),
+            if troubled {
                 theme.danger
             } else {
                 theme.success
-            };
-            div()
-                .flex_none()
-                .px(units(6.))
-                .rounded_full()
-                .bg(color.opacity(0.14))
-                .text_color(color)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(match http {
-                    Some(code) => code.to_string(),
-                    None => "Error".to_owned(),
-                })
-                .into_any_element()
-        }
+            },
+            cx,
+        )
+        .flex_none()
+        .py_0()
+        .px(units(6.))
+        .rounded_full()
+        .into_any_element(),
         _ if troubled => Icon::default()
             .path("icons/circle-alert.svg")
             .size(units(14.))
@@ -907,52 +855,48 @@ fn port_dot(x: f32, y: f32, connected: bool, target: bool, cx: &App) -> impl Int
         })
 }
 
-fn display_element(display: &preview::Display, cx: &App) -> AnyElement {
+fn display_element(display: &preview::Display, cx: &App) -> Div {
     let theme = cx.theme();
 
     match display {
         preview::Display::Text(text) => div()
             .font_family(theme.mono_font_family.clone())
             .whitespace_normal()
-            .child(text.clone())
-            .into_any_element(),
+            .child(text.clone()),
         preview::Display::Table {
             columns,
             rows,
             more,
-        } => v_flex()
-            .font_family(theme.mono_font_family.clone())
-            .child(
-                h_flex()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_color(theme.muted_foreground)
-                    .children(columns.iter().map(|column| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pr(units(6.))
-                            .text_ellipsis()
-                            .child(column.clone())
-                    })),
-            )
-            .children(rows.iter().map(|row| {
-                h_flex().children(row.iter().map(|cell| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .pr(units(6.))
-                        .text_ellipsis()
-                        .child(cell.clone())
-                }))
-            }))
-            .when(*more > 0, |this| {
-                this.child(
-                    div()
+        } => {
+            let cell = |text: &SharedString| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pr(units(6.))
+                    .text_ellipsis()
+                    .child(text.clone())
+            };
+
+            v_flex()
+                .font_family(theme.mono_font_family.clone())
+                .child(
+                    h_flex()
+                        .border_b_1()
+                        .border_color(theme.border)
                         .text_color(theme.muted_foreground)
-                        .child(format!("{more} more rows")),
+                        .children(columns.iter().map(cell)),
                 )
-            })
-            .into_any_element(),
+                .children(
+                    rows.iter()
+                        .map(|row| h_flex().children(row.iter().map(cell))),
+                )
+                .when(*more > 0, |this| {
+                    this.child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{more} more rows")),
+                    )
+                })
+        }
     }
 }

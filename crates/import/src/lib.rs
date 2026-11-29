@@ -3,7 +3,6 @@
 //! workspaces, and OpenAPI specifications. Also reads single requests written
 //! as cURL commands.
 
-mod body;
 mod curl;
 mod document;
 mod openapi;

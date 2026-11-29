@@ -140,16 +140,9 @@ impl EventStream {
         'reading: loop {
             // Check for a stop first, so a stream that always has data ready
             // can still be stopped.
-            let stop = &mut self.stop;
-            let read = smol::future::or(
-                async {
-                    stopped(stop).await;
-                    None
-                },
-                async { Some(body.read(&mut buffer).await) },
-            )
-            .await;
-            let Some(read) = read else { break };
+            let Some(read) = or_stopped(&mut self.stop, body.read(&mut buffer)).await else {
+                break;
+            };
             let read = read.map_err(ExecutionError::ReadBody)?;
 
             if read == 0 {
@@ -194,19 +187,10 @@ impl EventStream {
             return true;
         };
 
-        let sent = smol::future::or(
-            async {
-                stopped(stop).await;
-                None
-            },
-            async { Some(updates.send(update).await.is_ok()) },
-        )
-        .await;
-
-        match sent {
-            Some(true) => true,
+        match or_stopped(stop, updates.send(update)).await {
+            Some(Ok(())) => true,
             // Nobody reads the updates any more; the response still completes.
-            Some(false) => {
+            Some(Err(_)) => {
                 self.updates = None;
                 true
             }
@@ -215,11 +199,22 @@ impl EventStream {
     }
 }
 
-/// Resolves when the stream is stopped. Dropping the stop handle does not stop it.
-async fn stopped(stop: &mut oneshot::Receiver<()>) {
-    if stop.await.is_err() {
-        future::pending::<()>().await;
-    }
+/// Wait for `future`, returning `None` if the stream is stopped first.
+/// Dropping the stop handle does not stop the stream.
+async fn or_stopped<T>(
+    stop: &mut oneshot::Receiver<()>,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    smol::future::or(
+        async {
+            if stop.await.is_err() {
+                future::pending::<()>().await;
+            }
+            None
+        },
+        async { Some(future.await) },
+    )
+    .await
 }
 
 /// Whether a response is an event stream whose events can be read as they

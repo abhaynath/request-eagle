@@ -1,7 +1,6 @@
 //! The flow canvas: blocks connected like Postman Flows, edited with the
 //! pointer and the keyboard, and run with the active environment.
 
-mod actions;
 mod blocks;
 mod canvas;
 mod editing;
@@ -13,7 +12,6 @@ mod picker;
 mod preview;
 mod run;
 mod run_log;
-mod zoom;
 
 #[cfg(test)]
 mod blocks_tests;
@@ -28,5 +26,8 @@ mod preview_tests;
 #[cfg(test)]
 mod run_tests;
 
-pub use actions::*;
-pub use editor::{CreateHttpRequest, FlowEditor};
+pub use editor::{
+    AddBlock, ArrangeBlocks, CopyBlocks, CreateHttpRequest, DeleteSelection, DuplicateBlocks,
+    FlowEditor, PasteBlocks, RedoFlowEdit, SelectAllBlocks, StopFlow, UndoFlowEdit, ZoomIn,
+    ZoomOut, ZoomToFit,
+};

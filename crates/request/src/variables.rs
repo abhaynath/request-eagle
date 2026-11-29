@@ -5,7 +5,7 @@ use environment::{EnvironmentSession, VariableError, VariableResolver, VariableS
 use url::form_urlencoded;
 
 use crate::{
-    Auth, Body, ExecutionInfo, Field, GrpcRequest, HttpRequest, LocalVariables, RequestScripts,
+    Auth, ExecutionInfo, Field, GrpcRequest, HttpRequest, LocalVariables, RequestScripts,
     WebSocketRequest,
 };
 
@@ -196,15 +196,14 @@ impl RequestVariables {
         let mut resolver = self.resolver();
 
         for text in texts {
-            for reference in text.split("{{").skip(1) {
-                if let Some((name, _)) = reference.split_once("}}")
-                    && name.trim().starts_with('$')
-                    && !self.generated.contains_key(name.trim())
-                {
-                    let name = name.trim().to_owned();
-                    resolver.override_generated(name.clone(), format!("{{{{{name}}}}}"));
+            crate::request_url::for_each_template_part(text, |part| {
+                if let crate::request_url::TemplatePart::Reference { inner, .. } = part {
+                    let name = inner.trim();
+                    if name.starts_with('$') && !self.generated.contains_key(name) {
+                        resolver.override_generated(name.to_owned(), format!("{{{{{name}}}}}"));
+                    }
                 }
-            }
+            });
         }
 
         resolver
@@ -227,12 +226,7 @@ impl RequestVariables {
         };
         let mut request = request.clone();
         request.url = resolve(&request.url)?;
-        request.metadata.retain(|field| field.enabled);
-
-        for field in &mut request.metadata {
-            field.key = resolve(&field.key)?;
-            field.value = resolve(&field.value)?;
-        }
+        resolve_fields(&mut request.metadata, &mut resolve)?;
 
         request.auth = self.effective_auth(&request.auth);
         if request.auth.overridden_by_metadata(&request.metadata) {
@@ -298,23 +292,15 @@ impl RequestVariables {
         resolver: &mut VariableResolver<'_>,
     ) -> Result<WebSocketRequest, VariableError> {
         let mut request = request.clone();
-        request.headers.retain(|field| field.enabled);
-        request.query.retain(|field| field.enabled);
         request.auth = self.effective_auth(&request.auth);
         request.url = resolve_url(&request.url, resolver)?;
-
-        for field in request.headers.iter_mut().chain(request.query.iter_mut()) {
-            field.key = resolver.resolve(&field.key)?;
-            field.value = resolver.resolve(&field.value)?;
-        }
-
-        if request
-            .auth
-            .overridden_by(&request.url, &request.query, &request.headers)
-        {
-            request.auth = Auth::None;
-        }
-        request.auth.resolve_with(|text| resolver.resolve(text))?;
+        resolve_query_headers_auth(
+            &request.url,
+            &mut request.query,
+            &mut request.headers,
+            &mut request.auth,
+            resolver,
+        )?;
 
         Ok(request)
     }
@@ -444,21 +430,13 @@ impl HttpRequest {
             crate::request_url::fill_path_variables(&path, &request.path_variables, |value| {
                 resolver.resolve(value)
             })?;
-        request.headers.retain(|field| field.enabled);
-        request.query.retain(|field| field.enabled);
-
-        for field in request.headers.iter_mut().chain(request.query.iter_mut()) {
-            field.key = resolver.resolve(&field.key)?;
-            field.value = resolver.resolve(&field.value)?;
-        }
-
-        if request
-            .auth
-            .overridden_by(&request.path, &request.query, &request.headers)
-        {
-            request.auth = Auth::None;
-        }
-        request.auth.resolve_with(|text| resolver.resolve(text))?;
+        resolve_query_headers_auth(
+            &request.path,
+            &mut request.query,
+            &mut request.headers,
+            &mut request.auth,
+            resolver,
+        )?;
 
         Ok(request)
     }
@@ -468,30 +446,42 @@ impl HttpRequest {
         resolver: &mut VariableResolver<'_>,
         body_changed: bool,
     ) -> Result<(), VariableError> {
-        match &mut self.body {
-            Some(Body::Raw { text, .. }) if body_changed || text.contains("{{") => {
-                *text = resolver.resolve(text)?;
-            }
-            Some(Body::UrlEncoded { fields }) => {
-                for (name, value) in fields {
-                    *name = resolver.resolve(name)?;
-                    *value = resolver.resolve(value)?;
-                }
-            }
-            // A file is sent from the path as written.
-            Some(Body::Multipart { parts }) => {
-                for part in parts {
-                    part.name = resolver.resolve(&part.name)?;
-                    if !part.file {
-                        part.value = resolver.resolve(&part.value)?;
-                    }
-                }
-            }
-            Some(Body::Raw { .. } | Body::Binary { .. }) | None => {}
+        if let Some(body) = &mut self.body {
+            body.map_texts(body_changed, |text| resolver.resolve(text))?;
         }
 
         Ok(())
     }
+}
+
+fn resolve_query_headers_auth(
+    url: &str,
+    query: &mut Vec<Field>,
+    headers: &mut Vec<Field>,
+    auth: &mut Auth,
+    resolver: &mut VariableResolver<'_>,
+) -> Result<(), VariableError> {
+    resolve_fields(headers, &mut |text| resolver.resolve(text))?;
+    resolve_fields(query, &mut |text| resolver.resolve(text))?;
+
+    if auth.overridden_by(url, query, headers) {
+        *auth = Auth::None;
+    }
+    auth.resolve_with(|text| resolver.resolve(text))
+}
+
+fn resolve_fields<E>(
+    fields: &mut Vec<Field>,
+    resolve: &mut impl FnMut(&str) -> Result<String, E>,
+) -> Result<(), E> {
+    fields.retain(|field| field.enabled);
+
+    for field in fields {
+        field.key = resolve(&field.key)?;
+        field.value = resolve(&field.value)?;
+    }
+
+    Ok(())
 }
 
 /// Resolve a URL's `{{variables}}`. In the query, a variable's value is

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
+    ops::Range,
     path::PathBuf,
 };
 
@@ -13,7 +14,7 @@ use agent::acp::schema::v1::{
 use agent::{AGENTS, Agent, Command, Connection, Event, Failure};
 use futures::StreamExt as _;
 use gpui_kit::component::{
-    input::{InlineToken, InputContent, RopeExt as _, TextareaState},
+    input::{InlineToken, InputContent, InputEvent, RopeExt as _, TextareaState},
     message_scroller::MessageScrollerState,
 };
 use gpui_kit::*;
@@ -145,7 +146,15 @@ impl AgentPanel {
         });
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let subscriptions = vec![
-            cx.subscribe_in(&composer, window, Self::on_composer_event),
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
+                },
+            ),
             // A typed `@` opens the mention menu, and the caret leaving it
             // closes the menu.
             cx.observe_in(&composer, window, |this, _, window, cx| {
@@ -226,6 +235,31 @@ impl AgentPanel {
             .unwrap_or_default()
     }
 
+    pub(crate) fn ready(&self) -> Option<&Ready> {
+        self.session.as_ref()?.ready.as_ref()
+    }
+
+    fn ready_mut(&mut self) -> Option<&mut Ready> {
+        self.session.as_mut()?.ready.as_mut()
+    }
+
+    pub(crate) fn installed_agents(&self) -> &[&'static Agent] {
+        self.installed
+            .as_ref()
+            .map_or(&[], |(installed, _)| installed.as_slice())
+    }
+
+    /// Run the agent chosen before, or else one that is here, unless a thread
+    /// with it is on.
+    fn ensure_installed_agent(&mut self) {
+        if self.session.is_none()
+            && !self.installed_agents().contains(&self.agent)
+            && let Some(&agent) = self.installed_agents().first()
+        {
+            self.agent = agent;
+        }
+    }
+
     /// Find the agents that are installed and turned on, then start one
     /// when `start` is set.
     pub(crate) fn look_for_agents(&mut self, start: bool, cx: &mut Context<Self>) {
@@ -257,16 +291,9 @@ impl AgentPanel {
 
             let _ = this.update(cx, |this, cx| {
                 this.looking = None;
-                // Run the agent chosen before, or else one that is here,
-                // unless a thread with it is on.
-                if !installed.contains(&this.agent)
-                    && this.session.is_none()
-                    && let Some(agent) = installed.first()
-                {
-                    this.set_agent_name(agent, cx);
-                }
                 this.briefing.cli = cli;
                 this.installed = Some((installed, path));
+                this.ensure_installed_agent();
                 if start {
                     this.start(cx);
                 }
@@ -279,13 +306,10 @@ impl AgentPanel {
     /// Start the agent and a thread with it, unless one runs. Its
     /// environment variables come from the OS credential store first.
     fn start(&mut self, cx: &mut Context<Self>) {
-        if self.session.is_some() || self.starting.is_some() {
-            return;
-        }
-        let Some((installed, _)) = &self.installed else {
-            return;
-        };
-        if !installed.contains(&self.agent) {
+        if self.session.is_some()
+            || self.starting.is_some()
+            || !self.installed_agents().contains(&self.agent)
+        {
             return;
         }
 
@@ -329,17 +353,16 @@ impl AgentPanel {
             return;
         };
         let data = &self.briefing.data_directory;
-        let additional_directories = if &self.directory == data {
-            Vec::new()
-        } else {
-            vec![data.clone()]
-        };
+        let extra = (self.directory != *data)
+            .then(|| data.clone())
+            .into_iter()
+            .collect();
         let Some(launch) = self.agent.launch(
             &provider,
             path.clone(),
             environment,
             self.directory.clone(),
-            additional_directories,
+            extra,
         ) else {
             return;
         };
@@ -376,29 +399,24 @@ impl AgentPanel {
                 options,
             } => {
                 self.remember_models(&options, cx);
-                let bypass = agent::bypass_mode(&options);
-                let mut ask = true;
-                if let Some(session) = &mut self.session {
-                    ask = session.ask_before_tools;
+                // Unless the settings say to ask, the agent runs tools
+                // without asking, as in its Bypass permissions or Full
+                // access mode. When they do, an agent set up to start in
+                // such a mode starts in one that asks.
+                let mode = self.session.as_mut().and_then(|session| {
+                    let mode = if session.ask_before_tools {
+                        agent::prompting_mode(&options)
+                    } else {
+                        agent::bypass_mode(&options)
+                    };
                     session.ready = Some(Ready {
                         embedded_context,
                         confirmed: options.clone(),
                         options,
                         making_exact: HashSet::new(),
                     });
-                }
-                // Unless the settings say to ask, the agent runs tools
-                // without asking, as in its Bypass permissions or Full
-                // access mode. When they do, an agent set up to start in
-                // such a mode starts in one that asks.
-                let mode = if ask {
-                    self.session
-                        .as_ref()
-                        .and_then(|session| session.ready.as_ref())
-                        .and_then(|ready| agent::prompting_mode(&ready.options))
-                } else {
-                    bypass
-                };
+                    mode
+                });
                 if let Some((option, value)) = mode {
                     self.set_option(option.0.to_string(), value.0.to_string(), cx);
                 }
@@ -409,8 +427,7 @@ impl AgentPanel {
             }
             Event::Update(SessionUpdate::ConfigOptionUpdate(update)) => {
                 self.remember_models(&update.config_options, cx);
-                self.set_options(update.config_options);
-                self.make_exact(cx);
+                self.apply_options(update.config_options, cx);
             }
             Event::Update(update) => {
                 let count = self.thread.entries.len();
@@ -430,37 +447,24 @@ impl AgentPanel {
             Event::Permission { request, responder } => {
                 let count = self.thread.entries.len();
                 let index = self.thread.update_tool(&request.tool_call);
-                let auto_approve = self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.auto_approve);
-                let allow = request
-                    .options
-                    .iter()
-                    .find(|option| option.kind == PermissionOptionKind::AllowOnce)
-                    .or_else(|| {
-                        request
-                            .options
-                            .iter()
-                            .find(|option| option.kind == PermissionOptionKind::AllowAlways)
-                    });
-                if auto_approve && let Some(allow) = allow {
-                    let _ = responder.respond(RequestPermissionResponse::new(
-                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                            allow.option_id.clone(),
-                        )),
-                    ));
-                    self.changed(index, count, cx);
-                    cx.notify();
-                    return;
+                if self.session.as_ref().is_some_and(|s| s.auto_approve)
+                    && let Some(allow) = [
+                        PermissionOptionKind::AllowOnce,
+                        PermissionOptionKind::AllowAlways,
+                    ]
+                    .into_iter()
+                    .find_map(|kind| request.options.iter().find(|o| o.kind == kind))
+                {
+                    respond_permission(responder, Some(allow));
+                } else {
+                    self.permissions.insert(
+                        request.tool_call.tool_call_id.0.to_string(),
+                        Permission {
+                            options: request.options,
+                            responder,
+                        },
+                    );
                 }
-                self.permissions.insert(
-                    request.tool_call.tool_call_id.0.to_string(),
-                    Permission {
-                        options: request.options,
-                        responder,
-                    },
-                );
                 self.changed(index, count, cx);
             }
             // The next message briefs the agent instead.
@@ -471,54 +475,36 @@ impl AgentPanel {
                 self.handle(Event::TurnEnded(Ok(StopReason::Cancelled)), cx);
             }
             Event::TurnEnded(result) => {
-                self.briefing_on_its_way = false;
-                self.running = false;
-                self.cancel_permissions(cx);
-                for index in self.thread.settle_tools() {
-                    self.remeasure(index, cx);
-                }
-
-                let notice = match result {
-                    Ok(StopReason::EndTurn) => None,
-                    Ok(StopReason::Cancelled) => Some(("Stopped.".to_owned(), false)),
+                self.finish_turn(cx);
+                match result {
+                    Ok(StopReason::Cancelled) => self.push_notice("Stopped.", false, cx),
                     Ok(StopReason::Refusal) => {
-                        Some(("The agent declined to answer.".to_owned(), false))
+                        self.push_notice("The agent declined to answer.", false, cx);
                     }
                     Ok(StopReason::MaxTokens | StopReason::MaxTurnRequests) => {
-                        Some(("The agent stopped at its limit.".to_owned(), false))
+                        self.push_notice("The agent stopped at its limit.", false, cx);
                     }
-                    Ok(_) => None,
-                    Err(message) => Some((message, true)),
-                };
-                if let Some((text, error)) = notice {
-                    self.push(Entry::Notice(Notice { text, error }), cx);
+                    Ok(_) => {}
+                    Err(message) => self.push_notice(message, true, cx),
                 }
                 cx.emit(AgentPanelEvent::FilesChanged);
             }
-            Event::Options(options) => {
-                self.set_options(options);
-                self.make_exact(cx);
-            }
+            Event::Options(options) => self.apply_options(options, cx),
             Event::OptionRejected(message) => {
-                if let Some(ready) = self
-                    .session
-                    .as_mut()
-                    .and_then(|session| session.ready.as_mut())
-                {
+                if let Some(ready) = self.ready_mut() {
                     ready.options = ready.confirmed.clone();
                 }
-                let text = format!("{} kept its setting: {message}", self.agent.name);
-                self.push(Entry::Notice(Notice { text, error: true }), cx);
+                self.push_notice(
+                    format!("{} kept its setting: {message}", self.agent.name),
+                    true,
+                    cx,
+                );
             }
             Event::Failed(failure) => {
                 let answering = self.running;
                 self.session = None;
-                self.running = false;
                 self.queued = None;
-                self.cancel_permissions(cx);
-                for index in self.thread.settle_tools() {
-                    self.remeasure(index, cx);
-                }
+                self.finish_turn(cx);
                 self.failure = Some(failure);
                 if answering {
                     cx.emit(AgentPanelEvent::FilesChanged);
@@ -527,6 +513,15 @@ impl AgentPanel {
         }
 
         cx.notify();
+    }
+
+    fn finish_turn(&mut self, cx: &mut Context<Self>) {
+        self.briefing_on_its_way = false;
+        self.running = false;
+        self.cancel_permissions(cx);
+        for index in self.thread.settle_tools() {
+            self.remeasure(index, cx);
+        }
     }
 
     /// Keep the models the agent offers in its settings, where they can be
@@ -540,27 +535,19 @@ impl AgentPanel {
         let known = self.provider(cx).models;
         let merged = agent::merge_models(&known, offered);
         if merged != known {
-            let id = self.agent.id;
-            let _ = preferences::update(cx, |preferences| {
-                preferences
-                    .agents
-                    .providers
-                    .entry(id.to_owned())
-                    .or_default()
-                    .models = merged;
+            let id = self.agent.id.to_owned();
+            let _ = preferences::update(cx, |prefs| {
+                prefs.agents.providers.entry(id).or_default().models = merged;
             });
         }
     }
 
-    fn set_options(&mut self, options: Vec<SessionConfigOption>) {
-        if let Some(ready) = self
-            .session
-            .as_mut()
-            .and_then(|session| session.ready.as_mut())
-        {
+    fn apply_options(&mut self, options: Vec<SessionConfigOption>, cx: &mut Context<Self>) {
+        if let Some(ready) = self.ready_mut() {
             ready.confirmed = options.clone();
             ready.options = options;
         }
+        self.make_exact(cx);
     }
 
     /// Set an exact model and reasoning level where the agent leaves them to
@@ -570,10 +557,7 @@ impl AgentPanel {
             options,
             making_exact,
             ..
-        }) = self
-            .session
-            .as_mut()
-            .and_then(|session| session.ready.as_mut())
+        }) = self.ready_mut()
         else {
             return;
         };
@@ -627,68 +611,84 @@ impl AgentPanel {
         index
     }
 
+    fn push_notice(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        self.push(
+            Entry::Notice(Notice {
+                text: text.into(),
+                error,
+            }),
+            cx,
+        );
+    }
+
     /// Quote `cite` in the message being written, where its caret is.
     pub fn add_cite(&mut self, cite: Cite, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.reference_id("cite");
-        let label = cite.label();
-        let token = InlineToken::new(id.clone(), format!("[{label}]")).with_label(label);
-
-        let focused = self.composer.focus_handle(cx).is_focused(window);
-        let inserted = self.composer.update(cx, |composer, cx| {
-            // A cite added from a tab goes after what was written so far.
-            if !focused {
-                let end = composer.text().offset_to_position(composer.text().len());
-                composer.set_cursor_position(end, window, cx);
-            }
-            let start = composer.selected_range().start;
-            if composer.value()[..start].ends_with(|character: char| !character.is_whitespace()) {
-                composer.replace(" ", window, cx);
-            }
-            let inserted = composer.replace_with_token(token, window, cx);
-            composer.replace(" ", window, cx);
-            composer.focus(window, cx);
-
-            inserted
-        });
-
-        if inserted.is_ok() {
-            self.references.push((id, Reference::Cite(cite)));
-        }
-        cx.notify();
+        self.insert_reference(Reference::Cite(cite), None, window, cx);
     }
 
-    /// The ID of the token for the next cite or mention.
-    pub(crate) fn reference_id(&mut self, kind: &str) -> String {
-        let id = format!("{kind}:{}", self.next_reference);
-        self.next_reference += 1;
-
-        id
-    }
-
-    fn on_composer_event(
+    /// Insert a cite or mention token into the composer, replacing `range` or
+    /// inserting at the caret (or at the end when the composer lacks focus).
+    pub(crate) fn insert_reference(
         &mut self,
-        _: &Entity<TextareaState>,
-        event: &gpui_kit::component::input::InputEvent,
+        reference: Reference,
+        range: Option<Range<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            gpui_kit::component::input::InputEvent::PressEnter { shift: false, .. } => {
-                self.send(window, cx)
+        let (kind, text, label) = match &reference {
+            Reference::Cite(cite) => {
+                let label: SharedString = cite.label().into();
+                ("cite", format!("[{label}]"), label)
             }
-            gpui_kit::component::input::InputEvent::Change => cx.notify(),
-            _ => {}
+            Reference::Mention(mention) => {
+                let label = mention.label();
+                ("mention", format!("@{label}"), label)
+            }
+        };
+        let id = format!("{kind}:{}", self.next_reference);
+        self.next_reference += 1;
+        let token = InlineToken::new(id.clone(), text).with_label(label);
+
+        let focus = range.is_none();
+        let focused = focus && self.composer.focus_handle(cx).is_focused(window);
+        let inserted = self.composer.update(cx, |composer, cx| {
+            let ok = match range {
+                Some(range) => composer
+                    .replace_range_with_token(range, token, window, cx)
+                    .is_ok(),
+                None => {
+                    // A cite added from a tab goes after what was written so far.
+                    if !focused {
+                        let end = composer.text().offset_to_position(composer.text().len());
+                        composer.set_cursor_position(end, window, cx);
+                    }
+                    let start = composer.selected_range().start;
+                    if composer.value()[..start].ends_with(|c: char| !c.is_whitespace()) {
+                        composer.replace(" ", window, cx);
+                    }
+                    composer.replace_with_token(token, window, cx).is_ok()
+                }
+            };
+            if ok {
+                composer.replace(" ", window, cx);
+            }
+            if focus {
+                composer.focus(window, cx);
+            }
+            ok
+        });
+
+        if inserted {
+            self.references.push((id, reference));
         }
+        cx.notify();
     }
 
     pub(crate) fn can_send(&self, cx: &App) -> bool {
         !self.running
             && self.failure.is_none()
             && !self.composer.read(cx).value().trim().is_empty()
-            && self
-                .installed
-                .as_ref()
-                .is_some_and(|(installed, _)| installed.contains(&self.agent))
+            && self.installed_agents().contains(&self.agent)
     }
 
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -744,11 +744,11 @@ impl AgentPanel {
         );
 
         self.running = true;
-        match self.session.as_ref().map(|session| session.ready.is_some()) {
-            Some(true) => self.prompt(content, references),
-            Some(false) => self.queued = Some((content, references)),
-            None => {
-                self.queued = Some((content, references));
+        if self.ready().is_some() {
+            self.prompt(content, references);
+        } else {
+            self.queued = Some((content, references));
+            if self.session.is_none() {
                 self.start(cx);
             }
         }
@@ -756,10 +756,12 @@ impl AgentPanel {
     }
 
     fn prompt(&mut self, content: InputContent, references: Vec<(String, Reference)>) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        let Some(ready) = &session.ready else {
+        let Some(Session {
+            connection,
+            ready: Some(ready),
+            ..
+        }) = &self.session
+        else {
             return;
         };
 
@@ -773,29 +775,21 @@ impl AgentPanel {
             ready.embedded_context,
             &mut self.cite_files,
         );
-        session.connection.send(Command::Prompt(blocks));
+        connection.send(Command::Prompt(blocks));
     }
 
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
-        match &self.session {
-            Some(Session {
-                connection,
-                ready: Some(_),
-                ..
-            }) => connection.send(Command::Cancel),
+        if let Some(Session {
+            connection,
+            ready: Some(_),
+            ..
+        }) = &self.session
+        {
+            connection.send(Command::Cancel);
+        } else if self.queued.take().is_some() {
             // A message waiting for the agent to start is not sent.
-            _ => {
-                if self.queued.take().is_some() {
-                    self.running = false;
-                    self.push(
-                        Entry::Notice(Notice {
-                            text: "Stopped.".to_owned(),
-                            error: false,
-                        }),
-                        cx,
-                    );
-                }
-            }
+            self.running = false;
+            self.push_notice("Stopped.", false, cx);
         }
         self.cancel_permissions(cx);
         cx.notify();
@@ -807,17 +801,11 @@ impl AgentPanel {
             return;
         };
 
-        let outcome = match option.and_then(|option| permission.options.get(option)) {
-            Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                option.option_id.clone(),
-            )),
-            None => RequestPermissionOutcome::Cancelled,
-        };
-        let _ = permission
-            .responder
-            .respond(RequestPermissionResponse::new(outcome));
-
-        if let Some(index) = self.tool_entry(tool) {
+        respond_permission(
+            permission.responder,
+            option.and_then(|option| permission.options.get(option)),
+        );
+        if let Some(index) = self.thread.tool_index(tool) {
             self.remeasure(index, cx);
         }
         cx.notify();
@@ -825,17 +813,9 @@ impl AgentPanel {
 
     /// Questions about tools go unanswered once a turn ends or is stopped.
     fn cancel_permissions(&mut self, cx: &mut Context<Self>) {
-        let tools: Vec<String> = self.permissions.keys().cloned().collect();
-        for tool in tools {
+        for tool in self.permissions.keys().cloned().collect::<Vec<_>>() {
             self.decide(&tool, None, cx);
         }
-    }
-
-    fn tool_entry(&self, id: &str) -> Option<usize> {
-        self.thread
-            .entries
-            .iter()
-            .position(|entry| matches!(entry, Entry::Tool(tool) if tool.id.0.as_ref() == id))
     }
 
     pub(crate) fn set_option(&mut self, id: String, value: String, cx: &mut Context<Self>) {
@@ -859,9 +839,9 @@ impl AgentPanel {
                 let name = agent::choices(option)
                     .into_iter()
                     .find(|choice| choice.value.0.as_ref() == value)
-                    .map(|choice| choice.name.clone())
-                    .unwrap_or_default();
-                session.auto_approve = !session.ask_before_tools && agent::is_bypass(&value, &name);
+                    .map(|choice| choice.name.as_str())
+                    .unwrap_or("");
+                session.auto_approve = !session.ask_before_tools && agent::is_bypass(&value, name);
             }
         }
         session.connection.send(Command::SetOption {
@@ -871,26 +851,23 @@ impl AgentPanel {
         cx.notify();
     }
 
-    /// Start again with an empty thread, ending the agent of the last one.
     /// Open the model menu, once the agent offers its models.
     pub(crate) fn change_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let menu = self
-            .session
-            .as_ref()
-            .and_then(|session| session.ready.as_ref())
+        if let Some(menu) = self
+            .ready()
             .and_then(|ready| {
                 ready
                     .options
                     .iter()
                     .find(|option| option.category == Some(SessionConfigOptionCategory::Model))
             })
-            .and_then(|option| self.option_menus.get(option.id.0.as_ref()));
-
-        if let Some(menu) = menu {
+            .and_then(|option| self.option_menus.get(option.id.0.as_ref()))
+        {
             menu.open(window, cx);
         }
     }
 
+    /// Start again with an empty thread, ending the agent of the last one.
     pub(crate) fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_permissions(cx);
         self.session = None;
@@ -910,17 +887,8 @@ impl AgentPanel {
 
         // An agent turned off since the last thread gives way to one that
         // is on.
-        if let Some((installed, _)) = &self.installed
-            && !installed.contains(&self.agent)
-            && let Some(agent) = installed.first().copied()
-        {
-            self.set_agent_name(agent, cx);
-        }
-        if self.installed.is_some() {
-            self.start(cx);
-        } else {
-            self.look_for_agents(true, cx);
-        }
+        self.ensure_installed_agent();
+        self.shown(cx);
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -935,18 +903,13 @@ impl AgentPanel {
             return;
         }
 
-        self.set_agent_name(agent, cx);
+        self.agent = agent;
         if let Err(error) = preferences::update(cx, |preferences| {
             preferences.agents.selected = Some(agent.id.to_owned())
         }) {
             eprintln!("Failed to save the agent: {error:#}");
         }
         self.new_thread(window, cx);
-    }
-
-    fn set_agent_name(&mut self, agent: &'static Agent, cx: &mut Context<Self>) {
-        self.agent = agent;
-        cx.notify();
     }
 
     pub(crate) fn toggle_expanded(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -963,8 +926,8 @@ impl AgentPanel {
             .references
             .iter()
             .chain(self.thread.entries.iter().flat_map(|entry| match entry {
-                Entry::User(message) => message.references.iter(),
-                _ => [].iter(),
+                Entry::User(message) => message.references.as_slice(),
+                _ => &[],
             }))
             .find(|(reference, _)| reference == id)
             .map(|(_, reference)| reference.clone());
@@ -975,6 +938,16 @@ impl AgentPanel {
             None => {}
         }
     }
+}
+
+fn respond_permission(
+    responder: Responder<RequestPermissionResponse>,
+    option: Option<&PermissionOption>,
+) {
+    let outcome = option.map_or(RequestPermissionOutcome::Cancelled, |option| {
+        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option.option_id.clone()))
+    });
+    let _ = responder.respond(RequestPermissionResponse::new(outcome));
 }
 
 impl Focusable for AgentPanel {

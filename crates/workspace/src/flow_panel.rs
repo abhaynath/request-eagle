@@ -6,12 +6,16 @@ use std::{
 use flow::{Flow, FlowLibrary, FlowLibraryError, SavedFlow};
 use gpui_kit::component::{
     button::*,
-    input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::Scrollbar,
     *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+
+use crate::sidebar_ui::{
+    InlineRename, confirm_row, deferred_menu_item, empty_state, error_banner, list_nav_index,
+    menu_item, render_rename_input, row_box, sidebar_row,
+};
 
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
@@ -28,19 +32,12 @@ pub(crate) enum FlowPanelEvent {
     Refreshed,
 }
 
-/// A flow whose name is being edited in its row.
-struct FlowRename {
-    path: PathBuf,
-    input: Entity<InputState>,
-    _subscription: Subscription,
-}
-
 /// The sidebar section that lists saved flows. Flows are saved apart from
 /// collections, like Postman's.
 pub(crate) struct FlowPanel {
     library: FlowLibrary,
     selected: Option<PathBuf>,
-    rename: Option<FlowRename>,
+    rename: Option<InlineRename<PathBuf>>,
     pending_delete: Option<PathBuf>,
     /// The row whose "…" menu is open, which keeps its button shown.
     menu_row: Option<PathBuf>,
@@ -174,18 +171,13 @@ impl FlowPanel {
                 }
 
                 this.library.take_reloaded(latest);
-                let library = &this.library;
-                let gone = |path: &PathBuf| library.get(path).is_none();
-                if this.selected.as_ref().is_some_and(gone) {
-                    this.selected = None;
-                }
-                if this.pending_delete.as_ref().is_some_and(gone) {
-                    this.pending_delete = None;
-                }
+                let gone = |path: &PathBuf| this.library.get(path).is_none();
+                this.selected = this.selected.take().filter(|path| !gone(path));
+                this.pending_delete = this.pending_delete.take().filter(|path| !gone(path));
                 if this
                     .rename
                     .as_ref()
-                    .is_some_and(|rename| gone(&rename.path))
+                    .is_some_and(|rename| gone(&rename.target))
                 {
                     this.rename = None;
                 }
@@ -193,6 +185,16 @@ impl FlowPanel {
                 cx.notify();
             });
         }));
+    }
+
+    fn notify_renamed(&self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(saved) = self.library.get(path) {
+            cx.emit(FlowPanelEvent::Renamed {
+                path: path.to_path_buf(),
+                name: saved.name.clone().into(),
+            });
+        }
+        cx.notify();
     }
 
     /// Take the changes made to a flow's file outside the app.
@@ -204,15 +206,8 @@ impl FlowPanel {
     ) -> Result<(), FlowLibraryError> {
         self.revision += 1;
         self.library.reload(path, expected_id)?;
-
         // The file can hold another name too.
-        if let Some(saved) = self.library.get(path) {
-            cx.emit(FlowPanelEvent::Renamed {
-                path: path.to_path_buf(),
-                name: saved.name.clone().into(),
-            });
-        }
-        cx.notify();
+        self.notify_renamed(path, cx);
 
         Ok(())
     }
@@ -228,14 +223,7 @@ impl FlowPanel {
     ) -> Result<(), FlowLibraryError> {
         self.revision += 1;
         self.library.rename(path, expected_id, name)?;
-
-        if let Some(saved) = self.library.get(path) {
-            cx.emit(FlowPanelEvent::Renamed {
-                path: path.to_path_buf(),
-                name: saved.name.clone().into(),
-            });
-        }
-        cx.notify();
+        self.notify_renamed(path, cx);
 
         Ok(())
     }
@@ -281,29 +269,17 @@ impl FlowPanel {
         self.select(path.clone(), cx);
         self.pending_delete = None;
 
-        let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).default_value(name);
-            input.select_all(window, cx);
-            input.focus(window, cx);
-            input
-        });
-        let subscription = cx.subscribe_in(
-            &input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
-                InputEvent::Blur => {
-                    this.rename = None;
-                    cx.notify();
-                }
-                _ => {}
-            },
-        );
-        self.rename = Some(FlowRename {
+        self.rename = Some(InlineRename::new(
             path,
-            input,
-            _subscription: subscription,
-        });
+            name,
+            window,
+            cx,
+            Self::commit_rename,
+            |this, _, cx| {
+                this.rename = None;
+                cx.notify();
+            },
+        ));
         cx.notify();
     }
 
@@ -311,18 +287,21 @@ impl FlowPanel {
         let Some(rename) = self.rename.take() else {
             return;
         };
-        let name = rename.input.read(cx).value().trim().to_owned();
-        let id = self.library.get(&rename.path).map(|saved| saved.id.clone());
+        let name = rename.value(cx);
+        let id = self
+            .library
+            .get(&rename.target)
+            .map(|saved| saved.id.clone());
 
         if let Some(id) = id
             && !name.is_empty()
-            && let Err(error) = self.rename(&rename.path, &id, &name, cx)
+            && let Err(error) = self.rename(&rename.target, &id, &name, cx)
         {
             self.error = Some(format!("Could not rename flow: {error}"));
         }
 
         // The new name can sort the flow elsewhere in the list.
-        self.select(rename.path, cx);
+        self.select(rename.target, cx);
         window.focus(&self.focus, cx);
     }
 
@@ -359,6 +338,12 @@ impl FlowPanel {
         cx.notify();
     }
 
+    fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let flows = self.library.flows();
         if flows.is_empty() || event.keystroke.modifiers != Modifiers::default() {
@@ -369,16 +354,17 @@ impl FlowPanel {
             .selected
             .as_ref()
             .and_then(|path| flows.iter().position(|saved| saved.path == *path));
-        let path_at = |row: usize| flows[row].path.clone();
-        let last = flows.len() - 1;
+        let key = event.keystroke.key.as_str();
 
-        match event.keystroke.key.as_str() {
-            "down" => self.select(path_at(row.map_or(0, |row| (row + 1).min(last))), cx),
-            "up" => self.select(path_at(row.unwrap_or(0).saturating_sub(1)), cx),
-            "home" => self.select(path_at(0), cx),
-            "end" => self.select(path_at(last), cx),
+        if let Some(next) = list_nav_index(key, row, flows.len()) {
+            self.select(flows[next].path.clone(), cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        match key {
             "enter" if self.pending_delete.is_some() => self.confirm_delete(window, cx),
-            "enter" => self.open(path_at(row.unwrap_or(0)), cx),
+            "enter" => self.open(flows[row.unwrap_or(0)].path.clone(), cx),
             "escape" if self.pending_delete.is_some() => {
                 self.pending_delete = None;
                 cx.notify();
@@ -394,92 +380,35 @@ impl FlowPanel {
         let view = cx.entity().downgrade();
 
         Rc::new(move |menu, _, _| {
-            let open_view = view.clone();
-            let rename_view = view.clone();
-            let duplicate_view = view.clone();
-            let delete_view = view.clone();
-            let open_path = path.clone();
-            let rename_path = path.clone();
-            let duplicate_path = path.clone();
-            let delete_path = path.clone();
             let copied_path = path.to_string_lossy().into_owned();
 
-            menu.item(PopupMenuItem::new("Open").on_click(move |_, _, cx| {
-                let _ = open_view.update(cx, |this, cx| this.open(open_path.clone(), cx));
+            menu.item(menu_item("Open", &view, &path, |this, path, _, cx| {
+                this.open(path, cx)
             }))
-            .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                let view = rename_view.clone();
-                let path = rename_path.clone();
-                window.defer(cx, move |window, cx| {
-                    let _ = view.update(cx, |this, cx| this.begin_rename(path, window, cx));
-                });
-            }))
-            .item(PopupMenuItem::new("Duplicate").on_click(move |_, _, cx| {
-                let _ = duplicate_view
-                    .update(cx, |this, cx| this.duplicate(duplicate_path.clone(), cx));
+            .item(deferred_menu_item(
+                "Rename",
+                &view,
+                &path,
+                Self::begin_rename,
+            ))
+            .item(menu_item("Duplicate", &view, &path, |this, path, _, cx| {
+                this.duplicate(path, cx)
             }))
             .item(PopupMenuItem::new("Copy Path").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copied_path.clone()));
             }))
             .separator()
-            .item(
-                PopupMenuItem::new("Delete Flow").on_click(move |_, window, cx| {
-                    let view = delete_view.clone();
-                    let path = delete_path.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = view.update(cx, |this, cx| {
-                            this.pending_delete = Some(path);
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        });
-                    });
-                }),
-            )
+            .item(deferred_menu_item(
+                "Delete Flow",
+                &view,
+                &path,
+                |this, path, window, cx| {
+                    this.pending_delete = Some(path);
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                },
+            ))
         })
-    }
-
-    fn delete_prompt(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id(("flow-row", index))
-            .debug_selector(move || format!("flow-row-{index}"))
-            .h_8()
-            .w_full()
-            .px_2()
-            .child(
-                h_flex()
-                    .debug_selector(|| "flow-delete-prompt".into())
-                    .size_full()
-                    .rounded(cx.theme().radius_tokens().md)
-                    .px_2()
-                    .gap_1()
-                    .bg(cx.theme().sidebar_accent)
-                    .child(div().flex_1().min_w_0().text_xs().child("Delete flow?"))
-                    .child(
-                        Button::new("confirm-flow-delete")
-                            .debug_selector(|| "confirm-flow-delete".into())
-                            .label("Delete")
-                            .tooltip("Confirm deletion (Enter)")
-                            .xsmall()
-                            .danger()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("cancel-flow-delete")
-                            .debug_selector(|| "cancel-flow-delete".into())
-                            .label("Cancel")
-                            .tooltip("Cancel deletion (Escape)")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pending_delete = None;
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -488,129 +417,108 @@ impl FlowPanel {
         let name: SharedString = saved.name.clone().into();
 
         if self.pending_delete.as_ref() == Some(&path) {
-            return self.delete_prompt(index, cx);
+            return confirm_row(
+                "flow-delete",
+                "Delete flow?",
+                "Delete",
+                ("Confirm deletion (Enter)", "Cancel deletion (Escape)"),
+                cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)),
+                cx.listener(|this, _, window, cx| this.cancel_delete(window, cx)),
+                cx,
+            )
+            .id(("flow-row", index))
+            .debug_selector(move || format!("flow-row-{index}"))
+            .into_any_element();
         }
 
         let menu = self.row_menu(path.clone(), cx);
-        let theme = cx.theme();
         let selected = self.selected.as_ref() == Some(&path);
         let menu_open = self.menu_row.as_ref() == Some(&path);
-        let rename = self.rename.as_ref().filter(|rename| rename.path == path);
+        let rename = self.rename.as_ref().filter(|rename| rename.target == path);
         let menu_view = cx.entity().downgrade();
         let menu_path = path.clone();
         let click_path = path.clone();
         let select_path = path.clone();
 
-        div()
-            .id(("flow-row", index))
-            .debug_selector(move || format!("flow-row-{index}"))
-            .group("flow-row")
-            .h_8()
-            .w_full()
-            .px_2()
-            .child(
-                h_flex()
-                    .size_full()
-                    .rounded(theme.radius_tokens().md)
-                    .pl_2()
-                    .pr_1()
-                    .gap_2()
-                    .text_sm()
-                    .when(selected, |this| {
-                        this.bg(theme.tokens.sidebar_accent.background)
-                            .text_color(theme.sidebar_accent_foreground)
-                    })
-                    .when(!selected, |this| {
-                        this.hover(|style| style.bg(theme.sidebar_accent.opacity(0.55)))
-                    })
-                    .child(
-                        Icon::default()
-                            .path("icons/workflow.svg")
-                            .size(rems(0.875))
-                            .flex_none()
-                            .text_color(theme.chart_4),
-                    )
-                    .child(match rename {
-                        Some(rename) => div()
-                            .id("flow-rename-editor")
-                            .debug_selector(|| "flow-rename-editor".into())
-                            .flex_1()
-                            .min_w_0()
-                            .capture_key_down(cx.listener(
-                                |this, event: &KeyDownEvent, window, cx| {
-                                    if event.keystroke.key == "escape" {
-                                        this.rename = None;
-                                        window.focus(&this.focus, cx);
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(Input::new(&rename.input).small())
-                            .into_any_element(),
-                        None => div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_ellipsis()
-                            .child(name.clone())
-                            .into_any_element(),
-                    })
-                    .when(rename.is_none(), |this| {
-                        // Shown while the row is hovered, selected or its
-                        // menu is open, as the context menu's twin.
-                        this.child(
-                            div()
-                                .id(("flow-row-menu-slot", index))
-                                .flex_none()
-                                .when(!selected && !menu_open, |this| {
-                                    this.invisible()
-                                        .group_hover("flow-row", |this| this.visible())
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .child(
-                                    Button::new(("flow-row-menu", index))
-                                        .debug_selector(move || format!("flow-row-menu-{index}"))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Ellipsis)
-                                        .accessibility_label(format!("More actions for {name}"))
-                                        .dropdown_menu_with_anchor(Anchor::TopRight, {
-                                            let menu = menu.clone();
-                                            move |popup, window, cx| menu(popup, window, cx)
-                                        })
-                                        .on_open_change(move |open, _, cx| {
-                                            let open = *open;
-                                            let path = menu_path.clone();
-                                            let _ = menu_view.update(cx, |this, cx| {
-                                                if open {
-                                                    this.menu_row = Some(path);
-                                                } else if this.menu_row.as_ref() == Some(&path) {
-                                                    this.menu_row = None;
-                                                }
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        )
-                    }),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.focus, cx);
-                this.open(click_path.clone(), cx);
-            }))
-            .capture_any_mouse_down(
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    if event.button == MouseButton::Right {
-                        window.focus(&this.focus, cx);
-                        this.select(select_path.clone(), cx);
-                    }
+        let label_or_editor = match rename {
+            Some(rename) => render_rename_input(
+                "flow-rename-editor",
+                &rename.input,
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.rename = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
                 }),
+            ),
+            None => div()
+                .flex_1()
+                .min_w_0()
+                .text_ellipsis()
+                .child(name.clone())
+                .into_any_element(),
+        };
+
+        let menu_button = Button::new(("flow-row-menu", index))
+            .debug_selector(move || format!("flow-row-menu-{index}"))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Ellipsis)
+            .accessibility_label(format!("More actions for {name}"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, {
+                let menu = menu.clone();
+                move |popup, window, cx| menu(popup, window, cx)
+            })
+            .on_open_change(move |open, _, cx| {
+                let open = *open;
+                let path = menu_path.clone();
+                let _ = menu_view.update(cx, |this, cx| {
+                    if open {
+                        this.menu_row = Some(path);
+                    } else if this.menu_row.as_ref() == Some(&path) {
+                        this.menu_row = None;
+                    }
+                    cx.notify();
+                });
+            });
+
+        let content = row_box(selected, cx)
+            .child(
+                Icon::default()
+                    .path("icons/workflow.svg")
+                    .size(rems(0.875))
+                    .flex_none()
+                    .text_color(cx.theme().chart_4),
             )
-            .context_menu(move |popup, window, cx| menu(popup, window, cx))
-            .into_any_element()
+            .child(label_or_editor)
+            .when(rename.is_none(), |this| {
+                // Shown while the row is hovered, selected or its menu is open,
+                // as the context menu's twin.
+                this.child(
+                    div()
+                        .id(("flow-row-menu-slot", index))
+                        .flex_none()
+                        .when(!selected && !menu_open, |this| {
+                            this.invisible()
+                                .group_hover("flow-row", |this| this.visible())
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(menu_button),
+                )
+            });
+
+        sidebar_row(
+            ("flow-row", index),
+            move || format!("flow-row-{index}"),
+            content,
+            &self.focus,
+            cx.listener(move |this, _, _, cx| this.open(click_path.clone(), cx)),
+            cx.listener(move |this, _, _, cx| this.select(select_path.clone(), cx)),
+        )
+        .group("flow-row")
+        .context_menu(move |popup, window, cx| menu(popup, window, cx))
+        .into_any_element()
     }
 }
 
@@ -629,14 +537,7 @@ impl Render for FlowPanel {
             .debug_selector(|| "flows-sidebar".into())
             .size_full()
             .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .child(error),
-                )
+                this.child(error_banner(error, cx))
             })
             // Only the count: request-eagle-cli tells agents which files and why.
             .when(skipped > 0, |this| {
@@ -665,17 +566,13 @@ impl Render for FlowPanel {
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::on_key_down))
                     .child(if count == 0 {
-                        v_flex()
-                            .p_4()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("No flows yet")
-                            .child(
-                                "Create one to chain requests on a canvas, without writing a \
-                                 script.",
-                            )
-                            .into_any_element()
+                        empty_state(
+                            "No flows yet",
+                            "Create one to chain requests on a canvas, without writing a \
+                             script.",
+                            cx,
+                        )
+                        .into_any_element()
                     } else {
                         // Only the rows in view are built, however many flows there are.
                         uniform_list(

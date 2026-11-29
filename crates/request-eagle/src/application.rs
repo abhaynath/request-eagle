@@ -1,7 +1,7 @@
 use gpui_kit::*;
 use std::sync::Arc;
 
-use crate::{actions, assets, menu};
+use crate::{actions, assets, menu, window_options};
 
 pub fn run() {
     let user_agent = format!(
@@ -38,25 +38,25 @@ pub fn run() {
             objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
         );
 
-        let Some(home) = std::env::home_dir() else {
+        let Some(data_dir) = std::env::home_dir().map(|home| home.join(".request-eagle")) else {
             eprintln!("Failed to load preferences: could not locate the home directory.");
             cx.quit();
             return;
         };
 
         // Read how the app was last left while the preferences load.
-        let session_path = home.join(".request-eagle/session.json");
+        let session_path = data_dir.join("session.json");
         let session = cx
             .background_executor()
             .spawn(async move { workspace::Session::load(session_path) });
 
         if let Err(error) =
-            keybindings_service::load_overrides(home.join(".request-eagle/keybindings.json"), cx)
+            keybindings_service::load_overrides(data_dir.join("keybindings.json"), cx)
         {
             eprintln!("Failed to load key bindings: {error}");
         }
 
-        let preferences = preferences::load(home.join(".request-eagle"), cx);
+        let preferences = preferences::load(&data_dir, cx);
 
         cx.spawn(async move |cx| {
             // The app opens with defaults, and Settings explains why changes
@@ -66,34 +66,32 @@ pub fn run() {
             }
 
             let session = session.await;
-            cx.update(|cx| open_workspace(&home, session, cx));
+            cx.update(|cx| open_workspace(&data_dir, session, cx));
         })
         .detach();
     });
 }
 
-fn open_workspace(home: &std::path::Path, session: workspace::Session, cx: &mut App) {
+fn open_workspace(data_dir: &std::path::Path, session: workspace::Session, cx: &mut App) {
     request_eagle_theme::init(cx);
 
     let updater = updater::init(env!("CARGO_PKG_VERSION"), cx);
     actions::init(updater.clone(), cx);
 
-    analytics::init(&home.join(".request-eagle"), env!("CARGO_PKG_VERSION"), cx);
+    analytics::init(data_dir, env!("CARGO_PKG_VERSION"), cx);
     analytics::capture(
         "app_opened",
         serde_json::json!({ "update_track": cx.global::<preferences::Preferences>().update_track }),
         cx,
     );
 
-    let collections_directory = std::env::var_os("REQUEST_EAGLE_COLLECTIONS_DIR")
+    let collections_dir = std::env::var_os("REQUEST_EAGLE_COLLECTIONS_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(".request-eagle/collections"));
+        .unwrap_or_else(|| data_dir.join("collections"));
     // Folders opened as collections from elsewhere, on this device.
-    let links_file = home
-        .join(".request-eagle")
-        .join(collection::LINKS_FILE_NAME);
-    let mut collections = collection::CollectionRegistry::open(&collections_directory, &links_file);
-    let flows_directory = home.join(".request-eagle/flows");
+    let links_file = data_dir.join(collection::LINKS_FILE_NAME);
+    let mut collections = collection::CollectionRegistry::open(&collections_dir, &links_file);
+    let flows_dir = data_dir.join("flows");
     // Only 0.1.22 saved flows in collections, and only in the collections
     // directory; linked folders are left as they are.
     let moved = flow::move_flows_out_of_collections(
@@ -101,25 +99,26 @@ fn open_workspace(home: &std::path::Path, session: workspace::Session, cx: &mut 
             .skipped()
             .iter()
             .map(|skipped| skipped.path.as_path())
-            .filter(|path| path.starts_with(&collections_directory)),
-        &flows_directory,
+            .filter(|path| path.starts_with(&collections_dir)),
+        &flows_dir,
     );
     if !moved.is_empty() {
         for path in &moved {
             eprintln!("Moved a flow out of its collection to {}", path.display());
         }
-        collections = collection::CollectionRegistry::open(&collections_directory, &links_file);
+        collections = collection::CollectionRegistry::open(&collections_dir, &links_file);
     }
     for skipped in collections.skipped() {
         eprintln!("Left out {}: {}", skipped.path.display(), skipped.error);
     }
-    let environments =
-        environment::GlobalEnvironments::new(home.join(".request-eagle/environments"));
-    let flows = flow::FlowLibrary::load(flows_directory);
+
+    let environments = environment::GlobalEnvironments::new(data_dir.join("environments"));
+    let flows = flow::FlowLibrary::load(flows_dir);
     for skipped in flows.skipped() {
         eprintln!("Left out {}: {}", skipped.path.display(), skipped.error);
     }
-    let cookies_path = home.join(".request-eagle/cookies.json");
+
+    let cookies_path = data_dir.join("cookies.json");
     let cookies = request::CookieJar::open(&cookies_path).map_err(|error| {
         // The unreadable file stays as it is.
         format!(
@@ -128,10 +127,10 @@ fn open_workspace(home: &std::path::Path, session: workspace::Session, cx: &mut 
             cookies_path.display()
         )
     });
-    let history = request_history::History::new(home.join(".request-eagle/history"));
+    let history = request_history::History::new(data_dir.join("history"));
 
-    let window_options = crate::window_options::use_window_options(&session, cx);
-    gpui_kit::open_window(window_options, cx, move |window, cx| {
+    let options = window_options::use_window_options(&session, cx);
+    gpui_kit::open_window(options, cx, move |window, cx| {
         window
             .observe_window_appearance(|window, cx| {
                 request_eagle_theme::apply_preferences(window.appearance(), cx);

@@ -31,8 +31,7 @@ impl RequestExecutor {
     pub fn new(preferences: &RequestPreferences) -> Result<Self, ExecutionError> {
         Ok(Self {
             http: HttpExecutor::new(preferences)?,
-            timeout: (preferences.timeout_ms != 0)
-                .then(|| Duration::from_millis(preferences.timeout_ms)),
+            timeout: preferences.effective_timeout(None),
         })
     }
 
@@ -77,11 +76,8 @@ impl RequestExecutor {
     ) -> impl Future<Output = Result<Execution, ExecutionFailure>> + Send + 'static + use<> {
         let executor = self.clone();
         let opened = events.as_ref().map(|events| events.opened.clone());
-        let timeout = match request.settings.timeout_ms {
-            Some(0) => None,
-            Some(timeout) => Some(Duration::from_millis(timeout)),
-            None => self.timeout,
-        };
+        let timeout =
+            crate::preferences::override_timeout(self.timeout, request.settings.timeout_ms);
 
         // The request's own authorization, or its collection's when it
         // inherits it. Its variables resolve with the request's other fields.
@@ -204,6 +200,19 @@ pub(crate) async fn send(
     Ok((response, url, sent_at.elapsed()))
 }
 
+/// Race `future` against `timeout`, returning `on_timeout()` if the timer fires first.
+pub(crate) async fn race_timeout<T>(
+    timeout: Duration,
+    future: impl Future<Output = T>,
+    on_timeout: impl FnOnce() -> T,
+) -> T {
+    smol::future::or(future, async {
+        smol::Timer::after(timeout).await;
+        on_timeout()
+    })
+    .await
+}
+
 /// `future`'s result, or a timeout error once `timeout` passes first. An
 /// event stream that has `opened` by then lasts until it ends instead.
 pub(crate) async fn with_timeout<T, E: From<ExecutionError>>(
@@ -265,11 +274,7 @@ fn answer_digest(
     }
 
     let mut sent = Url::parse(&request.path).ok()?;
-    sent.set_fragment(None);
-    let query = Field::pairs(&request.query);
-    if !query.is_empty() {
-        sent.query_pairs_mut().extend_pairs(query);
-    }
+    crate::request_url::append_query(&mut sent, Field::enabled(&request.query));
     if sent != *url {
         return None;
     }

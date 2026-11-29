@@ -15,43 +15,32 @@ pub(crate) fn translate(pattern: &str) -> String {
                     break;
                 };
                 // JavaScript's classes are ASCII; the regex crate's are Unicode.
-                let class = match escaped {
-                    'd' => Some(("0-9", false)),
-                    'D' => Some(("0-9", true)),
-                    'w' => Some(("A-Za-z0-9_", false)),
-                    'W' => Some(("A-Za-z0-9_", true)),
-                    _ => None,
-                };
-                match class {
-                    Some((range, _)) if in_class => {
-                        // A negated class inside a class keeps the regex
-                        // crate's meaning.
-                        if escaped.is_ascii_uppercase() {
-                            output.push('\\');
-                            output.push(escaped);
-                        } else {
+                // A negated class inside a class keeps the regex crate's meaning.
+                match escaped {
+                    'd' | 'w' => {
+                        let range = if escaped == 'd' { "0-9" } else { "A-Za-z0-9_" };
+                        if in_class {
                             output.push_str(range);
+                        } else {
+                            output.push('[');
+                            output.push_str(range);
+                            output.push(']');
                         }
                     }
-                    Some((range, negated)) => {
-                        output.push('[');
-                        if negated {
-                            output.push('^');
-                        }
-                        output.push_str(range);
-                        output.push(']');
+                    'D' | 'W' if !in_class => output.push_str(if escaped == 'D' {
+                        "[^0-9]"
+                    } else {
+                        "[^A-Za-z0-9_]"
+                    }),
+                    '/' => output.push('/'),
+                    'u' => {
+                        let digits: String = (0..4).filter_map(|_| chars.next()).collect();
+                        output.push_str(&format!("\\x{{{digits}}}"));
                     }
-                    None => match escaped {
-                        '/' => output.push('/'),
-                        'u' => {
-                            let digits: String = (0..4).filter_map(|_| chars.next()).collect();
-                            output.push_str(&format!("\\x{{{digits}}}"));
-                        }
-                        other => {
-                            output.push('\\');
-                            output.push(other);
-                        }
-                    },
+                    other => {
+                        output.push('\\');
+                        output.push(other);
+                    }
                 }
             }
             '[' if !in_class => {

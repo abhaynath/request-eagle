@@ -13,51 +13,23 @@ impl ResponseView {
         };
 
         let body = content.body().to_vec();
+        let file_name = content.file_name();
         let response = self.responses;
-        let directory = std::env::home_dir()
-            .map(|home| home.join("Downloads"))
-            .filter(|downloads| downloads.is_dir())
-            .or_else(std::env::home_dir)
-            .unwrap_or_default();
-        let path = cx.prompt_for_new_path(&directory, Some(&content.file_name()));
 
-        self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let path = match path.await {
-                Ok(Ok(Some(path))) => path,
-                Ok(Err(error)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.show_saved(
-                            response,
-                            Err(format!("Could not open the save dialog: {error}").into()),
-                            cx,
-                        );
-                    });
-                    return;
+        self.save_task = Some(crate::ui::save_file(
+            &file_name,
+            "Could not save the response",
+            window,
+            cx,
+            move || Ok(body),
+            move |this, saved, cx| {
+                // Report a save next to the response it saved, not a later one.
+                if this.responses == response {
+                    this.saved = Some(saved);
+                    cx.notify();
                 }
-                // The dialog was cancelled.
-                _ => return,
-            };
-
-            let written = cx
-                .background_executor()
-                .spawn(async move { std::fs::write(&path, body).map(|()| path) })
-                .await
-                .map_err(|error| format!("Could not save the response: {error}").into());
-            let _ = this.update(cx, |this, cx| this.show_saved(response, written, cx));
-        }));
-    }
-
-    /// Report a save next to the response it saved, not a later one.
-    fn show_saved(
-        &mut self,
-        response: u64,
-        saved: Result<std::path::PathBuf, SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.responses == response {
-            self.saved = Some(saved);
-            cx.notify();
-        }
+            },
+        ));
     }
 }
 
@@ -121,26 +93,25 @@ pub(super) fn url_file_name(url: &str) -> Option<String> {
 /// `filename*` form.
 fn disposition_file_name(value: &str) -> Option<String> {
     let parameters = disposition_parameters(value);
-
-    let encoded = parameters
-        .iter()
-        .find(|(name, _)| name == "filename*")
-        .and_then(|(_, value)| {
-            // charset'language'percent-encoded name
-            let (charset, rest) = value.split_once('\'')?;
-            let (_, name) = rest.split_once('\'')?;
-            charset
-                .eq_ignore_ascii_case("utf-8")
-                .then(|| percent_decode(name))
-        });
-    let plain = || {
+    let find = |key: &str| {
         parameters
             .iter()
-            .find(|(name, _)| name == "filename")
-            .map(|(_, value)| value.clone())
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
     };
+    let encoded = find("filename*").and_then(|value| {
+        // charset'language'percent-encoded name
+        let (charset, rest) = value.split_once('\'')?;
+        let (_, name) = rest.split_once('\'')?;
+        charset
+            .eq_ignore_ascii_case("utf-8")
+            .then(|| percent_decode(name))
+    });
 
-    encoded.or_else(plain).as_deref().and_then(file_name)
+    encoded
+        .as_deref()
+        .or_else(|| find("filename"))
+        .and_then(file_name)
 }
 
 /// A header's `name=value` parameters, with quoted values unquoted. Quoted

@@ -1,9 +1,7 @@
-#[cfg(feature = "ui")]
-use anyhow::Result;
-use anyhow::anyhow;
-#[cfg(feature = "ui")]
-use gpui_kit::{App, Task};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
+
+use crate::ProxyPreferences;
 
 /// Both fields belong in the encrypted secret, not in searchable item attributes.
 #[derive(Deserialize, Serialize)]
@@ -18,38 +16,18 @@ pub(crate) enum Secret {
     ProxyCredentials,
     CertificatePassphrase,
     /// An agent's environment variables, such as API keys.
+    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
     AgentEnvironment,
 }
 
-#[cfg(feature = "ui")]
-pub(crate) trait CredentialStore {
-    fn read(&self, secret: Secret, id: &str, cx: &App) -> Task<Result<Option<Vec<u8>>>>;
-    fn write(&self, secret: Secret, id: &str, value: &[u8], cx: &App) -> Task<Result<()>>;
-    fn delete(&self, secret: Secret, id: &str, cx: &App) -> Task<Result<()>>;
-}
-
-#[cfg(feature = "ui")]
-pub(crate) struct NativeCredentialStore;
-
-#[cfg(feature = "ui")]
-impl CredentialStore for NativeCredentialStore {
-    fn read(&self, secret: Secret, id: &str, cx: &App) -> Task<Result<Option<Vec<u8>>>> {
-        let id = id.to_owned();
-        cx.background_executor()
-            .spawn(async move { read(secret, &id).await })
-    }
-
-    fn write(&self, secret: Secret, id: &str, value: &[u8], cx: &App) -> Task<Result<()>> {
-        let id = id.to_owned();
-        let value = value.to_vec();
-        cx.background_executor()
-            .spawn(async move { write(secret, &id, &value).await })
-    }
-
-    fn delete(&self, secret: Secret, id: &str, cx: &App) -> Task<Result<()>> {
-        let id = id.to_owned();
-        cx.background_executor()
-            .spawn(async move { delete(secret, &id).await })
+impl Secret {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub(crate) fn account(self) -> &'static str {
+        match self {
+            Self::ProxyCredentials => "proxy",
+            Self::CertificatePassphrase => "certificate",
+            Self::AgentEnvironment => "agent-environment",
+        }
     }
 }
 
@@ -60,18 +38,41 @@ pub(crate) use crate::macos_credentials::{delete, read, write};
 #[cfg(windows)]
 pub(crate) use crate::windows_credentials::{delete, read, write};
 
+pub(crate) fn encode_proxy_credentials(proxy: &ProxyPreferences) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&ProxyCredentials {
+        username: proxy.username.clone(),
+        password: proxy.password.clone(),
+    })?)
+}
+
+pub(crate) fn decode_proxy_credentials(
+    secret: Option<Vec<u8>>,
+    recovery_hint: &str,
+) -> Result<ProxyCredentials> {
+    let secret = secret.ok_or_else(|| {
+        anyhow!("Saved proxy credentials are missing from the keyring{recovery_hint}")
+    })?;
+
+    serde_json::from_slice(&secret)
+        .map_err(|_| anyhow!("Saved proxy credentials could not be decoded{recovery_hint}"))
+}
+
+pub(crate) async fn read_passphrase(id: &str) -> Option<String> {
+    read(Secret::CertificatePassphrase, id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+}
+
 pub(crate) fn unavailable() -> anyhow::Error {
-    if cfg!(target_os = "linux") {
-        anyhow!(
-            "Could not access a Secret Service keyring. Start and unlock your provider (KeePassXC, GNOME Keyring, or KWallet) in this desktop session, then retry. KeePassXC requires Secret Service integration enabled. Credentials were not saved to a plaintext file."
-        )
+    let message = if cfg!(target_os = "linux") {
+        "Could not access a Secret Service keyring. Start and unlock your provider (KeePassXC, GNOME Keyring, or KWallet) in this desktop session, then retry. KeePassXC requires Secret Service integration enabled."
     } else if cfg!(windows) {
-        anyhow!(
-            "Could not access Windows Credential Manager. Check that your account may save credentials, then retry. Credentials were not saved to a plaintext file."
-        )
+        "Could not access Windows Credential Manager. Check that your account may save credentials, then retry."
     } else {
-        anyhow!(
-            "Could not access macOS Keychain. Unlock your login keychain and allow Request Eagle access, then retry. Credentials were not saved to a plaintext file."
-        )
-    }
+        "Could not access macOS Keychain. Unlock your login keychain and allow Request Eagle access, then retry."
+    };
+
+    anyhow!("{message} Credentials were not saved to a plaintext file.")
 }

@@ -1,16 +1,12 @@
 use std::collections::HashMap;
-use std::time::SystemTime;
 
 use gpui_kit::component::{
-    button::*,
-    clipboard::Clipboard,
-    input::{Editor, EditorState},
-    notification::Notification,
-    *,
+    button::*, clipboard::Clipboard, input::EditorState, notification::Notification, *,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
-use crate::variables::VariableScope;
+use crate::ui;
+use crate::variables::{VariableScope, VariablesVersion};
 
 /// A draft whose request a code snippet shows as a command: cURL for HTTP
 /// requests, grpcurl for gRPC calls.
@@ -87,7 +83,7 @@ pub(crate) fn toggle_button<D: SnippetDraft>(open: bool, cx: &mut Context<D>) ->
 
 /// Copies the request as a command, with the variables that resolve filled in.
 pub(crate) fn copy<D: SnippetDraft>(draft: &D, window: &mut Window, cx: &mut App) {
-    let command = draft.command(&variable_values(draft.variables(), cx).0, cx);
+    let command = draft.command(&draft.variables().read(cx).resolved_values(cx), cx);
     cx.write_to_clipboard(ClipboardItem::new_string(command));
     window.push_notification(
         Notification::success(format!("Copied the request as {}.", D::PROGRAM)),
@@ -206,7 +202,8 @@ pub(crate) struct CodeSnippet<D: SnippetDraft> {
 impl<D: SnippetDraft> CodeSnippet<D> {
     /// Opened from within an update of `draft`, which `entity` refers to.
     fn new(draft: &D, entity: &Entity<D>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let values = variable_values(draft.variables(), cx);
+        let scope = draft.variables().read(cx);
+        let values = (scope.resolved_values(cx), scope.version(cx));
         let command = draft.command(&values.0, cx);
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -251,11 +248,13 @@ impl<D: SnippetDraft> CodeSnippet<D> {
             return;
         };
         let draft = draft.read(cx);
+        let scope = draft.variables().read(cx);
 
         // Scripts in other tabs of the collection change session values, and
         // the environment files can change outside the app.
-        if variables_changed || variables_version(draft.variables(), cx) != self.values.1 {
-            self.values = variable_values(draft.variables(), cx);
+        let version = scope.version(cx);
+        if variables_changed || version != self.values.1 {
+            self.values = (scope.resolved_values(cx), version);
         }
 
         let command = draft.command(&self.values.0, cx);
@@ -268,30 +267,6 @@ impl<D: SnippetDraft> CodeSnippet<D> {
             cx.notify();
         }
     }
-}
-
-/// The session revision and the environment files' modification times.
-type VariablesVersion = (u64, Vec<Option<SystemTime>>);
-
-fn variables_version(variables: &Entity<VariableScope>, cx: &App) -> VariablesVersion {
-    let scope = variables.read(cx);
-    (scope.session.revision(), scope.file_versions(cx))
-}
-
-/// The values of the variables that resolve, and the version of their
-/// sources they were read at.
-fn variable_values(
-    variables: &Entity<VariableScope>,
-    cx: &App,
-) -> (HashMap<String, String>, VariablesVersion) {
-    let version = variables_version(variables, cx);
-    let scope = variables.read(cx);
-    // Without the environment files, session values still resolve.
-    let values = scope
-        .values(cx)
-        .unwrap_or_else(|_| scope.session.values(HashMap::new(), HashMap::new()));
-
-    (values, version)
 }
 
 impl<D: SnippetDraft> Render for CodeSnippet<D> {
@@ -319,7 +294,7 @@ impl<D: SnippetDraft> Render for CodeSnippet<D> {
                         .map(|draft| {
                             let draft = draft.read(cx);
                             draft
-                                .command(&variable_values(draft.variables(), cx).0, cx)
+                                .command(&draft.variables().read(cx).resolved_values(cx), cx)
                                 .into()
                         })
                         .unwrap_or_default()
@@ -385,18 +360,8 @@ impl<D: SnippetDraft> Render for CodeSnippet<D> {
                     .rounded(cx.theme().radius_tokens().lg)
                     .overflow_hidden()
                     .child(
-                        Editor::new(&self.editor)
-                            .h_full()
+                        ui::code_editor(&self.editor, cx)
                             .readonly(true)
-                            .appearance(false)
-                            .bordered(false)
-                            .bg(cx
-                                .theme()
-                                .highlight_theme
-                                .style
-                                .editor_background
-                                .unwrap_or_else(|| cx.theme().input_background()))
-                            .text_sm()
                             .aria_label(format!("{} command", D::PROGRAM)),
                     ),
             )

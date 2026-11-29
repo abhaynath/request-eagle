@@ -3,221 +3,57 @@ use indexmap::IndexMap;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use regex::Regex;
 
-use super::registry::{Args, Builtin, stringify};
+use super::registry::{Args, builtins, stringify};
 use crate::error::{Error, Result};
 use crate::value::{Frame, Value};
 
-pub(super) static FUNCTIONS: &[Builtin] = &[
-    builtin(
-        "string",
-        "$string(arg[, prettify])",
-        "Casts a value to a string; other values become JSON",
-        1,
-        2,
-        true,
-        string,
-    ),
-    builtin(
-        "length",
-        "$length(str)",
-        "The number of characters in a string",
-        1,
-        1,
-        true,
-        length,
-    ),
-    builtin(
-        "substring",
-        "$substring(str, start[, length])",
-        "Characters from start, which counts from the end when negative",
-        2,
-        3,
-        true,
-        substring,
-    ),
-    builtin(
-        "substringBefore",
-        "$substringBefore(str, chars)",
-        "The part before the first occurrence of chars",
-        2,
-        2,
-        true,
-        substring_before,
-    ),
-    builtin(
-        "substringAfter",
-        "$substringAfter(str, chars)",
-        "The part after the first occurrence of chars",
-        2,
-        2,
-        true,
-        substring_after,
-    ),
-    builtin(
-        "uppercase",
-        "$uppercase(str)",
-        "The string in upper case",
-        1,
-        1,
-        true,
-        uppercase,
-    ),
-    builtin(
-        "lowercase",
-        "$lowercase(str)",
-        "The string in lower case",
-        1,
-        1,
-        true,
-        lowercase,
-    ),
-    builtin(
-        "trim",
-        "$trim(str)",
-        "Removes surrounding whitespace and collapses the rest to single spaces",
-        1,
-        1,
-        true,
-        trim,
-    ),
-    builtin(
-        "pad",
-        "$pad(str, width[, char])",
-        "Pads to width on the right, or on the left when width is negative",
-        2,
-        3,
-        true,
-        pad,
-    ),
-    builtin(
-        "contains",
-        "$contains(str, pattern)",
-        "Whether the string contains the text or matches the regular expression",
-        2,
-        2,
-        true,
-        contains,
-    ),
-    builtin(
-        "split",
-        "$split(str, separator[, limit])",
-        "Splits a string by text or a regular expression",
-        2,
-        3,
-        true,
-        split,
-    ),
-    builtin(
-        "join",
-        "$join(array[, separator])",
-        "Joins an array of strings",
-        1,
-        2,
-        false,
-        join,
-    ),
-    builtin(
-        "match",
-        "$match(str, pattern[, limit])",
-        "Matches of a regular expression, with their index and groups",
-        2,
-        3,
-        true,
-        match_,
-    ),
-    builtin(
-        "replace",
-        "$replace(str, pattern, replacement[, limit])",
-        "Replaces text or regular expression matches; $1 refers to a group",
-        3,
-        4,
-        true,
-        replace,
-    ),
-    builtin(
-        "eval",
-        "$eval(expr[, context])",
-        "Evaluates an expression written in a string",
-        1,
-        2,
-        false,
-        eval,
-    ),
-    builtin(
-        "base64encode",
-        "$base64encode(str)",
-        "Encodes UTF-8 text as Base64",
-        1,
-        1,
-        true,
-        base64_encode,
-    ),
-    builtin(
-        "base64decode",
-        "$base64decode(str)",
-        "Decodes Base64 to UTF-8 text",
-        1,
-        1,
-        true,
-        base64_decode,
-    ),
-    builtin(
-        "encodeUrlComponent",
-        "$encodeUrlComponent(str)",
-        "Percent-encodes a URL component",
-        1,
-        1,
-        true,
-        encode_url_component,
-    ),
-    builtin(
-        "encodeUrl",
-        "$encodeUrl(str)",
-        "Percent-encodes a URL, keeping its reserved characters",
-        1,
-        1,
-        true,
-        encode_url,
-    ),
-    builtin(
-        "decodeUrlComponent",
-        "$decodeUrlComponent(str)",
-        "Decodes a percent-encoded URL component",
-        1,
-        1,
-        true,
-        decode_url_component,
-    ),
-    builtin(
-        "decodeUrl",
-        "$decodeUrl(str)",
-        "Decodes a percent-encoded URL",
-        1,
-        1,
-        true,
-        decode_url,
-    ),
-];
+builtins! {
+    "string" "(arg[, prettify])" [ctx "x", "b?"] => string,
+        "Casts a value to a string; other values become JSON";
+    "length" "(str)" [ctx] => |a| Ok(a.string(0)?.map_or(Value::Undefined, |s| Value::Number(s.chars().count() as f64))),
+        "The number of characters in a string";
+    "substring" "(str, start[, length])" [ctx "s", "n", "n?"] => substring,
+        "Characters from start, which counts from the end when negative";
+    "substringBefore" "(str, chars)" [ctx "s", "s"] => |a| substring_split(a, true),
+        "The part before the first occurrence of chars";
+    "substringAfter" "(str, chars)" [ctx "s", "s"] => |a| substring_split(a, false),
+        "The part after the first occurrence of chars";
+    "uppercase" "(str)" [ctx] => |a| map_string(a, str::to_uppercase), "The string in upper case";
+    "lowercase" "(str)" [ctx] => |a| map_string(a, str::to_lowercase), "The string in lower case";
+    "trim" "(str)" [ctx] => |a| map_string(a, |s| {
+        s.split([' ', '\t', '\n', '\r']).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+    }), "Removes surrounding whitespace and collapses the rest to single spaces";
+    "pad" "(str, width[, char])" [ctx "s", "n", "s?"] => pad,
+        "Pads to width on the right, or on the left when width is negative";
+    "contains" "(str, pattern)" [ctx "s", "sf"] => contains,
+        "Whether the string contains the text or matches the regular expression";
+    "split" "(str, separator[, limit])" [ctx "s", "sf", "n?"] => split,
+        "Splits a string by text or a regular expression";
+    "join" "(array[, separator])" [1..=2] => join, "Joins an array of strings";
+    "match" "(str, pattern[, limit])" [ctx "s", "sf", "n?"] => match_,
+        "Matches of a regular expression, with their index and groups";
+    "replace" "(str, pattern, replacement[, limit])" [ctx "s", "sf", "sf", "n?"] => replace,
+        "Replaces text or regular expression matches; $1 refers to a group";
+    "eval" "(expr[, context])" [1..=2] => eval, "Evaluates an expression written in a string";
+    "base64encode" "(str)" [ctx] => |a| map_string(a, |s| STANDARD.encode(s)),
+        "Encodes UTF-8 text as Base64";
+    "base64decode" "(str)" [ctx] => base64_decode, "Decodes Base64 to UTF-8 text";
+    "encodeUrlComponent" "(str)" [ctx] => |a| map_string(a, |s| utf8_percent_encode(s, COMPONENT).to_string()),
+        "Percent-encodes a URL component";
+    "encodeUrl" "(str)" [ctx] => |a| map_string(a, |s| utf8_percent_encode(s, URL).to_string()),
+        "Percent-encodes a URL, keeping its reserved characters";
+    "decodeUrlComponent" "(str)" [ctx] => |a| decode_url(a, false),
+        "Decodes a percent-encoded URL component";
+    "decodeUrl" "(str)" [ctx] => |a| decode_url(a, true), "Decodes a percent-encoded URL";
+}
 
-#[allow(clippy::too_many_arguments)]
-pub(super) const fn builtin(
-    name: &'static str,
-    signature: &'static str,
-    description: &'static str,
-    min: usize,
-    max: usize,
-    context: bool,
-    implementation: for<'a, 'e> fn(&Args<'a, 'e>) -> Result<Value<'a>>,
-) -> Builtin {
-    Builtin {
-        name,
-        signature,
-        description,
-        min,
-        max,
-        context,
-        implementation,
-    }
+fn map_string<'a>(
+    args: &Args<'a, '_>,
+    transform: impl FnOnce(&str) -> String,
+) -> Result<Value<'a>> {
+    Ok(args
+        .string(0)?
+        .map_or(Value::Undefined, |text| Value::string(transform(text))))
 }
 
 fn string<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -226,17 +62,7 @@ fn string<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
         return Ok(Value::Undefined);
     }
     let pretty = args.boolean(1)?.unwrap_or(false);
-
-    stringify(&value, pretty)
-        .map(Value::string)
-        .map_err(|error| error.or_at(args.position))
-}
-
-fn length<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(match args.string(0)? {
-        Some(text) => Value::Number(text.chars().count() as f64),
-        None => Value::Undefined,
-    })
+    stringify(&value, pretty).map(Value::string)
 }
 
 fn substring<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -282,51 +108,23 @@ fn substring<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     ))
 }
 
-fn substring_before<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
+fn substring_split<'a>(args: &Args<'a, '_>, before: bool) -> Result<Value<'a>> {
     let Some(text) = args.string(0)? else {
         return Ok(Value::Undefined);
     };
     let chars = args.string(1)?.ok_or_else(|| args.mismatch(1))?;
-
-    Ok(Value::string(match text.find(chars) {
-        Some(index) => &text[..index],
+    let part = match text.split_once(chars) {
+        Some((head, tail)) => {
+            if before {
+                head
+            } else {
+                tail
+            }
+        }
         None => text,
-    }))
-}
-
-fn substring_after<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    let Some(text) = args.string(0)? else {
-        return Ok(Value::Undefined);
     };
-    let chars = args.string(1)?.ok_or_else(|| args.mismatch(1))?;
 
-    Ok(Value::string(match text.find(chars) {
-        Some(index) => &text[index + chars.len()..],
-        None => text,
-    }))
-}
-
-fn uppercase<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args
-        .string(0)?
-        .map_or(Value::Undefined, |text| Value::string(text.to_uppercase())))
-}
-
-fn lowercase<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args
-        .string(0)?
-        .map_or(Value::Undefined, |text| Value::string(text.to_lowercase())))
-}
-
-fn trim<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args.string(0)?.map_or(Value::Undefined, |text| {
-        Value::string(
-            text.split([' ', '\t', '\n', '\r'])
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
-    }))
+    Ok(Value::string(part))
 }
 
 fn pad<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -352,13 +150,13 @@ fn pad<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
 
 /// A string or regular expression argument.
 enum Pattern<'r> {
-    Text(String),
+    Text(&'r str),
     Regex(&'r Regex),
 }
 
 fn pattern<'r>(args: &'r Args<'_, '_>, index: usize) -> Result<Pattern<'r>> {
     match args.values.get(index) {
-        Some(Value::String(text)) => Ok(Pattern::Text(text.as_str().to_owned())),
+        Some(Value::String(text)) => Ok(Pattern::Text(text.as_str())),
         Some(Value::Regex(regex)) => Ok(Pattern::Regex(regex)),
         _ => Err(args.mismatch(index)),
     }
@@ -370,7 +168,7 @@ fn contains<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     };
 
     Ok(Value::Bool(match pattern(args, 1)? {
-        Pattern::Text(token) => text.contains(&token),
+        Pattern::Text(token) => text.contains(token),
         Pattern::Regex(regex) => regex.is_match(text),
     }))
 }
@@ -395,17 +193,21 @@ fn split<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     };
     let limit = limit(args, 2, "D3020")?;
 
-    let parts: Vec<String> = match pattern(args, 1)? {
-        Pattern::Text(separator) if separator.is_empty() => {
-            text.chars().map(String::from).collect()
-        }
-        Pattern::Text(separator) => text.split(separator.as_str()).map(str::to_owned).collect(),
-        Pattern::Regex(regex) => regex.split(text).map(str::to_owned).collect(),
+    let parts = match pattern(args, 1)? {
+        Pattern::Text("") => text
+            .chars()
+            .take(limit)
+            .map(|ch| Value::string(ch.to_string()))
+            .collect(),
+        Pattern::Text(separator) => text
+            .split(separator)
+            .take(limit)
+            .map(Value::string)
+            .collect(),
+        Pattern::Regex(regex) => regex.split(text).take(limit).map(Value::string).collect(),
     };
 
-    Ok(Value::array(
-        parts.into_iter().take(limit).map(Value::string).collect(),
-    ))
+    Ok(Value::array(parts))
 }
 
 fn join<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -416,12 +218,13 @@ fn join<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
 
     let texts = items
         .iter()
-        .map(|item| match item {
-            Value::String(text) => Ok(text.as_str().to_owned()),
-            _ => Err(args.error(
-                "T0412",
-                "Argument 1 of function \"join\" must be an array of strings",
-            )),
+        .map(|item| {
+            item.as_str().ok_or_else(|| {
+                args.error(
+                    "T0412",
+                    "Argument 1 of function \"join\" must be an array of strings",
+                )
+            })
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -437,14 +240,14 @@ fn match_object<'a>(text: &str, captures: &regex::Captures) -> Value<'a> {
         .map(|group| Value::string(group.map_or("", |group| group.as_str())))
         .collect();
 
-    let mut object = IndexMap::new();
-    object.insert("match".to_owned(), Value::string(whole.as_str()));
-    object.insert(
-        "index".to_owned(),
-        Value::Number(text[..whole.start()].chars().count() as f64),
-    );
-    object.insert("groups".to_owned(), Value::array(groups));
-    Value::object(object)
+    Value::object(IndexMap::from([
+        ("match".to_owned(), Value::string(whole.as_str())),
+        (
+            "index".to_owned(),
+            Value::Number(text[..whole.start()].chars().count() as f64),
+        ),
+        ("groups".to_owned(), Value::array(groups)),
+    ]))
 }
 
 fn match_<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
@@ -497,33 +300,20 @@ fn replace<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     let replacement = args.get(2);
     let limit = limit(args, 3, "D3011")?;
 
-    if let Pattern::Text(token) = &pattern
-        && token.is_empty()
-    {
-        return Err(args.error(
+    match pattern {
+        Pattern::Text("") => Err(args.error(
             "D3010",
             "Second argument of replace function cannot be an empty string",
-        ));
-    }
-
-    match pattern {
+        )),
         Pattern::Text(token) => {
             let Value::String(replacement) = &replacement else {
                 return Err(args.mismatch(2));
             };
-            let mut result = String::new();
-            let mut rest = text;
-            let mut count = 0;
-            while count < limit
-                && let Some(index) = rest.find(&token)
-            {
-                result.push_str(&rest[..index]);
-                result.push_str(replacement.as_str());
-                rest = &rest[index + token.len()..];
-                count += 1;
-            }
-            result.push_str(rest);
-            Ok(Value::string(result))
+            Ok(Value::string(text.replacen(
+                token,
+                replacement.as_str(),
+                limit,
+            )))
         }
         Pattern::Regex(regex) => {
             let mut result = String::new();
@@ -576,8 +366,7 @@ fn expand(template: &str, captures: &regex::Captures, result: &mut String) {
                 result.push('$');
             }
             Some((start, digit)) if digit.is_ascii_digit() => {
-                let start = *start;
-                let digits: String = template[start..]
+                let digits: String = template[*start..]
                     .chars()
                     .take_while(char::is_ascii_digit)
                     .collect();
@@ -636,29 +425,6 @@ fn eval<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
         })
 }
 
-/// A value that owns its data, built from JSON.
-pub(crate) fn owned<'a>(json: &serde_json::Value) -> Value<'a> {
-    match json {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(value) => Value::Bool(*value),
-        serde_json::Value::Number(number) => Value::Number(number.as_f64().unwrap_or(f64::NAN)),
-        serde_json::Value::String(text) => Value::string(text.as_str()),
-        serde_json::Value::Array(items) => Value::array(items.iter().map(owned).collect()),
-        serde_json::Value::Object(object) => Value::object(
-            object
-                .iter()
-                .map(|(key, value)| (key.clone(), owned(value)))
-                .collect(),
-        ),
-    }
-}
-
-fn base64_encode<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args.string(0)?.map_or(Value::Undefined, |text| {
-        Value::string(STANDARD.encode(text))
-    }))
-}
-
 fn base64_decode<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
     let Some(text) = args.string(0)? else {
         return Ok(Value::Undefined);
@@ -696,54 +462,37 @@ const URL: &AsciiSet = &COMPONENT
     .remove(b'$')
     .remove(b'#');
 
-fn encode_url_component<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args.string(0)?.map_or(Value::Undefined, |text| {
-        Value::string(utf8_percent_encode(text, COMPONENT).to_string())
-    }))
-}
-
-fn encode_url<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    Ok(args.string(0)?.map_or(Value::Undefined, |text| {
-        Value::string(utf8_percent_encode(text, URL).to_string())
-    }))
-}
-
-fn decode_url_component<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
+fn decode_url<'a>(args: &Args<'a, '_>, keep_reserved: bool) -> Result<Value<'a>> {
     let Some(text) = args.string(0)? else {
         return Ok(Value::Undefined);
     };
 
-    percent_decode_str(text)
-        .decode_utf8()
-        .map(|text| Value::string(text.into_owned()))
-        .map_err(|_| args.error("D3140", "Malformed URL passed to $decodeUrlComponent()"))
-}
-
-fn decode_url<'a>(args: &Args<'a, '_>) -> Result<Value<'a>> {
-    let Some(text) = args.string(0)? else {
-        return Ok(Value::Undefined);
-    };
-
-    // Escapes of reserved characters stay escaped, as decodeURI leaves them.
-    let mut kept = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find('%') {
-        kept.push_str(&rest[..index]);
-        let escape = rest.get(index..index + 3).unwrap_or(&rest[index..]);
-        let reserved = u8::from_str_radix(escape.get(1..).unwrap_or_default(), 16)
-            .ok()
-            .filter(|byte| b";/?:@&=+$,#".contains(byte));
-        if reserved.is_some() {
-            kept.push_str(&escape.replace('%', "%25"));
-        } else {
-            kept.push_str(escape);
+    let input = if keep_reserved {
+        // Escapes of reserved characters stay escaped, as decodeURI leaves them.
+        let mut kept = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(index) = rest.find('%') {
+            kept.push_str(&rest[..index]);
+            let escape = rest.get(index..index + 3).unwrap_or(&rest[index..]);
+            let reserved = u8::from_str_radix(escape.get(1..).unwrap_or_default(), 16)
+                .ok()
+                .is_some_and(|byte| b";/?:@&=+$,#".contains(&byte));
+            if reserved {
+                kept.push_str("%25");
+                kept.push_str(&escape[1..]);
+            } else {
+                kept.push_str(escape);
+            }
+            rest = &rest[index + escape.len()..];
         }
-        rest = &rest[index + escape.len()..];
-    }
-    kept.push_str(rest);
+        kept.push_str(rest);
+        std::borrow::Cow::Owned(kept)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
 
-    percent_decode_str(&kept)
+    percent_decode_str(&input)
         .decode_utf8()
         .map(|text| Value::string(text.into_owned()))
-        .map_err(|_| args.error("D3140", "Malformed URL passed to $decodeUrl()"))
+        .map_err(|_| args.error("D3140", format!("Malformed URL passed to ${}()", args.name)))
 }

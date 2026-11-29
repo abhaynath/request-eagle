@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui_kit::base::{SelectableText, Tab, Tabs};
+use gpui_kit::base::{SelectableText, Tabs};
 use gpui_kit::component::{
     alert::Alert, button::*, progress::Progress, scroll::Scrollbar, tag::Tag, tooltip::Tooltip, *,
 };
@@ -10,8 +10,9 @@ use request_eagle_theme::method_label;
 use super::detail::empty_state;
 use super::run::{Outcome, RunRequest, RunResult, count_label, duration_label, failure_summary};
 use super::runner::{CollectionRunner, Run, RunStatus};
-use super::setup::wrapped_tooltip;
-use crate::response_view::{badge, log_line, status_color};
+use super::setup::{svg_icon, wrapped_tooltip};
+use crate::response_view::{ResponseView, badge, log_line, status_color};
+use crate::ui;
 
 /// Which results the list shows, as Postman's result tabs choose them.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -55,7 +56,8 @@ enum ResultRow {
     Note(usize),
 }
 
-/// The rows of the results list for the chosen filter.
+/// The rows of the results list for the chosen filter, and the selected
+/// result's detail view.
 pub(super) struct ResultsState {
     pub filter: ResultFilter,
     rows: Vec<ResultRow>,
@@ -64,6 +66,11 @@ pub(super) struct ResultsState {
     iteration: Option<usize>,
     list: ListState,
     pub selected: Option<usize>,
+    pub detail: Option<Entity<ResponseView>>,
+    pub detail_task: Option<Task<()>>,
+    /// Whether a result without a kept response shows its console rather
+    /// than its tests.
+    pub detail_console: bool,
 }
 
 impl Default for ResultsState {
@@ -76,19 +83,28 @@ impl Default for ResultsState {
             // rows measures the next ones, so the list can scroll to its end.
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             selected: None,
+            detail: None,
+            detail_task: None,
+            detail_console: false,
         }
     }
 }
 
 impl ResultsState {
+    pub fn clear_detail(&mut self) {
+        self.selected = None;
+        self.detail = None;
+        self.detail_task = None;
+    }
+
     /// Add the rows of the run's result at `index`.
     fn add(&mut self, run: &Run, index: usize) {
         let result = &run.results[index];
         // Why an iteration ended early follows the result that ended it.
         // Notes are kept in the order of their results.
-        let notes = run.notes.partition_point(|(after, _)| *after < index)
-            ..run.notes.partition_point(|(after, _)| *after <= index);
-        let notes = notes.map(ResultRow::Note);
+        let notes = (run.notes.partition_point(|(after, _)| *after < index)
+            ..run.notes.partition_point(|(after, _)| *after <= index))
+            .map(ResultRow::Note);
 
         if self.filter == ResultFilter::Console {
             for (report_index, report) in result.scripts.iter().enumerate() {
@@ -141,14 +157,14 @@ pub(super) fn request_title(
         [first, .., last] if folders.len() > 2 => vec![first.clone(), "…".into(), last.clone()],
         folders => folders.to_vec(),
     };
-    let path = folders
+    let path: SharedString = folders
         .iter()
         .chain([&request.name])
-        .map(ToString::to_string)
+        .map(|part| part.as_str())
         .collect::<Vec<_>>()
-        .join(" › ");
+        .join(" › ")
+        .into();
     let long = folders.len() > 2 || path.chars().count() > 48;
-    let path = SharedString::from(path);
 
     // Each folder keeps its space after it, so folders that give way
     // leave none behind.
@@ -193,13 +209,8 @@ pub(super) fn request_title(
 impl CollectionRunner {
     /// Show the run's results for the chosen filter from the start.
     pub(super) fn reset_results(&mut self, cx: &mut Context<Self>) {
-        let filter = self.results.filter;
-        let selected = self.results.selected;
-        self.results = ResultsState {
-            filter,
-            selected,
-            ..Default::default()
-        };
+        self.results.rows.clear();
+        self.results.iteration = None;
 
         if let Some(run) = &self.run {
             for index in 0..run.results.len() {
@@ -235,11 +246,7 @@ impl CollectionRunner {
         }
     }
 
-    pub(super) fn results_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(run) = &self.run else {
-            return div().into_any_element();
-        };
-
+    pub(super) fn results_page(&self, run: &Run, cx: &Context<Self>) -> AnyElement {
         v_flex()
             .debug_selector(|| "runner-results".into())
             .size_full()
@@ -266,270 +273,213 @@ impl CollectionRunner {
             .into_any_element()
     }
 
-    fn results_header(&self, run: &Run, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn results_header(&self, run: &Run, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let today = run.started_at.date_naive() == chrono::Local::now().date_naive();
-        let ran = if today {
+        let ran = if run.started_at.date_naive() == chrono::Local::now().date_naive() {
             format!("Ran today at {}", run.started_at.format("%H:%M:%S"))
         } else {
             format!("Ran on {}", run.started_at.format("%B %-d at %H:%M:%S"))
         };
         // Outlined tags keep their text readable in every theme.
         let status = match run.status {
-            RunStatus::Running => Some(Tag::info().outline().child("Running")),
-            RunStatus::Paused => Some(Tag::warning().outline().child("Paused")),
-            RunStatus::Stopped => Some(Tag::secondary().outline().child("Stopped")),
-            RunStatus::Complete if run.totals.errors > 0 => {
-                Some(Tag::danger().outline().child("Error"))
-            }
+            RunStatus::Running => Some((Tag::info(), "Running")),
+            RunStatus::Paused => Some((Tag::warning(), "Paused")),
+            RunStatus::Stopped => Some((Tag::secondary(), "Stopped")),
+            RunStatus::Complete if run.totals.errors > 0 => Some((Tag::danger(), "Error")),
             RunStatus::Complete => None,
         };
-        let active = run.is_active();
         let sending = run
             .in_flight()
             .filter(|_| run.status == RunStatus::Running)
             .map(|request| request.name.clone());
-        let export_error = self.exported.clone().and_then(|exported| exported.err());
+        let export_error = self
+            .exported
+            .as_ref()
+            .and_then(|exported| exported.as_ref().err())
+            .cloned();
+
+        // The buttons move under the title rather than squeeze it out of a narrow pane.
+        let title_row = h_flex()
+            .min_h_10()
+            .flex_wrap()
+            .gap_x_2()
+            .gap_y_1()
+            .child(
+                h_flex()
+                    .flex_grow(1.)
+                    .flex_basis(rems(12.))
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "run-results-title".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{} — Run results", self.title())),
+                    )
+                    .when_some(status, |title, (tag, label)| {
+                        title.child(
+                            div()
+                                .debug_selector(|| "run-status".into())
+                                .flex_none()
+                                .child(tag.outline().small().child(label)),
+                        )
+                    }),
+            )
+            .child(self.header_actions(run, cx));
+
+        let subtitle = h_flex()
+            .min_w_0()
+            .gap_1()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(div().flex_none().child(ran))
+            .when(run.is_active(), |line| {
+                line.child("·").child(div().flex_none().child(format!(
+                    "Iteration {} of {}",
+                    count_label(run.current_iteration() + 1),
+                    count_label(run.iterations)
+                )))
+            })
+            .when_some(sending, |line, name| {
+                line.child("·").child(
+                    div()
+                        .debug_selector(|| "run-sending".into())
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Sending “{name}”…")),
+                )
+            })
+            .when(run.status == RunStatus::Stopped, |line| {
+                line.child("·").child(
+                    div()
+                        .debug_selector(|| "run-stopped".into())
+                        .flex_none()
+                        .child(format!(
+                            "Stopped after {} of {} requests",
+                            count_label(run.results.len()),
+                            count_label(run.planned().max(run.results.len()))
+                        )),
+                )
+            })
+            .when_some(export_error, |line, error| {
+                line.child("·").child(
+                    div()
+                        .debug_selector(|| "run-export-error".into())
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.danger)
+                        .child(error),
+                )
+            });
+
+        let missing = (!run.missing.is_empty()).then(|| {
+            let message = match run.missing.as_slice() {
+                [name] => format!("“{name}” is no longer saved, so it did not run."),
+                names => format!(
+                    "{} requests are no longer saved, so they did not run: {}.",
+                    names.len(),
+                    names.join(", ")
+                ),
+            };
+            div()
+                .debug_selector(|| "run-missing".into())
+                .pt_1()
+                .child(Alert::warning("run-missing", message).small())
+        });
 
         v_flex()
             .flex_none()
             .gap_1()
-            .child(
-                // The buttons move under the title rather than squeeze it
-                // out of a narrow pane.
-                h_flex()
-                    .min_h_10()
-                    .flex_wrap()
-                    .gap_x_2()
-                    .gap_y_1()
-                    .child(
-                        h_flex()
-                            .flex_grow(1.)
-                            .flex_basis(rems(12.))
-                            .min_w_0()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .debug_selector(|| "run-results-title".into())
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("{} — Run results", self.title())),
-                            )
-                            .when_some(status, |title, status| {
-                                title.child(
-                                    div()
-                                        .debug_selector(|| "run-status".into())
-                                        .flex_none()
-                                        .child(status.small()),
-                                )
-                            }),
-                    )
-                    .child(self.header_actions(run, cx)),
-            )
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(div().flex_none().child(ran))
-                    .when(active, |line| {
-                        line.child("·").child(div().flex_none().child(format!(
-                            "Iteration {} of {}",
-                            count_label(run.current_iteration() + 1),
-                            count_label(run.iterations)
-                        )))
-                    })
-                    .when_some(sending, |line, name| {
-                        line.child("·").child(
-                            div()
-                                .debug_selector(|| "run-sending".into())
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("Sending “{name}”…")),
-                        )
-                    })
-                    .when(run.status == RunStatus::Stopped, |line| {
-                        line.child("·").child(
-                            div()
-                                .debug_selector(|| "run-stopped".into())
-                                .flex_none()
-                                .child(format!(
-                                    "Stopped after {} of {} requests",
-                                    count_label(run.results.len()),
-                                    count_label(run.planned().max(run.results.len()))
-                                )),
-                        )
-                    })
-                    .when_some(export_error, |line, error| {
-                        line.child("·").child(
-                            div()
-                                .debug_selector(|| "run-export-error".into())
-                                .min_w_0()
-                                .truncate()
-                                .text_color(theme.danger)
-                                .child(error),
-                        )
-                    }),
-            )
-            .when(!run.missing.is_empty(), |header| {
-                header.child(
-                    div().debug_selector(|| "run-missing".into()).pt_1().child(
-                        Alert::warning(
-                            "run-missing",
-                            match run.missing.as_slice() {
-                                [name] => {
-                                    format!("“{name}” is no longer saved, so it did not run.")
-                                }
-                                names => format!(
-                                    "{} requests are no longer saved, so they did not run: {}.",
-                                    names.len(),
-                                    names.join(", ")
-                                ),
-                            },
-                        )
-                        .small(),
-                    ),
-                )
-            })
+            .child(title_row)
+            .child(subtitle)
+            .children(missing)
     }
 
     /// Pause and Stop while the run goes on. Once it ends, the saved
     /// results, and running, changing or exporting the run.
     fn header_actions(&self, run: &Run, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let active = run.is_active();
-        let paused = run.status == RunStatus::Paused;
-        let saved = self
-            .exported
-            .clone()
-            .and_then(|exported| exported.ok())
-            .filter(|_| !active);
+        let row = h_flex().flex_none().gap_2();
 
-        h_flex()
-            .flex_none()
-            .gap_2()
-            .when(active, |row| {
-                row.child(
-                    Button::new("pause-run")
-                        .debug_selector(|| "pause-run".into())
-                        .ghost()
-                        .small()
-                        .flex_none()
-                        .icon(if paused {
-                            IconName::Play
-                        } else {
-                            IconName::Pause
-                        })
-                        .label(if paused { "Resume" } else { "Pause" })
-                        .on_click(cx.listener(move |this, _, window, cx| {
+        if run.is_active() {
+            let paused = run.status == RunStatus::Paused;
+            let (icon, label) = if paused {
+                (IconName::Play, "Resume")
+            } else {
+                (IconName::Pause, "Pause")
+            };
+
+            return row
+                .child(
+                    action_button("pause-run", icon, label).on_click(cx.listener(
+                        move |this, _, window, cx| {
                             if paused {
                                 this.resume(window, cx);
                             } else {
                                 this.pause(cx);
                             }
-                        })),
+                        },
+                    )),
                 )
                 .child(
-                    Button::new("stop-run")
-                        .debug_selector(|| "stop-run".into())
-                        .ghost()
-                        .small()
-                        .flex_none()
-                        .icon(Icon::default().path("icons/square.svg"))
-                        .label("Stop")
+                    action_button("stop-run", svg_icon("icons/square.svg"), "Stop")
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                )
-            })
-            .when_some(saved, |row, path| {
-                row.child(
-                    Button::new("run-exported")
-                        .debug_selector(|| "run-exported".into())
-                        .ghost()
-                        .small()
-                        .min_w_0()
-                        .max_w(rems(18.))
-                        .icon(IconName::Check)
-                        .label(format!(
-                            "Saved {}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ))
-                        .tooltip("Show in folder")
-                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                )
-            })
-            .when(!active, |row| {
-                row.child(
-                    Button::new("run-again")
-                        .debug_selector(|| "run-again".into())
-                        .primary()
-                        .small()
-                        .flex_none()
-                        .icon(Icon::default().path("icons/square-play.svg"))
-                        .label("Run Again")
-                        .loading(self.preparing.is_some())
-                        .disabled(self.preparing.is_some())
-                        .on_click(cx.listener(|this, _, window, cx| this.run_again(window, cx))),
-                )
-                .child(
-                    Button::new("new-run")
-                        .debug_selector(|| "new-run".into())
-                        .ghost()
-                        .small()
-                        .flex_none()
-                        .icon(IconName::Plus)
-                        .label("New Run")
-                        .tooltip("Change the run configuration")
-                        .on_click(cx.listener(|this, _, _, cx| this.new_run(cx))),
-                )
-                .child(
-                    Button::new("export-results")
-                        .debug_selector(|| "export-results".into())
-                        .ghost()
-                        .small()
-                        .flex_none()
-                        .icon(Icon::default().path("icons/download.svg"))
-                        .label("Export Results")
-                        .tooltip("Save the results as JSON")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.export_results(window, cx)),
-                        ),
-                )
-            })
+                );
+        }
+
+        let saved = self
+            .exported
+            .as_ref()
+            .and_then(|exported| exported.as_ref().ok())
+            .cloned();
+        let preparing = self.preparing.is_some();
+
+        row.when_some(saved, |row, path| {
+            row.child(
+                ui::saved_file_button("run-exported", path)
+                    .max_w(rems(18.))
+                    .icon(IconName::Check),
+            )
+        })
+        .child(
+            action_button("run-again", svg_icon("icons/square-play.svg"), "Run Again")
+                .primary()
+                .loading(preparing)
+                .disabled(preparing)
+                .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+        )
+        .child(
+            action_button("new-run", IconName::Plus, "New Run")
+                .tooltip("Change the run configuration")
+                .on_click(cx.listener(|this, _, _, cx| this.new_run(cx))),
+        )
+        .child(
+            action_button(
+                "export-results",
+                svg_icon("icons/download.svg"),
+                "Export Results",
+            )
+            .tooltip("Save the results as JSON")
+            .on_click(cx.listener(|this, _, window, cx| this.export_results(window, cx))),
+        )
     }
 
-    fn filters(&self, run: &Run, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn filters(&self, run: &Run, cx: &Context<Self>) -> impl IntoElement + use<> {
+        use ResultFilter::*;
+
         let theme = cx.theme();
         let totals = &run.totals;
+        let (success, danger) = (Some(theme.success), Some(theme.danger));
         // Each tab counts the rows it lists.
         let filters = [
-            (ResultFilter::All, "All", run.results.len(), None),
-            (
-                ResultFilter::Passed,
-                "Passed",
-                totals.passing_requests,
-                Some(theme.success),
-            ),
-            (
-                ResultFilter::Failed,
-                "Failed",
-                totals.failing_requests,
-                Some(theme.danger),
-            ),
-            (ResultFilter::Skipped, "Skipped", totals.skipped, None),
-            (
-                ResultFilter::Errors,
-                "Errors",
-                totals.errors,
-                Some(theme.danger),
-            ),
-            (
-                ResultFilter::Console,
-                "Console log",
-                totals.logs + run.notes.len(),
-                None,
-            ),
+            (All, "All", run.results.len(), None),
+            (Passed, "Passed", totals.passing_requests, success),
+            (Failed, "Failed", totals.failing_requests, danger),
+            (Skipped, "Skipped", totals.skipped, None),
+            (Errors, "Errors", totals.errors, danger),
+            (Console, "Console log", totals.logs + run.notes.len(), None),
         ];
 
         Tabs::new("run-result-filters")
@@ -541,98 +491,34 @@ impl CollectionRunner {
             .border_b_1()
             .border_color(theme.border)
             .children(filters.into_iter().map(|(filter, label, count, color)| {
-                let selected = self.results.filter == filter;
+                let count_color = color
+                    .filter(|_| count > 0)
+                    .unwrap_or(theme.muted_foreground);
 
-                Tab::new(label)
+                ui::section_tab(label, self.results.filter == filter, cx)
                     .debug_selector(move || format!("run-filter-{label}"))
-                    .selected(selected)
-                    .accessibility_label(label)
-                    .flex_none()
-                    .h_8()
-                    .px_2()
-                    .gap_1()
-                    .rounded(theme.radius_tokens().md)
-                    .text_color(theme.muted_foreground)
-                    .hover(|tab| tab.bg(theme.muted))
-                    .when(selected, |tab| {
-                        tab.bg(theme.muted).text_color(theme.foreground)
-                    })
-                    .child(label)
-                    .child(
-                        div()
-                            .text_color(match color {
-                                Some(color) if count > 0 => color,
-                                _ => theme.muted_foreground,
-                            })
-                            .child(count_label(count)),
-                    )
+                    .child(div().text_color(count_color).child(count_label(count)))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_filter(filter, cx)))
             }))
     }
 
-    fn result_list(&self, run: &Run, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let empty = if !self.results.rows.is_empty() {
-            None
-        } else if run.results.is_empty() && run.is_active() {
-            Some(empty_state(
-                Icon::new(IconName::Loader)
-                    .text_color(theme.muted_foreground)
-                    .with_animation(
-                        "run-first-request",
-                        Animation::new(std::time::Duration::from_secs(1)).repeat(),
-                        |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-                    ),
-                "Sending the first request",
-                run.in_flight().map(|request| request.name.clone()),
-            ))
-        } else if run.results.is_empty() {
-            Some(empty_state(
-                Icon::new(IconName::Inbox).text_color(theme.muted_foreground),
-                "No results",
-                Some("The run stopped before a request finished.".into()),
-            ))
-        } else {
-            let (icon, title, description): (IconName, &str, Option<&str>) = match self
-                .results
-                .filter
-            {
-                ResultFilter::All => (IconName::Inbox, "No results", None),
-                ResultFilter::Passed => (IconName::Inbox, "No tests passed", None),
-                ResultFilter::Failed => (IconName::CircleCheck, "No tests failed", None),
-                ResultFilter::Skipped => (IconName::CircleCheck, "No requests were skipped", None),
-                ResultFilter::Errors => (IconName::CircleCheck, "No errors", None),
-                ResultFilter::Console => (
-                    IconName::Inbox,
-                    "Nothing was logged",
-                    Some("Use console.log() in your scripts to see output here."),
-                ),
-            };
-            Some(empty_state(
-                Icon::new(icon).text_color(theme.muted_foreground),
-                title,
-                description.map(SharedString::from),
-            ))
-        };
-
+    fn result_list(&self, run: &Run, cx: &Context<Self>) -> impl IntoElement + use<> {
         div()
             .debug_selector(|| "run-result-list".into())
             .relative()
             .flex()
             .h_full()
             .min_w_0()
-            .map(|pane| {
-                if self.results.selected.is_some() {
-                    pane.w(relative(0.45)).flex_none()
-                } else {
-                    pane.flex_1()
-                }
+            .map(|pane| match self.results.selected {
+                Some(_) => pane.w(relative(0.45)).flex_none(),
+                None => pane.flex_1(),
             })
-            .map(|pane| match empty {
-                Some(empty) => pane.child(empty),
-                // The right padding keeps the badges clear of the scrollbar.
-                None => pane
-                    .child(
+            .map(|pane| {
+                if self.results.rows.is_empty() {
+                    pane.child(empty_results(run, self.results.filter, cx))
+                } else {
+                    // The right padding keeps the badges clear of the scrollbar.
+                    pane.child(
                         list(
                             self.results.list.clone(),
                             cx.processor(|this, index: usize, _, cx| this.result_row(index, cx)),
@@ -641,7 +527,8 @@ impl CollectionRunner {
                         .pt_1()
                         .pr_3(),
                     )
-                    .child(Scrollbar::vertical(&self.results.list)),
+                    .child(Scrollbar::vertical(&self.results.list))
+                }
             })
     }
 
@@ -713,19 +600,15 @@ impl CollectionRunner {
         &self,
         run: &Run,
         index: usize,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let result = &run.results[index];
         let request = &run.requests[result.position.index];
         let filter = self.results.filter;
         let selected = self.results.selected == Some(index);
-        let passed = result.tests().filter(|test| test.error.is_none()).count();
-        let failed = result.tests().filter(|test| test.error.is_some()).count();
-        let url = result
-            .url
-            .clone()
-            .unwrap_or_else(|| request.request.path.clone());
+        let (passed, failed) = result.test_counts();
+        let url = result.url(request).to_owned();
 
         // The outcome follows the request's name: its status, then what its
         // tests found.
@@ -754,62 +637,7 @@ impl CollectionRunner {
                         .child(format!("{failed} failed")),
                 )
             });
-
-        let mut lines = Vec::new();
-        if matches!(
-            filter,
-            ResultFilter::All | ResultFilter::Errors | ResultFilter::Skipped
-        ) {
-            match &result.outcome {
-                Outcome::Failed(message)
-                    if result.scripts.iter().all(|report| report.error.is_none()) =>
-                {
-                    lines.push(line(
-                        badge("REQUEST", theme.danger, cx),
-                        failure_summary(message),
-                        None,
-                        cx,
-                    ));
-                }
-                Outcome::Skipped(reason) => {
-                    lines.push(line(
-                        badge("SKIP", theme.muted_foreground, cx),
-                        reason,
-                        None,
-                        cx,
-                    ));
-                }
-                _ => {}
-            }
-        }
-        if matches!(filter, ResultFilter::All | ResultFilter::Errors) {
-            for report in &result.scripts {
-                if let Some(error) = &report.error {
-                    lines.push(line(
-                        badge("SCRIPT", theme.danger, cx),
-                        &format!("{}: {error}", report.label()),
-                        None,
-                        cx,
-                    ));
-                }
-            }
-        }
-        for test in result.tests() {
-            let shown = match filter {
-                ResultFilter::All => true,
-                ResultFilter::Passed => test.error.is_none(),
-                ResultFilter::Failed => test.error.is_some(),
-                _ => false,
-            };
-            if shown {
-                lines.push(match &test.error {
-                    None => line(badge("PASS", theme.success, cx), &test.name, None, cx),
-                    Some(error) => {
-                        line(badge("FAIL", theme.danger, cx), &test.name, Some(error), cx)
-                    }
-                });
-            }
-        }
+        let lines = result_lines(result, filter, cx);
         let no_tests = lines.is_empty()
             && filter == ResultFilter::All
             && matches!(result.outcome, Outcome::Response { .. });
@@ -869,17 +697,125 @@ impl CollectionRunner {
     }
 }
 
+fn action_button(id: &'static str, icon: impl Into<Icon>, label: &'static str) -> Button {
+    let icon: Icon = icon.into();
+
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .ghost()
+        .small()
+        .flex_none()
+        .icon(icon)
+        .label(label)
+}
+
+fn empty_results(run: &Run, filter: ResultFilter, cx: &App) -> AnyElement {
+    if run.results.is_empty() && run.is_active() {
+        return empty_state(
+            ui::spinning_loader("run-first-request"),
+            "Sending the first request",
+            run.in_flight().map(|request| request.name.clone()),
+        );
+    }
+
+    let (icon, title, description) = if run.results.is_empty() {
+        (
+            IconName::Inbox,
+            "No results",
+            Some("The run stopped before a request finished."),
+        )
+    } else {
+        match filter {
+            ResultFilter::All => (IconName::Inbox, "No results", None),
+            ResultFilter::Passed => (IconName::Inbox, "No tests passed", None),
+            ResultFilter::Failed => (IconName::CircleCheck, "No tests failed", None),
+            ResultFilter::Skipped => (IconName::CircleCheck, "No requests were skipped", None),
+            ResultFilter::Errors => (IconName::CircleCheck, "No errors", None),
+            ResultFilter::Console => (
+                IconName::Inbox,
+                "Nothing was logged",
+                Some("Use console.log() in your scripts to see output here."),
+            ),
+        }
+    };
+
+    empty_state(
+        Icon::new(icon).text_color(cx.theme().muted_foreground),
+        title,
+        description.map(SharedString::from),
+    )
+}
+
+fn result_lines(result: &RunResult, filter: ResultFilter, cx: &App) -> Vec<AnyElement> {
+    use ResultFilter::*;
+
+    let theme = cx.theme();
+    let mut lines = Vec::new();
+    let mut push = |tag, color, text: &str, error| {
+        lines.push(result_line(tag, color, text, error, cx));
+    };
+
+    if matches!(filter, All | Errors | Skipped) {
+        match &result.outcome {
+            Outcome::Failed(message)
+                if result.scripts.iter().all(|report| report.error.is_none()) =>
+            {
+                push("REQUEST", theme.danger, failure_summary(message), None);
+            }
+            Outcome::Skipped(reason) => push("SKIP", theme.muted_foreground, reason, None),
+            _ => {}
+        }
+    }
+
+    if matches!(filter, All | Errors) {
+        for report in &result.scripts {
+            if let Some(error) = &report.error {
+                push(
+                    "SCRIPT",
+                    theme.danger,
+                    &format!("{}: {error}", report.label()),
+                    None,
+                );
+            }
+        }
+    }
+
+    for test in result.tests() {
+        let shown = match filter {
+            All => true,
+            Passed => test.error.is_none(),
+            Failed => test.error.is_some(),
+            _ => false,
+        };
+        if shown {
+            let (tag, color) = match test.error {
+                None => ("PASS", theme.success),
+                Some(_) => ("FAIL", theme.danger),
+            };
+            push(tag, color, &test.name, test.error.as_deref());
+        }
+    }
+
+    lines
+}
+
 /// A test or error under its request: a label, the first line of its
 /// text and, for a failed test, the first line of why it failed. The
 /// response's Test Results show the rest.
-fn line(label: Div, text: &str, error: Option<&str>, cx: &App) -> AnyElement {
+fn result_line(
+    tag: &'static str,
+    color: Hsla,
+    text: &str,
+    error: Option<&str>,
+    cx: &App,
+) -> AnyElement {
     let first_line = |text: &str| text.lines().next().unwrap_or_default().to_owned();
 
     h_flex()
         .w_full()
         .items_start()
         .gap_2()
-        .child(label.mt_0p5())
+        .child(badge(tag, color, cx).mt_0p5())
         .child(
             v_flex()
                 .flex_1()
@@ -910,28 +846,23 @@ fn line(label: Div, text: &str, error: Option<&str>, cx: &App) -> AnyElement {
 /// The run's environment, how long it took and what its tests found. The
 /// cells keep their place as the numbers change during a run.
 fn summary_band(run: &Run, cx: &App) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let totals = &run.totals;
-    let tabular = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
-    let cell = |label: &'static str, min_width: f32, value: AnyElement| {
+    fn cell(label: &'static str, min_width: f32, value: impl IntoElement, muted: Hsla) -> Div {
         v_flex()
             .flex_none()
             .min_w(rems(min_width))
             .gap_0p5()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(label),
-            )
+            .child(div().text_xs().text_color(muted).child(label))
             .child(
                 div()
                     .debug_selector(move || format!("run-summary-{label}"))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .font_features(tabular.clone())
                     .child(value),
             )
-    };
+    }
+
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let totals = &run.totals;
     let environment = match &run.environment {
         Some(name) => {
             let tooltip = name.clone();
@@ -945,15 +876,12 @@ fn summary_band(run: &Run, cx: &App) -> impl IntoElement + use<> {
                 .into_any_element()
         }
         None => div()
-            .text_color(theme.muted_foreground)
+            .text_color(muted)
             .child("No environment")
             .into_any_element(),
     };
     let tests = if totals.tests() == 0 {
-        div()
-            .text_color(theme.muted_foreground)
-            .child("None")
-            .into_any_element()
+        div().text_color(muted).child("None")
     } else {
         h_flex()
             .gap_1()
@@ -962,14 +890,19 @@ fn summary_band(run: &Run, cx: &App) -> impl IntoElement + use<> {
                     .text_color(theme.success)
                     .child(format!("{} passed", count_label(totals.passed))),
             )
-            .child(div().text_color(theme.muted_foreground).child("·"))
+            .child(div().text_color(muted).child("·"))
             .child(
                 div()
                     .when(totals.failed > 0, |failed| failed.text_color(theme.danger))
                     .child(format!("{} failed", count_label(totals.failed))),
             )
-            .into_any_element()
     };
+    let errors = div()
+        .when(totals.errors > 0, |errors| errors.text_color(theme.danger))
+        .child(count_label(totals.errors));
+    let average = totals
+        .average()
+        .map_or_else(|| "–".to_owned(), duration_label);
     let progress = run.is_active().then(|| {
         let done = run.results.len() as f32 / run.planned().max(1) as f32;
         (done * 100.).min(100.)
@@ -988,39 +921,13 @@ fn summary_band(run: &Run, cx: &App) -> impl IntoElement + use<> {
                 .flex_wrap()
                 .gap_x_6()
                 .gap_y_2()
-                .child(cell("Environment", 5.5, environment))
-                .child(cell(
-                    "Iterations",
-                    4.,
-                    div().child(count_label(run.iterations)).into_any_element(),
-                ))
-                .child(cell(
-                    "Duration",
-                    4.,
-                    div()
-                        .child(duration_label(run.duration()))
-                        .into_any_element(),
-                ))
-                .child(cell("Tests", 8., tests))
-                .child(cell(
-                    "Errors",
-                    3.,
-                    div()
-                        .when(totals.errors > 0, |errors| errors.text_color(theme.danger))
-                        .child(count_label(totals.errors))
-                        .into_any_element(),
-                ))
-                .child(cell(
-                    "Avg. response",
-                    5.,
-                    div()
-                        .child(
-                            totals
-                                .average()
-                                .map_or_else(|| "–".to_owned(), duration_label),
-                        )
-                        .into_any_element(),
-                )),
+                .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+                .child(cell("Environment", 5.5, environment, muted))
+                .child(cell("Iterations", 4., count_label(run.iterations), muted))
+                .child(cell("Duration", 4., duration_label(run.duration()), muted))
+                .child(cell("Tests", 8., tests, muted))
+                .child(cell("Errors", 3., errors, muted))
+                .child(cell("Avg. response", 5., average, muted)),
         )
         .when_some(progress, |band, progress| {
             band.child(

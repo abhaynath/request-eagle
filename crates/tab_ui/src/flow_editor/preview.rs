@@ -110,43 +110,35 @@ pub(super) enum Display {
 impl Display {
     pub fn new(value: &Value, format: DisplayFormat) -> Self {
         match format {
-            DisplayFormat::Json => Self::Text(pretty_json(value).into()),
+            DisplayFormat::Json => Self::Text(match value {
+                Value::String(_) => json(value, false, TEXT_LIMIT).into(),
+                value => pretty(value).into(),
+            }),
             DisplayFormat::Text => Self::Text(match value {
                 Value::String(text) => truncate(text, TEXT_LIMIT).into(),
                 value => compact(value, TEXT_LIMIT),
             }),
-            DisplayFormat::Table => {
-                table(value).unwrap_or_else(|| Self::Text(pretty(value).into()))
+            DisplayFormat::Table | DisplayFormat::Auto => {
+                table(value, format == DisplayFormat::Auto)
+                    .unwrap_or_else(|| Self::Text(pretty(value).into()))
             }
-            DisplayFormat::Auto => match value {
-                Value::Array(items) if items.iter().all(Value::is_object) && !items.is_empty() => {
-                    table(value).unwrap_or_else(|| Self::Text(pretty(value).into()))
-                }
-                value => Self::Text(pretty(value).into()),
-            },
         }
     }
 }
 
-/// JSON, also for a string, which shows its quotes.
-fn pretty_json(value: &Value) -> String {
-    match value {
-        Value::String(_) => json(value, false, TEXT_LIMIT),
-        value => pretty(value),
-    }
-}
-
-fn table(value: &Value) -> Option<Display> {
-    let cell = |value: &Value| -> SharedString { compact(value, CELL_LIMIT) };
+fn table(value: &Value, objects_only: bool) -> Option<Display> {
+    let cell = |value: &Value| compact(value, CELL_LIMIT);
 
     match value {
-        Value::Array(items) if items.iter().all(Value::is_object) && !items.is_empty() => {
+        Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_object) => {
             let mut columns: Vec<String> = Vec::new();
-            for item in items.iter().filter_map(Value::as_object) {
-                for key in item.keys() {
-                    if columns.len() < COLUMN_LIMIT && !columns.contains(key) {
-                        columns.push(key.clone());
-                    }
+            for key in items
+                .iter()
+                .filter_map(Value::as_object)
+                .flat_map(|object| object.keys())
+            {
+                if columns.len() < COLUMN_LIMIT && !columns.contains(key) {
+                    columns.push(key.clone());
                 }
             }
 
@@ -167,6 +159,7 @@ fn table(value: &Value) -> Option<Display> {
                 more: items.len().saturating_sub(ROW_LIMIT),
             })
         }
+        _ if objects_only => None,
         Value::Array(items) => Some(Display::Table {
             columns: vec!["value".into()],
             rows: items

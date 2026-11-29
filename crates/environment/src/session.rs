@@ -2,21 +2,24 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use serde::{Deserialize, Serialize};
 
+type ScopeMap = BTreeMap<String, Option<String>>;
+type ScopeGuard<'a> = MutexGuard<'a, ScopeMap>;
+
 /// The values of each scope scripts can change, or the changes to them.
 /// `None` hides a name in its scope and in the scopes beneath it: the
 /// environment covers the collection's variables, which cover the globals.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariableScopes {
-    pub globals: BTreeMap<String, Option<String>>,
-    pub collection: BTreeMap<String, Option<String>>,
-    pub environment: BTreeMap<String, Option<String>>,
+    pub globals: ScopeMap,
+    pub collection: ScopeMap,
+    pub environment: ScopeMap,
 }
 
 impl VariableScopes {
@@ -51,30 +54,26 @@ impl VariableScopes {
 /// the session notice them.
 #[derive(Debug, Default)]
 struct Changes {
-    values: Mutex<BTreeMap<String, Option<String>>>,
+    values: Mutex<ScopeMap>,
     revision: AtomicU64,
 }
 
 impl Changes {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Option<String>>> {
-        self.values
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+    fn lock(&self) -> ScopeGuard<'_> {
+        self.values.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// File values with the session's changes over them.
-fn over(
-    base: HashMap<String, String>,
-    changes: &BTreeMap<String, Option<String>>,
-) -> BTreeMap<String, Option<String>> {
-    let mut values: BTreeMap<_, _> = base
-        .into_iter()
+fn over(base: HashMap<String, String>, changes: &ScopeMap) -> ScopeMap {
+    base.into_iter()
         .map(|(name, value)| (name, Some(value)))
-        .collect();
-    values.extend(changes.clone());
-
-    values
+        .chain(
+            changes
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        )
+        .collect()
 }
 
 /// Script changes that remain available for the workspace session without
@@ -89,6 +88,16 @@ pub struct EnvironmentSession {
 }
 
 impl EnvironmentSession {
+    /// Locks every scope in a fixed order (`globals -> collection -> environment`),
+    /// so sessions of different collections cannot deadlock and snapshots stay consistent.
+    fn lock_all(&self) -> (ScopeGuard<'_>, ScopeGuard<'_>, ScopeGuard<'_>) {
+        (
+            self.globals.lock(),
+            self.collection.lock(),
+            self.environment.lock(),
+        )
+    }
+
     /// Changes whenever any scope of the session changes.
     pub fn revision(&self) -> u64 {
         [&self.globals, &self.collection, &self.environment]
@@ -100,11 +109,8 @@ impl EnvironmentSession {
     /// A session that starts with this session's changes and keeps its
     /// later changes to itself, globals included.
     pub fn fork(&self) -> Self {
-        // In the order `apply` locks them, so the copy is consistent.
-        let globals = self.globals.lock();
-        let collection = self.collection.lock();
-        let environment = self.environment.lock();
-        let copy = |values: &BTreeMap<String, Option<String>>| {
+        let (globals, collection, environment) = self.lock_all();
+        let copy = |values: &ScopeMap| {
             Arc::new(Changes {
                 values: Mutex::new(values.clone()),
                 revision: AtomicU64::new(0),
@@ -125,14 +131,10 @@ impl EnvironmentSession {
         collection: HashMap<String, String>,
         environment: HashMap<String, String>,
     ) -> VariableScopes {
-        // Read every scope under the locks `apply` takes, in the same order,
-        // so a snapshot never mixes changes from before and after an update.
-        let globals = self.globals.lock();
-        let collection_changes = self.collection.lock();
-        let environment_changes = self.environment.lock();
+        let (globals, collection_changes, environment_changes) = self.lock_all();
 
         VariableScopes {
-            globals: over(HashMap::new(), &globals),
+            globals: globals.clone(),
             collection: over(collection, &collection_changes),
             environment: over(environment, &environment_changes),
         }
@@ -152,11 +154,7 @@ impl EnvironmentSession {
     /// Reject the entire update when a scope's names and values exceed 1 MiB
     /// or it has more than 4096 changed names, including deletions.
     pub fn apply(&self, changes: &VariableScopes) -> Result<(), &'static str> {
-        // Every session locks the shared globals first, so sessions of
-        // different collections cannot wait on each other.
-        let mut globals = self.globals.lock();
-        let mut collection = self.collection.lock();
-        let mut environment = self.environment.lock();
+        let (mut globals, mut collection, mut environment) = self.lock_all();
 
         if !within_limits(&globals, &changes.globals)
             || !within_limits(&collection, &changes.collection)
@@ -192,25 +190,22 @@ impl EnvironmentSession {
     }
 }
 
-fn within_limits(
-    current: &BTreeMap<String, Option<String>>,
-    changes: &BTreeMap<String, Option<String>>,
-) -> bool {
+fn within_limits(current: &ScopeMap, changes: &ScopeMap) -> bool {
+    let value_len = |value: &Option<String>| value.as_ref().map_or(0, String::len);
     let mut entries = current.len();
-    let mut bytes = current
+    let mut bytes: usize = current
         .iter()
-        .map(|(name, value)| name.len() + value.as_ref().map_or(0, String::len))
-        .sum::<usize>();
+        .map(|(name, value)| name.len() + value_len(value))
+        .sum();
 
     for (name, value) in changes {
         if let Some(previous) = current.get(name) {
-            bytes = bytes.saturating_sub(previous.as_ref().map_or(0, String::len));
+            bytes = bytes.saturating_sub(value_len(previous));
         } else {
             entries += 1;
             bytes = bytes.saturating_add(name.len());
         }
-
-        bytes = bytes.saturating_add(value.as_ref().map_or(0, String::len));
+        bytes = bytes.saturating_add(value_len(value));
     }
 
     entries <= 4096 && bytes <= 1024 * 1024
@@ -229,7 +224,7 @@ impl EnvironmentSessions {
     pub fn for_path(&self, path: Option<&Path>) -> EnvironmentSession {
         self.scopes
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(path.map(Path::to_path_buf))
             .or_insert_with(|| EnvironmentSession {
                 globals: self.globals.clone(),
