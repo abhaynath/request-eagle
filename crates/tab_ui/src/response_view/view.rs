@@ -549,10 +549,7 @@ impl Render for ResponseView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .pt_2()
             .gap_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
             .when(has_results, |view| view.child(self.toolbar(window, cx)))
             .when_some(failure, |view, summary| {
                 view.child(self.failure_banner(&summary, cx))

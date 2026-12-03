@@ -5,7 +5,7 @@ use collection::SavedLocation;
 use environment::EnvironmentSessions;
 use gpui_kit::component::{
     input::{InputGroupAddon, InputGroupAddonAlignment},
-    resizable::{ResizableState, resizable_panel, v_resizable},
+    resizable::{ResizableState, h_resizable, resizable_panel},
     scroll::ScrollableElement as _,
     *,
 };
@@ -44,21 +44,19 @@ impl<T: 'static> Render for CachedView<T> {
 }
 
 /// The three-part layout shared by HTTP, gRPC and WebSocket drafts: a cached
-/// address bar above a vertical split between the cached configuration pane and
-/// the response or message log.
-#[allow(clippy::too_many_arguments)]
+/// address bar above a side-by-side split between the cached configuration pane
+/// and the response or message log. The panes share the width; neither can be
+/// dragged below 10rem.
 pub(crate) fn draft_layout(
     selector: &'static str,
     split_id: &'static str,
     split: &Entity<ResizableState>,
-    top_size: Rems,
-    top_min: Rems,
     address: impl Into<AnyView>,
     configuration: impl Into<AnyView>,
     bottom: impl IntoElement,
     window: &Window,
 ) -> Div {
-    let rem = window.rem_size();
+    let pane_min = rems(10.).to_pixels(window.rem_size());
 
     v_flex()
         .debug_selector(move || selector.into())
@@ -74,29 +72,26 @@ pub(crate) fn draft_layout(
                 .cached(StyleRefinement::default().w_full().h_20().flex_none()),
         )
         .child(
-            div().flex_1().min_h_0().overflow_hidden().child(
-                v_resizable(split_id)
+            div().flex_1().min_h_0().min_w_0().overflow_hidden().child(
+                h_resizable(split_id)
                     .with_state(split)
                     .child(
-                        resizable_panel()
-                            .size(top_size.to_pixels(rem))
-                            .size_range(top_min.to_pixels(rem)..rems(75.).to_pixels(rem))
-                            .child(
-                                configuration
-                                    .into()
-                                    .cached(StyleRefinement::default().size_full()),
-                            ),
+                        resizable_panel().size_range(pane_min..Pixels::MAX).child(
+                            configuration
+                                .into()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
                     )
                     .child(
                         resizable_panel()
-                            .size_range(rems(12.).to_pixels(rem)..Pixels::MAX)
+                            .size_range(pane_min..Pixels::MAX)
                             .child(bottom),
                     ),
             ),
         )
 }
 
-/// The shared configuration container rendered inside a draft's top split pane.
+/// The shared configuration container rendered inside a draft's request pane.
 pub(crate) fn section_pane(
     content_id: &'static str,
     tabs: impl IntoElement,

@@ -622,8 +622,6 @@ impl Render for GrpcDraft {
             "grpc-draft",
             "grpc-message-response-split",
             &self.split,
-            rems(20.),
-            rems(14.),
             self.address.clone(),
             self.configuration.clone(),
             self.response.clone(),

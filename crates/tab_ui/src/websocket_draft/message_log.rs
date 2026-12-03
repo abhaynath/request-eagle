@@ -795,10 +795,7 @@ impl Render for MessageLog {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .pt_2()
             .gap_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
             .child(self.toolbar(cx))
             .child(div().flex_1().min_h_0().child(content))
     }

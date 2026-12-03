@@ -818,8 +818,6 @@ impl Render for RequestDraft {
             "request-draft",
             "request-response-split",
             &self.split,
-            rems(20.),
-            rems(14.),
             self.address.clone(),
             self.configuration.clone(),
             self.response.clone(),

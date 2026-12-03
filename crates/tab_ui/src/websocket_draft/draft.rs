@@ -966,8 +966,6 @@ impl Render for WebSocketDraft {
             "websocket-draft",
             "websocket-split",
             &self.split,
-            rems(16.),
-            rems(10.),
             self.address.clone(),
             self.configuration.clone(),
             self.log.clone(),
