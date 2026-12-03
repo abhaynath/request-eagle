@@ -1219,6 +1219,10 @@ impl Render for Workspace {
         let active_page = self.main_view.read(cx).active_page();
         let has_url = active_page.is_some_and(Page::is_request);
         let copyable = active_page.is_some_and(Page::can_copy_as_command);
+        // Server-side decorations already draw the title and window buttons.
+        // The in-app row would only repeat "Request Eagle" above the sidebar.
+        let system_title_bar =
+            cfg!(target_os = "linux") && matches!(window.window_decorations(), Decorations::Server);
 
         let workspace = bind_actions!(
             v_flex()
@@ -1279,12 +1283,14 @@ impl Render for Workspace {
                     .update(cx, |view, cx| view.copy_as_command(window, cx));
             }))
         })
-        // Keep the cached frame aligned with the native title-bar inset.
-        .child(
-            self.top_panel
-                .clone()
-                .cached(StyleRefinement::default().w_full().h(px(34.)).flex_none()),
-        )
+        .when(!system_title_bar, |this| {
+            // Keep the cached frame aligned with the native title-bar inset.
+            this.child(
+                self.top_panel
+                    .clone()
+                    .cached(StyleRefinement::default().w_full().h(px(34.)).flex_none()),
+            )
+        })
         .child(
             div().flex_1().min_h_0().overflow_hidden().child(
                 h_resizable("main_split")
