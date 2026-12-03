@@ -70,6 +70,26 @@ impl CollectionPanel {
         self.begin_rename(self.selected, window, cx);
     }
 
+    pub(super) fn duplicate_request(
+        &mut self,
+        path: PathBuf,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(created) = self.edit_collections(
+            "Could not duplicate request",
+            |collections, cx| collections.duplicate_request(&path, cx),
+            cx,
+        ) else {
+            return;
+        };
+
+        // Creating the file already selects it. Open the copy so it can be edited.
+        if let Some(index) = self.tree.index_of(&created) {
+            self.open(index, cx);
+        }
+    }
+
     pub(super) fn clear_transient_state(&mut self) {
         self.rename = None;
         self.pending_delete = None;

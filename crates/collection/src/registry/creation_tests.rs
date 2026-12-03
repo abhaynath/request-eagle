@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf};
 
 use uuid::Uuid;
 
-use crate::{CollectionRegistry, Entry};
+use crate::{CollectionEditError, CollectionRegistry, Entry};
 
 use request::{
     Auth, Body, Field, Method, OAuth2Auth, PasswordAuth, Request, WebSocketRequest,
@@ -83,6 +83,62 @@ fn creation_avoids_existing_files_and_directories() {
         fs::read_to_string(collection.join("New Folder")).unwrap(),
         "keep this file"
     );
+}
+
+#[test]
+fn duplicate_request_copies_contents_with_a_new_id_and_copy_name() {
+    let fixture = Fixture::new();
+    let mut registry = CollectionRegistry::from_path(&fixture.0);
+    let collection = registry.create_collection().unwrap();
+    let mut request = request::HttpRequest {
+        method: Method::Post,
+        path: "https://example.test/users".into(),
+        headers: vec![Field::new("Accept", "application/json")],
+        body: Some(Body::json("{\"name\":\"ada\"}")),
+        ..Default::default()
+    };
+    request.scripts.pre_request = "pm.variables.set('token', 'abc');".into();
+    let original = registry
+        .create_request_with(&collection, "List users", Request::Http(request.clone()))
+        .unwrap();
+    let original_id = registry.file(&original).unwrap().id.clone();
+
+    let copy = registry.duplicate_request(&original).unwrap();
+    assert_eq!(copy.file_name().unwrap(), "List users_copy.toml");
+    let copy_id = {
+        let copied = registry.file(&copy).unwrap();
+        assert_eq!(copied.name, "List users_copy");
+        assert_ne!(copied.id, original_id);
+        assert_eq!(copied.request, Request::Http(request.clone()));
+        copied.id.clone()
+    };
+
+    let second = registry.duplicate_request(&original).unwrap();
+    assert_eq!(second.file_name().unwrap(), "List users_copy 2.toml");
+    let second_file = registry.file(&second).unwrap();
+    assert_eq!(second_file.name, "List users_copy 2");
+    assert_ne!(second_file.id, original_id);
+    assert_ne!(second_file.id, copy_id);
+    assert_eq!(second_file.request, Request::Http(request));
+
+    let reloaded = CollectionRegistry::from_path(&fixture.0);
+    let reloaded_copy = reloaded.file(&copy).unwrap();
+    assert_eq!(reloaded_copy.name, "List users_copy");
+    assert_eq!(reloaded_copy.id, copy_id);
+    let Request::Http(saved) = &reloaded_copy.request else {
+        panic!("expected an HTTP request");
+    };
+    assert_eq!(saved.path, "https://example.test/users");
+    assert_eq!(saved.method, Method::Post);
+    assert_eq!(
+        saved.scripts.pre_request,
+        "pm.variables.set('token', 'abc');"
+    );
+
+    assert!(matches!(
+        registry.duplicate_request(&collection.join("missing.toml")),
+        Err(CollectionEditError::NotFound)
+    ));
 }
 
 #[test]

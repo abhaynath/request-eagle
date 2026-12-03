@@ -162,6 +162,21 @@ impl CollectionRegistry {
         Ok(path)
     }
 
+    /// Write a copy of a saved request in the same folder. The copy's name
+    /// and file end in `_copy`, and it gets a new id.
+    pub fn duplicate_request(&mut self, path: &Path) -> Result<PathBuf, CollectionEditError> {
+        let (parent, name, request) = {
+            let file = self.file(path).ok_or(CollectionEditError::NotFound)?;
+            let parent = path
+                .parent()
+                .ok_or(CollectionEditError::NotFound)?
+                .to_path_buf();
+            (parent, format!("{}_copy", file.name), file.request.clone())
+        };
+
+        self.create_request_with(&parent, &name, request)
+    }
+
     /// Every collection's own files, which entries cannot replace.
     pub(super) fn reserved_paths(&self) -> Vec<PathBuf> {
         self.collections

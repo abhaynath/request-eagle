@@ -506,11 +506,20 @@ impl CollectionPanel {
                 menu
             };
 
-            menu.item(on_panel(
+            let menu = menu.item(on_panel(
                 PopupMenuItem::new("Rename").action(Box::new(RenameItem)),
                 |this, path, window, cx| this.begin_rename(this.tree.index_of(&path), window, cx),
-            ))
-            .item(
+            ));
+            let menu = if branch {
+                menu
+            } else {
+                menu.item(on_panel(
+                    PopupMenuItem::new("Duplicate request"),
+                    |this, path, window, cx| this.duplicate_request(path, window, cx),
+                ))
+            };
+
+            menu.item(
                 PopupMenuItem::new(OPEN_IN_FILE_MANAGER_LABEL)
                     .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
             )

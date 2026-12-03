@@ -230,6 +230,16 @@ impl Collections {
         self.created(result, cx)
     }
 
+    /// Save a copy of a request in the same folder, named with a `_copy` suffix.
+    pub fn duplicate_request(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, CollectionEditError> {
+        let result = self.registry.duplicate_request(path);
+        self.created(result, cx)
+    }
+
     /// Add collections written elsewhere, such as by an import.
     pub fn add_collections(&mut self, collections: Vec<Collection>, cx: &mut Context<Self>) {
         let paths: Vec<_> = collections
